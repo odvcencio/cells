@@ -44,8 +44,9 @@ func (a *Adapter) Probe(ctx context.Context) (eusocia.CellCapabilities, error) {
 	return toEusCaps(c), nil
 }
 
-// Resolve translates eusocia.CellSpec to cells.Spec and resolves an immutable environment.
-func (a *Adapter) Resolve(ctx context.Context, spec eusocia.CellSpec) (eusocia.CellResolved, error) {
+// toCellsSpec translates an eusocia.CellSpec into a cells.Spec, forwarding
+// caches and secrets so they survive both Resolve and Instantiate.
+func toCellsSpec(spec eusocia.CellSpec) cells.Spec {
 	cs := cells.Spec{
 		Image:       spec.Image,
 		Toolchain:   spec.Toolchain,
@@ -78,8 +79,50 @@ func (a *Adapter) Resolve(ctx context.Context, spec eusocia.CellSpec) (eusocia.C
 			Target:   sr.Target,
 		})
 	}
+	return cs
+}
 
-	res, err := a.rt.Resolve(ctx, cs)
+// toEusociaSpec translates a (possibly normalized) cells.Spec back into an
+// eusocia.CellSpec, forwarding resolved caches and secrets.
+func toEusociaSpec(spec cells.Spec) eusocia.CellSpec {
+	out := eusocia.CellSpec{
+		Image:       spec.Image,
+		Toolchain:   spec.Toolchain,
+		Platform:    spec.Platform,
+		Workspace:   spec.Workspace,
+		MinimumTier: eusocia.CellTier(spec.MinimumTier),
+		Network: eusocia.CellNetworkPolicy{
+			Mode:      spec.Network.Mode,
+			Allowlist: append([]string(nil), spec.Network.Allowlist...),
+		},
+		Limits: eusocia.CellLimits{
+			MemoryBytes: spec.Limits.MemoryBytes,
+			CPUMillis:   spec.Limits.CPUMillis,
+			MaxPIDs:     spec.Limits.MaxPIDs,
+			Timeout:     spec.Limits.Timeout,
+		},
+	}
+	for _, cm := range spec.Caches {
+		out.Caches = append(out.Caches, eusocia.CellCacheMount{
+			Name:      cm.Name,
+			Target:    cm.Target,
+			Namespace: cm.Namespace,
+			Mode:      eusocia.CellCacheMode(cm.Mode),
+		})
+	}
+	for _, sr := range spec.Secrets {
+		out.Secrets = append(out.Secrets, eusocia.CellSecretRef{
+			Provider: sr.Provider,
+			Name:     sr.Name,
+			Target:   sr.Target,
+		})
+	}
+	return out
+}
+
+// Resolve translates eusocia.CellSpec to cells.Spec and resolves an immutable environment.
+func (a *Adapter) Resolve(ctx context.Context, spec eusocia.CellSpec) (eusocia.CellResolved, error) {
+	res, err := a.rt.Resolve(ctx, toCellsSpec(spec))
 	if err != nil {
 		return eusocia.CellResolved{}, err
 	}
@@ -89,29 +132,19 @@ func (a *Adapter) Resolve(ctx context.Context, spec eusocia.CellSpec) (eusocia.C
 		PolicyDigest:    res.PolicyDigest,
 		RuntimeIdentity: res.RuntimeIdentity,
 		Platform:        res.Platform,
-		Spec:            spec,
+		// Forward the resolved spec (including res.Spec.Caches) rather than
+		// the raw input, so caches/secrets survive into Instantiate.
+		Spec: toEusociaSpec(res.Spec),
 	}, nil
 }
 
 // Instantiate launches one disposable Cell workspace instance.
 func (a *Adapter) Instantiate(ctx context.Context, resolved eusocia.CellResolved, workspaceTree string) (eusocia.CellInstance, error) {
-	cr, err := a.rt.Resolve(ctx, cells.Spec{
-		Image:       resolved.Spec.Image,
-		Toolchain:   resolved.Spec.Toolchain,
-		Platform:    resolved.Spec.Platform,
-		Workspace:   resolved.Spec.Workspace,
-		MinimumTier: cells.Tier(resolved.Spec.MinimumTier),
-		Network: cells.NetworkPolicy{
-			Mode:      resolved.Spec.Network.Mode,
-			Allowlist: append([]string(nil), resolved.Spec.Network.Allowlist...),
-		},
-		Limits: cells.Limits{
-			MemoryBytes: resolved.Spec.Limits.MemoryBytes,
-			CPUMillis:   resolved.Spec.Limits.CPUMillis,
-			MaxPIDs:     resolved.Spec.Limits.MaxPIDs,
-			Timeout:     resolved.Spec.Limits.Timeout,
-		},
-	})
+	// Forward the full resolved spec -- in particular resolved.Spec.Caches
+	// (and Secrets) into cells.Spec.Caches -- instead of dropping cache
+	// mounts on re-resolve. cells.Runtime.Instantiate builds its cache
+	// mounts from Resolved.Spec.Caches, so omitting them silently lost them.
+	cr, err := a.rt.Resolve(ctx, toCellsSpec(resolved.Spec))
 	if err != nil {
 		return nil, err
 	}

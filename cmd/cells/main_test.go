@@ -54,3 +54,115 @@ func TestCLIDoctorPackVerifyOCIAndBench(t *testing.T) {
 		t.Fatalf("bench compare code=%d out=%q err=%s", code, out.String(), errB.String())
 	}
 }
+
+func TestCLITrailingValueFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"doctor dir", []string{"doctor", "--dir"}, "requires a value"},
+		{"doctor backend", []string{"doctor", "--backend"}, "requires a value"},
+		{"backends dir", []string{"backends", "--dir"}, "requires a value"},
+		{"pack name", []string{"pack", "--name"}, "requires a value"},
+		{"pack kind", []string{"pack", "--kind"}, "requires a value"},
+		{"pack profile", []string{"pack", "--profile"}, "requires a value"},
+		{"pack goos", []string{"pack", "--goos"}, "requires a value"},
+		{"pack goarch", []string{"pack", "--goarch"}, "requires a value"},
+		{"pack abi", []string{"pack", "--abi"}, "requires a value"},
+		{"verify base", []string{"verify", "--base"}, "requires a value"},
+		{"run dir", []string{"run", "--dir"}, "requires a value"},
+		{"run backend", []string{"run", "--backend"}, "requires a value"},
+		{"run image", []string{"run", "--image"}, "requires a value"},
+		{"run network", []string{"run", "--network"}, "requires a value"},
+		{"run tier", []string{"run", "--tier"}, "requires a value"},
+		{"bench dir", []string{"bench", "--dir"}, "requires a value"},
+		{"bench backend", []string{"bench", "--backend"}, "requires a value"},
+		{"bench tier", []string{"bench", "--tier"}, "requires a value"},
+		{"bench iterations", []string{"bench", "--iterations"}, "requires a value"},
+		{"bench parallel", []string{"bench", "--parallel"}, "requires a value"},
+		{"run tier invalid", []string{"run", "--tier", "abc", "--", "true"}, "invalid --tier"},
+		{"bench tier invalid", []string{"bench", "--tier", "abc"}, "invalid --tier"},
+		{"bench tier range", []string{"bench", "--tier", "9"}, "invalid --tier"},
+		{"bench iterations invalid", []string{"bench", "--iterations", "abc"}, "invalid --iterations"},
+		{"bench iterations zero", []string{"bench", "--iterations", "0"}, "invalid --iterations"},
+		{"bench parallel invalid", []string{"bench", "--parallel", "xyz"}, "invalid --parallel"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errB bytes.Buffer
+			code := run(tc.args, &out, &errB)
+			if code == 0 {
+				t.Fatalf("args=%v code=0, want error (out=%q err=%q)", tc.args, out.String(), errB.String())
+			}
+			if !strings.Contains(errB.String(), tc.want) {
+				t.Fatalf("args=%v stderr=%q, want substring %q", tc.args, errB.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestCLIUnknownFlagsInspectVerify(t *testing.T) {
+	cases := [][]string{
+		{"inspect", "--bogus", "x.cell"},
+		{"inspect", "--json", "--bogus", "x.cell"},
+		{"verify", "--bogus", "x.cell"},
+		{"verify", "--json", "--bogus"},
+	}
+	for _, args := range cases {
+		var out, errB bytes.Buffer
+		if code := run(args, &out, &errB); code == 0 {
+			t.Fatalf("args=%v code=0, want error (out=%q err=%q)", args, out.String(), errB.String())
+		} else if !strings.Contains(errB.String(), "unknown flag") {
+			t.Fatalf("args=%v stderr=%q, want unknown flag error", args, errB.String())
+		}
+	}
+}
+
+func TestCLIRunChildExitCodePropagation(t *testing.T) {
+	tmp := t.TempDir()
+	var out, errB bytes.Buffer
+	code := run([]string{"run", "--dir", tmp, "--", "exit 42"}, &out, &errB)
+	if code != 42 {
+		t.Fatalf("exit code=%d, want 42 (out=%q err=%q)", code, out.String(), errB.String())
+	}
+}
+
+func TestCLIRunJSONCapturesChildOutput(t *testing.T) {
+	tmp := t.TempDir()
+	type runJSON struct {
+		Exit struct {
+			Code int `json:"code"`
+		} `json:"exit"`
+		Stdout string `json:"stdout"`
+		Stderr string `json:"stderr"`
+	}
+	var out, errB bytes.Buffer
+	code := run([]string{"run", "--dir", tmp, "--json", "--", "printf 'hello-from-child'; printf 'child-stderr' >&2"}, &out, &errB)
+	if code != 0 {
+		t.Fatalf("code=%d, want 0 (out=%q err=%q)", code, out.String(), errB.String())
+	}
+	var doc runJSON
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout is not pure JSON: %v out=%q err=%q", err, out.String(), errB.String())
+	}
+	if doc.Exit.Code != 0 || !strings.Contains(doc.Stdout, "hello-from-child") || !strings.Contains(doc.Stderr, "child-stderr") {
+		t.Fatalf("json doc=%+v out=%q err=%q", doc, out.String(), errB.String())
+	}
+	if errB.Len() != 0 {
+		t.Fatalf("stderr=%q, want empty in --json mode", errB.String())
+	}
+
+	out.Reset()
+	errB.Reset()
+	code = run([]string{"run", "--dir", tmp, "--json", "--", "printf 'bye'; exit 42"}, &out, &errB)
+	if code != 42 {
+		t.Fatalf("json exit code=%d, want 42 (out=%q err=%q)", code, out.String(), errB.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout is not pure JSON on child failure: %v out=%q err=%q", err, out.String(), errB.String())
+	}
+	if doc.Exit.Code != 42 || !strings.Contains(doc.Stdout, "bye") {
+		t.Fatalf("json doc=%+v out=%q err=%q", doc, out.String(), errB.String())
+	}
+}

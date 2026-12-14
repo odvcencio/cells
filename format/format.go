@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,6 +31,17 @@ const (
 	HeaderSize = 4096
 	// HugePageSize (2 MiB) mirrors llm.asm hugepage-aligned mapping envelopes.
 	HugePageSize = 2 << 20
+)
+
+const (
+	// MaxManifestBytes bounds manifest allocation in Open/Verify (64 MiB).
+	MaxManifestBytes uint64 = 64 << 20
+	// MaxTOCBytes bounds entry table-of-contents allocation (64 MiB).
+	MaxTOCBytes uint64 = 64 << 20
+	// MaxEntryBytes bounds a single entry's packed and unpacked size (512 MiB).
+	MaxEntryBytes uint64 = 512 << 20
+	// MaxEntryCount bounds the number of entries in an artifact.
+	MaxEntryCount uint64 = 100000
 )
 
 const (
@@ -482,20 +494,39 @@ func Open(path string) (*Artifact, error) {
 	}
 
 	page0 := make([]byte, HeaderSize)
-	if _, err := io.ReadFull(f, page0); err != nil {
+	if _, err := io.ReadFull(io.LimitReader(f, HeaderSize), page0); err != nil {
 		return nil, fmt.Errorf("format: read header: %w", err)
 	}
 	hdr, err := decodeHeader(page0)
 	if err != nil {
 		return nil, err
 	}
-	endNeeded := hdr.PayloadOffset + hdr.PayloadLength
-	if uint64(stat.Size()) < endNeeded {
-		return nil, fmt.Errorf("format: %s truncated (size %d < expected %d)", path, stat.Size(), endNeeded)
+
+	// Enforce explicit bounds before allocating/reading manifest, TOC, or payload.
+	// All offset+length checks use subtraction against the file size to avoid
+	// uint64 overflow from crafted headers.
+	fileSize := uint64(stat.Size())
+	if hdr.ManifestLength > MaxManifestBytes {
+		return nil, fmt.Errorf("format: manifest length %d exceeds limit %d bytes", hdr.ManifestLength, MaxManifestBytes)
+	}
+	if hdr.EntryTOCSize > MaxTOCBytes {
+		return nil, fmt.Errorf("format: entry TOC length %d exceeds limit %d bytes", hdr.EntryTOCSize, MaxTOCBytes)
+	}
+	if hdr.EntryCount > MaxEntryCount {
+		return nil, fmt.Errorf("format: entry count %d exceeds limit %d", hdr.EntryCount, MaxEntryCount)
+	}
+	if hdr.ManifestOffset > fileSize || hdr.ManifestLength > fileSize-hdr.ManifestOffset {
+		return nil, fmt.Errorf("format: %s truncated (manifest at %d+%d beyond size %d)", path, hdr.ManifestOffset, hdr.ManifestLength, fileSize)
+	}
+	if hdr.EntryTOCOffset > fileSize || hdr.EntryTOCSize > fileSize-hdr.EntryTOCOffset {
+		return nil, fmt.Errorf("format: %s truncated (entry TOC at %d+%d beyond size %d)", path, hdr.EntryTOCOffset, hdr.EntryTOCSize, fileSize)
+	}
+	if hdr.PayloadOffset > fileSize || hdr.PayloadLength > fileSize-hdr.PayloadOffset {
+		return nil, fmt.Errorf("format: %s truncated (payload at %d+%d beyond size %d)", path, hdr.PayloadOffset, hdr.PayloadLength, fileSize)
 	}
 
-	mBuf := make([]byte, hdr.ManifestLength)
-	if _, err := f.ReadAt(mBuf, int64(hdr.ManifestOffset)); err != nil {
+	mBuf, err := readBoundedSection(f, hdr.ManifestOffset, hdr.ManifestLength, MaxManifestBytes)
+	if err != nil {
 		return nil, fmt.Errorf("format: read manifest: %w", err)
 	}
 	var manifest Manifest
@@ -503,13 +534,24 @@ func Open(path string) (*Artifact, error) {
 		return nil, fmt.Errorf("format: decode manifest: %w", err)
 	}
 
-	tocBuf := make([]byte, hdr.EntryTOCSize)
-	if _, err := f.ReadAt(tocBuf, int64(hdr.EntryTOCOffset)); err != nil {
+	tocBuf, err := readBoundedSection(f, hdr.EntryTOCOffset, hdr.EntryTOCSize, MaxTOCBytes)
+	if err != nil {
 		return nil, fmt.Errorf("format: read entry TOC: %w", err)
 	}
 	var entries []Entry
 	if err := json.Unmarshal(tocBuf, &entries); err != nil {
 		return nil, fmt.Errorf("format: decode entry TOC: %w", err)
+	}
+	if uint64(len(entries)) > MaxEntryCount {
+		return nil, fmt.Errorf("format: entry count %d exceeds limit %d", len(entries), MaxEntryCount)
+	}
+	for _, ent := range entries {
+		if ent.PackedLen > MaxEntryBytes || ent.RawLen > MaxEntryBytes {
+			return nil, fmt.Errorf("format: entry %q exceeds maximum entry size %d bytes (packed %d, raw %d)", ent.Path, MaxEntryBytes, ent.PackedLen, ent.RawLen)
+		}
+		if ent.Kind == EntryFile && (ent.Offset > hdr.PayloadLength || ent.PackedLen > hdr.PayloadLength-ent.Offset) {
+			return nil, fmt.Errorf("format: entry %q exceeds payload bounds", ent.Path)
+		}
 	}
 
 	return &Artifact{
@@ -528,9 +570,25 @@ func Verify(path string, opts VerifyOptions) (*Artifact, error) {
 		return nil, err
 	}
 
-	if art.Manifest.Profile.MaxDiskBytes > 0 && int64(art.Header.UnpackedBytes) > art.Manifest.Profile.MaxDiskBytes {
-		if art.Manifest.Profile.Name != "" {
-			// Verify honors AllowOverBudget? No, verify inspects recorded limits cleanly.
+	// Enforce per-entry size limits and the profile disk budget against the
+	// total uncompressed entry sizes before reading/decompressing any payload.
+	var totalUnpacked uint64
+	for _, ent := range art.Entries {
+		if ent.PackedLen > MaxEntryBytes || ent.RawLen > MaxEntryBytes {
+			return nil, fmt.Errorf("format: entry %q exceeds maximum entry size %d bytes", ent.Path, MaxEntryBytes)
+		}
+		if totalUnpacked > ^uint64(0)-ent.RawLen {
+			return nil, fmt.Errorf("format: unpacked size overflow")
+		}
+		totalUnpacked += ent.RawLen
+	}
+	if art.Manifest.Profile.MaxDiskBytes > 0 {
+		budget := uint64(art.Manifest.Profile.MaxDiskBytes)
+		if totalUnpacked > budget {
+			return nil, fmt.Errorf("format: unpacked size %d bytes exceeds hardware profile %q disk budget %d bytes", totalUnpacked, art.Manifest.Profile.Name, budget)
+		}
+		if art.Header.UnpackedBytes > budget {
+			return nil, fmt.Errorf("format: unpacked size %d bytes exceeds hardware profile %q disk budget %d bytes", art.Header.UnpackedBytes, art.Manifest.Profile.Name, budget)
 		}
 	}
 
@@ -562,11 +620,11 @@ func Verify(path string, opts VerifyOptions) (*Artifact, error) {
 		if ent.Kind != EntryFile {
 			continue
 		}
-		if ent.Offset+ent.PackedLen > art.Header.PayloadLength {
+		if ent.Offset > art.Header.PayloadLength || ent.PackedLen > art.Header.PayloadLength-ent.Offset {
 			return nil, fmt.Errorf("format: entry %q exceeds payload bounds", ent.Path)
 		}
-		buf := make([]byte, ent.PackedLen)
-		if _, err := f.ReadAt(buf, int64(art.Header.PayloadOffset+ent.Offset)); err != nil {
+		buf, err := readBoundedSection(f, art.Header.PayloadOffset+ent.Offset, ent.PackedLen, MaxEntryBytes)
+		if err != nil {
 			return nil, fmt.Errorf("format: read payload %q: %w", ent.Path, err)
 		}
 		raw, err := decompressEntry(ent, buf)
@@ -603,6 +661,12 @@ func Materialize(path, destDir string) error {
 // Stack verifies a base .cell plus zero or more .cellpack delta layers against
 // the base's BaseABIHash and materializes the combined rootfs into destDir.
 func Stack(basePath string, packPaths []string, destDir string) (string, error) {
+	if strings.TrimSpace(destDir) == "" {
+		return "", fmt.Errorf("format: Stack destDir must not be empty")
+	}
+	if clean := filepath.Clean(destDir); clean == string(filepath.Separator) || clean == "." {
+		return "", fmt.Errorf("format: Stack destDir %q is unsafe", destDir)
+	}
 	baseArt, err := Verify(basePath, VerifyOptions{})
 	if err != nil {
 		return "", err
@@ -634,61 +698,327 @@ func Stack(basePath string, packPaths []string, destDir string) (string, error) 
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// readBoundedSection reads length bytes at offset, refusing to allocate more
+// than max bytes. It uses io.LimitReader over a SectionReader so a crafted
+// length cannot force an unbounded allocation.
+func readBoundedSection(f *os.File, offset, length, max uint64) ([]byte, error) {
+	if length > max {
+		return nil, fmt.Errorf("format: section length %d exceeds limit %d bytes", length, max)
+	}
+	if offset > uint64(math.MaxInt64) || length > uint64(math.MaxInt64) {
+		return nil, fmt.Errorf("format: section offset/length out of range (offset %d, length %d)", offset, length)
+	}
+	sr := io.NewSectionReader(f, int64(offset), int64(length))
+	buf, err := io.ReadAll(io.LimitReader(sr, int64(length)+1))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(buf)) != length {
+		return nil, fmt.Errorf("format: truncated section at offset %d (want %d bytes, got %d)", offset, length, len(buf))
+	}
+	return buf, nil
+}
+
+func isPathWithinDir(dir, candidate string) bool {
+	dir = filepath.Clean(dir)
+	candidate = filepath.Clean(candidate)
+	if candidate == dir {
+		return true
+	}
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// ensureParentWithinDest validates the existing ancestors of target's parent
+// via EvalSymlinks, creates the parent directories, re-validates the resolved
+// parent, and returns the resolved parent directory inside dest.
+func ensureParentWithinDest(cleanDest, resolvedDest, target string) (string, error) {
+	parent := filepath.Dir(target)
+	existing := parent
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		}
+		if existing == cleanDest {
+			break
+		}
+		up := filepath.Dir(existing)
+		if up == existing {
+			break
+		}
+		existing = up
+	}
+	resolvedExisting, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return "", fmt.Errorf("format: resolve parent directory %q: %w", existing, err)
+	}
+	if !isPathWithinDir(resolvedDest, resolvedExisting) {
+		return "", fmt.Errorf("format: parent directory %q resolves outside destination %q", existing, resolvedDest)
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", err
+	}
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", fmt.Errorf("format: resolve parent directory %q: %w", parent, err)
+	}
+	if !isPathWithinDir(resolvedDest, resolvedParent) {
+		return "", fmt.Errorf("format: parent directory %q resolves outside destination %q", parent, resolvedDest)
+	}
+	info, err := os.Stat(resolvedParent)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("format: parent %q is not a directory", parent)
+	}
+	return resolvedParent, nil
+}
+
+// existingParentWithinDest validates target's parent without creating it.
+// It reports exists=false when the parent does not exist at all.
+func existingParentWithinDest(cleanDest, resolvedDest, target string) (string, bool, error) {
+	parent := filepath.Dir(target)
+	if _, err := os.Lstat(parent); err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", false, fmt.Errorf("format: resolve parent directory %q: %w", parent, err)
+	}
+	if !isPathWithinDir(resolvedDest, resolvedParent) {
+		return "", false, fmt.Errorf("format: parent directory %q resolves outside destination %q", parent, resolvedDest)
+	}
+	info, err := os.Stat(resolvedParent)
+	if err != nil {
+		return "", false, err
+	}
+	if !info.IsDir() {
+		return "", false, fmt.Errorf("format: parent %q is not a directory", parent)
+	}
+	return resolvedParent, true, nil
+}
+
+func validateSymlinkTarget(cleanDest, resolvedDest, resolvedParent, linkTarget string) error {
+	return validateSymlinkTargetDepth(cleanDest, resolvedDest, resolvedParent, linkTarget, 0)
+}
+
+func validateSymlinkTargetDepth(cleanDest, resolvedDest, resolvedParent, linkTarget string, depth int) error {
+	if depth > 40 {
+		return fmt.Errorf("format: symlink target %q has too many levels of indirection", linkTarget)
+	}
+	if strings.TrimSpace(linkTarget) == "" {
+		return fmt.Errorf("format: symlink with empty target")
+	}
+	var candidate string
+	if filepath.IsAbs(linkTarget) {
+		candidate = filepath.Clean(linkTarget)
+	} else {
+		candidate = filepath.Join(resolvedParent, linkTarget)
+	}
+	if !isPathWithinDir(resolvedDest, candidate) && !isPathWithinDir(cleanDest, candidate) {
+		return fmt.Errorf("format: symlink target %q resolves outside destination %q", linkTarget, resolvedDest)
+	}
+	// Resolve the longest existing ancestor (candidate itself when it exists)
+	// to catch symlink chains that ultimately point outside, including
+	// dangling chains EvalSymlinks cannot fully resolve.
+	existing := candidate
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		}
+		up := filepath.Dir(existing)
+		if up == existing {
+			break
+		}
+		existing = up
+	}
+	if _, err := os.Lstat(existing); err != nil {
+		return nil
+	}
+	if resolved, err := filepath.EvalSymlinks(existing); err == nil {
+		if !isPathWithinDir(resolvedDest, resolved) {
+			return fmt.Errorf("format: symlink target %q resolves outside destination %q", linkTarget, resolvedDest)
+		}
+		return nil
+	}
+	// EvalSymlinks failed (e.g. dangling symlink): follow one link manually.
+	if info, err := os.Lstat(existing); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		next, err := os.Readlink(existing)
+		if err != nil {
+			return err
+		}
+		return validateSymlinkTargetDepth(cleanDest, resolvedDest, filepath.Dir(existing), next, depth+1)
+	}
+	return nil
+}
+
+// materializeArtifact unpacks a verified artifact into destDir, refusing
+// symlink escapes and masking setuid/setgid/sticky bits on created files.
 func materializeArtifact(art *Artifact, destDir string) error {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return err
 	}
+	cleanDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	cleanDest = filepath.Clean(cleanDest)
+	resolvedDest, err := filepath.EvalSymlinks(cleanDest)
+	if err != nil {
+		return fmt.Errorf("format: resolve dest %q: %w", destDir, err)
+	}
+	resolvedDest = filepath.Clean(resolvedDest)
+
 	f, err := os.Open(art.Path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	cleanDest := filepath.Clean(destDir)
 	for _, ent := range art.Entries {
 		cleanRel := filepath.ToSlash(filepath.Clean(ent.Path))
 		if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "..") || strings.HasPrefix(cleanRel, "/") {
 			return fmt.Errorf("format: unsafe path %q in artifact", ent.Path)
 		}
 		target := filepath.Join(cleanDest, filepath.FromSlash(cleanRel))
+
 		if ent.Kind == EntryWhiteout {
-			_ = os.RemoveAll(target)
+			resolvedParent, exists, err := existingParentWithinDest(cleanDest, resolvedDest, target)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			actual := filepath.Join(resolvedParent, filepath.Base(target))
+			info, err := os.Lstat(actual)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := os.RemoveAll(actual); err != nil {
+					return err
+				}
+			} else if err := os.Remove(actual); err != nil {
+				// Remove the link/file itself; never follow a symlink.
+				return err
+			}
 			continue
 		}
+
+		resolvedParent, err := ensureParentWithinDest(cleanDest, resolvedDest, target)
+		if err != nil {
+			return err
+		}
+		actualTarget := filepath.Join(resolvedParent, filepath.Base(target))
+
 		switch ent.Kind {
 		case EntryDir:
-			mode := fs.FileMode(ent.Mode)
+			mode := fs.FileMode(ent.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o755
 			}
-			if err := os.MkdirAll(target, mode); err != nil {
+			if info, err := os.Lstat(actualTarget); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					// A directory symlink is only acceptable when it resolves
+					// to a directory inside dest; regular files below still
+					// refuse to write through a final symlink component.
+					resolved, err := filepath.EvalSymlinks(actualTarget)
+					if err != nil {
+						return fmt.Errorf("format: resolve directory %q: %w", ent.Path, err)
+					}
+					if !isPathWithinDir(resolvedDest, resolved) {
+						return fmt.Errorf("format: refusing to materialize directory %q through symlink outside destination", ent.Path)
+					}
+					rinfo, err := os.Stat(resolved)
+					if err != nil {
+						return err
+					}
+					if !rinfo.IsDir() {
+						return fmt.Errorf("format: cannot materialize directory %q over non-directory", ent.Path)
+					}
+					continue
+				}
+				if !info.IsDir() {
+					return fmt.Errorf("format: cannot materialize directory %q over non-directory", ent.Path)
+				}
+				continue
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.MkdirAll(actualTarget, mode); err != nil {
 				return err
 			}
 		case EntrySymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := validateSymlinkTarget(cleanDest, resolvedDest, resolvedParent, ent.Target); err != nil {
 				return err
 			}
-			_ = os.RemoveAll(target)
-			if err := os.Symlink(ent.Target, target); err != nil {
+			if info, err := os.Lstat(actualTarget); err == nil {
+				if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+					if err := os.RemoveAll(actualTarget); err != nil {
+						return err
+					}
+				} else if err := os.Remove(actualTarget); err != nil {
+					return err
+				}
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.Symlink(ent.Target, actualTarget); err != nil {
 				return err
 			}
 		case EntryFile:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+			if ent.PackedLen > MaxEntryBytes || ent.RawLen > MaxEntryBytes {
+				return fmt.Errorf("format: entry %q exceeds maximum entry size %d bytes", ent.Path, MaxEntryBytes)
 			}
-			buf := make([]byte, ent.PackedLen)
-			if _, err := f.ReadAt(buf, int64(art.Header.PayloadOffset+ent.Offset)); err != nil {
+			if ent.Offset > art.Header.PayloadLength || ent.PackedLen > art.Header.PayloadLength-ent.Offset {
+				return fmt.Errorf("format: entry %q exceeds payload bounds", ent.Path)
+			}
+			buf, err := readBoundedSection(f, art.Header.PayloadOffset+ent.Offset, ent.PackedLen, MaxEntryBytes)
+			if err != nil {
 				return err
 			}
 			raw, err := decompressEntry(ent, buf)
 			if err != nil {
 				return err
 			}
-			mode := fs.FileMode(ent.Mode)
+			// Mask off setuid/setgid/sticky and any other non-perm bits.
+			mode := fs.FileMode(ent.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o644
 			}
-			if err := os.WriteFile(target, raw, mode); err != nil {
+			if info, err := os.Lstat(actualTarget); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("format: refusing to write file %q through symlink", ent.Path)
+				}
+				if info.IsDir() {
+					return fmt.Errorf("format: cannot write file %q over directory", ent.Path)
+				}
+				if err := os.Remove(actualTarget); err != nil {
+					return err
+				}
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			out, err := os.OpenFile(actualTarget, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+			if err != nil {
+				return err
+			}
+			if _, err := out.Write(raw); err != nil {
+				_ = out.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
 				return err
 			}
 		}
@@ -697,6 +1027,9 @@ func materializeArtifact(art *Artifact, destDir string) error {
 }
 
 func decompressEntry(ent Entry, buf []byte) ([]byte, error) {
+	if ent.RawLen > MaxEntryBytes || ent.PackedLen > MaxEntryBytes || uint64(len(buf)) > MaxEntryBytes {
+		return nil, fmt.Errorf("format: entry %q exceeds maximum entry size %d bytes", ent.Path, MaxEntryBytes)
+	}
 	if !ent.Compressed {
 		return buf, nil
 	}
@@ -705,7 +1038,20 @@ func decompressEntry(ent Entry, buf []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer zr.Close()
-	return io.ReadAll(zr)
+	// Bound decompression by both the declared raw length (when set) and the
+	// absolute entry limit so a gzip bomb cannot force unbounded allocation.
+	limit := MaxEntryBytes
+	if ent.RawLen > 0 && ent.RawLen < limit {
+		limit = ent.RawLen
+	}
+	raw, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(raw)) > limit {
+		return nil, fmt.Errorf("format: decompressed entry %q exceeds declared raw length %d bytes", ent.Path, limit)
+	}
+	return raw, nil
 }
 
 func alignUp(n, align uint64) uint64 {

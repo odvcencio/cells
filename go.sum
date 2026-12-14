@@ -28,8 +28,8 @@ github.com/jackc/puddle/v2 v2.2.2 h1:PR8nw+E/1w0GLuRFSmiioY6UooMp6KJv0/61nB7icHo
 github.com/jackc/puddle/v2 v2.2.2/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
 github.com/klauspost/cpuid/v2 v2.0.9 h1:lgaqFMSdTdQYdZ04uHyN2d/eKdOMyi2YLSvlQIBFYa4=
 github.com/klauspost/cpuid/v2 v2.0.9/go.mod h1:FInQzS24/EEf25PyTYn52gqo7WaD8xa0213Md/qVLRg=
-github.com/odvcencio/eusocia v0.3.0 h1:xiZxQ8pPHI1N9CVZNUss5fzuw4fdQtWODt8leoDJiT0=
-github.com/odvcencio/eusocia v0.3.0/go.mod h1:+GX7zlpbGG2C+Y1gXWhpjbcV+c/H1jUrwFuynsI/Bn0=
+github.com/odvcencio/eusocia v0.5.1 h1:8MwIjjnMoH6yQZhxO8w2b/TZo2fAo1WvQpFJt1TdLWc=
+github.com/odvcencio/eusocia v0.5.1/go.mod h1:+GX7zlpbGG2C+Y1gXWhpjbcV+c/H1jUrwFuynsI/Bn0=
 github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e h1:uE7p0ZqeMTVCvyvgyug3WXwc83xmsuC8Sjmi9x9CGqc=
 github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e/go.mod h1:hBVkghd0paaYAVwd2087vfwdeU984bQbMo9LvpE0moo=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=

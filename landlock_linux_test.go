@@ -59,15 +59,17 @@ func TestLinuxLandlockConfinement(t *testing.T) {
 	exit2, err := inst.Exec(context.Background(), Command{
 		Command: "printf 'pwned' > " + escapePath,
 	}, Streams{Stdout: &outBuf, Stderr: &errBuf})
-	if err == nil && exit2.Code == 0 {
-		t.Fatalf("expected Landlock to deny write to %s, but command succeeded", escapePath)
+	if err != nil {
+		t.Fatalf("outside write Exec returned error %v (want nil with non-zero exit code), code=%d stderr=%s", err, exit2.Code, errBuf.String())
+	}
+	if exit2.Code == 0 {
+		t.Fatalf("expected Landlock to deny write to %s, but command exited 0 (stderr=%s)", escapePath, errBuf.String())
 	}
 	if _, serr := os.Stat(escapePath); !os.IsNotExist(serr) {
 		t.Fatalf("outside escape file %s was created despite Landlock", escapePath)
 	}
-	if !strings.Contains(strings.ToLower(errBuf.String()), "permission denied") &&
-		!strings.Contains(strings.ToLower(errBuf.String()), "operation not permitted") &&
-		!strings.Contains(strings.ToLower(errBuf.String()), "cannot create") {
-		t.Logf("stderr on blocked outside write (code=%d): %s", exit2.Code, errBuf.String())
+	stderrLower := strings.ToLower(errBuf.String())
+	if !strings.Contains(stderrLower, "permission denied") && !strings.Contains(stderrLower, "operation not permitted") {
+		t.Fatalf("expected stderr containing %q or %q on blocked outside write, got code=%d stderr=%q", "permission denied", "operation not permitted", exit2.Code, errBuf.String())
 	}
 }

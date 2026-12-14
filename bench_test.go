@@ -15,7 +15,9 @@ import (
 
 func BenchmarkCellInstantiateExec(b *testing.B) {
 	ws := b.TempDir()
-	_ = os.WriteFile(filepath.Join(ws, "main.txt"), []byte("hello"), 0o644)
+	if err := os.WriteFile(filepath.Join(ws, "main.txt"), []byte("hello"), 0o644); err != nil {
+		b.Fatal(err)
+	}
 	rt, err := New(WithWorkDir(ws), WithStateDir(b.TempDir()), WithCacheDir(b.TempDir()), WithZygoteWarmup(8))
 	if err != nil {
 		b.Fatal(err)
@@ -31,17 +33,30 @@ func BenchmarkCellInstantiateExec(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := inst.Exec(context.Background(), Command{Command: "true"}, Streams{}); err != nil {
-			_ = inst.Destroy(context.Background())
+		exit, err := inst.Exec(context.Background(), Command{Command: "true"}, Streams{})
+		if err != nil {
+			if derr := inst.Destroy(context.Background()); derr != nil {
+				b.Error(derr)
+			}
 			b.Fatal(err)
 		}
-		_ = inst.Destroy(context.Background())
+		if exit.Code != 0 {
+			if derr := inst.Destroy(context.Background()); derr != nil {
+				b.Error(derr)
+			}
+			b.Fatalf("exec exit code = %d", exit.Code)
+		}
+		if err := inst.Destroy(context.Background()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func BenchmarkCellBranch(b *testing.B) {
 	ws := b.TempDir()
-	_ = os.WriteFile(filepath.Join(ws, "base.txt"), []byte("base"), 0o644)
+	if err := os.WriteFile(filepath.Join(ws, "base.txt"), []byte("base"), 0o644); err != nil {
+		b.Fatal(err)
+	}
 	rt, err := New(WithWorkDir(ws), WithStateDir(b.TempDir()), WithCacheDir(b.TempDir()), WithZygoteWarmup(8))
 	if err != nil {
 		b.Fatal(err)
@@ -55,7 +70,11 @@ func BenchmarkCellBranch(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer parent.Destroy(context.Background())
+	defer func() {
+		if err := parent.Destroy(context.Background()); err != nil {
+			b.Error(err)
+		}
+	}()
 	if err := parent.WriteFile("delta.txt", bytes.Repeat([]byte("x"), 4096), 0o644); err != nil {
 		b.Fatal(err)
 	}
@@ -66,13 +85,17 @@ func BenchmarkCellBranch(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		_ = child.Destroy(context.Background())
+		if err := child.Destroy(context.Background()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func BenchmarkCellParallel8(b *testing.B) {
 	ws := b.TempDir()
-	_ = os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("base"), 0o644)
+	if err := os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("base"), 0o644); err != nil {
+		b.Fatal(err)
+	}
 	rt, err := New(WithWorkDir(ws), WithStateDir(b.TempDir()), WithCacheDir(b.TempDir()), WithZygoteWarmup(8))
 	if err != nil {
 		b.Fatal(err)
@@ -91,10 +114,18 @@ func BenchmarkCellParallel8(b *testing.B) {
 				defer wg.Done()
 				inst, ierr := rt.Instantiate(context.Background(), resolved, "")
 				if ierr != nil {
+					b.Error(ierr)
 					return
 				}
-				_, _ = inst.Exec(context.Background(), Command{Command: fmt.Sprintf("printf '%d' > shared.txt", id)}, Streams{})
-				_ = inst.Destroy(context.Background())
+				exit, eerr := inst.Exec(context.Background(), Command{Command: fmt.Sprintf("printf '%d' > shared.txt", id)}, Streams{})
+				if eerr != nil {
+					b.Error(eerr)
+				} else if exit.Code != 0 {
+					b.Errorf("exec exit code = %d", exit.Code)
+				}
+				if derr := inst.Destroy(context.Background()); derr != nil {
+					b.Error(derr)
+				}
 			}(w)
 		}
 		wg.Wait()
@@ -104,7 +135,9 @@ func BenchmarkCellParallel8(b *testing.B) {
 func BenchmarkPackMaterialize_CellVsOCI(b *testing.B) {
 	src := b.TempDir()
 	for i := 0; i < 8; i++ {
-		_ = os.WriteFile(filepath.Join(src, fmt.Sprintf("f%d.txt", i)), bytes.Repeat([]byte("cells-bench-"), 128), 0o644)
+		if err := os.WriteFile(filepath.Join(src, fmt.Sprintf("f%d.txt", i)), bytes.Repeat([]byte("cells-bench-"), 128), 0o644); err != nil {
+			b.Fatal(err)
+		}
 	}
 	cellPath := filepath.Join(b.TempDir(), "bench.cell")
 	if _, err := format.Pack(src, cellPath, format.PackOptions{Name: "bench", Compress: true}); err != nil {

@@ -112,6 +112,7 @@ func runHostCommand(ctx context.Context, dir string, env []string, command Comma
 	cmd.Stdin = streams.Stdin
 	cmd.Stdout = streams.Stdout
 	cmd.Stderr = streams.Stderr
+	configureHostProcessGroup(cmd)
 
 	start := time.Now()
 	runErr := cmd.Run()

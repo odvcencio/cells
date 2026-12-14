@@ -316,6 +316,13 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 			ns = "default"
 		}
 		hostCache := filepath.Join(r.cacheDir, "mounts", safeSeg(ns), safeSeg(cm.Name))
+		absMountsRoot, aerr := filepath.Abs(filepath.Join(r.cacheDir, "mounts"))
+		absHostCache, herr := filepath.Abs(hostCache)
+		relToMounts, rerr := filepath.Rel(absMountsRoot, absHostCache)
+		if aerr != nil || herr != nil || rerr != nil || relToMounts == "." || relToMounts == ".." || strings.HasPrefix(relToMounts, ".."+string(filepath.Separator)) {
+			_ = workspace.RemoveTree(slot.RootDir)
+			return nil, fmt.Errorf("cells: cache mount %q path %q escapes mounts dir %q", cm.Name, hostCache, filepath.Join(r.cacheDir, "mounts"))
+		}
 		if err := os.MkdirAll(hostCache, 0o755); err != nil {
 			_ = workspace.RemoveTree(slot.RootDir)
 			return nil, fmt.Errorf("cells: create cache mount %s: %w", cm.Name, err)
@@ -430,13 +437,16 @@ func (i *Instance) WriteFile(rel string, data []byte, perm os.FileMode) error {
 // Branch clones this Cell's current CoW workspace delta in O(changed files)
 // into a new independent Instance sharing the same BaseDir and policy.
 func (i *Instance) Branch(ctx context.Context) (*Instance, error) {
+	// Hold i.mu across the state check, CopyUpperDir and child
+	// construction so a concurrent Exec/WriteFile/Destroy (all of which
+	// take i.mu) cannot mutate or delete srcUpper mid-copy, and so the
+	// child is built from a consistent snapshot.
 	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.destroyed {
-		i.mu.Unlock()
 		return nil, fmt.Errorf("cells: instance %s is destroyed", i.id)
 	}
 	if i.rt == nil {
-		i.mu.Unlock()
 		return nil, fmt.Errorf("cells: instance %s has no runtime", i.id)
 	}
 	rt := i.rt
@@ -455,7 +465,6 @@ func (i *Instance) Branch(ctx context.Context) (*Instance, error) {
 		}
 	}
 	caches := append([]resolvedCacheMount(nil), i.cacheMounts...)
-	i.mu.Unlock()
 
 	slot, err := rt.zygote.Acquire()
 	if err != nil {
@@ -486,12 +495,16 @@ func (i *Instance) Branch(ctx context.Context) (*Instance, error) {
 		cacheMounts: caches,
 	}
 	if len(pendingDeletes) > 0 && childUsesOverlay {
-		_, err := child.Exec(ctx, Command{
+		exit, err := child.Exec(ctx, Command{
 			Argv: append([]string{"rm", "-f", "--"}, pendingDeletes...),
 		}, Streams{})
 		if err != nil {
 			_ = child.Destroy(context.Background())
 			return nil, fmt.Errorf("cells: branch replay deletes: %w", err)
+		}
+		if exit.Code != 0 {
+			_ = child.Destroy(context.Background())
+			return nil, fmt.Errorf("cells: branch replay deletes: rm exited with code %d (reason %q)", exit.Code, exit.Reason)
 		}
 	}
 	return child, nil
@@ -686,17 +699,39 @@ func sha256String(s string) string {
 }
 
 func safeSeg(s string) string {
+	trimmed := strings.TrimSpace(s)
+	altered := trimmed != s
 	var b strings.Builder
-	for _, r := range strings.TrimSpace(s) {
+	for _, r := range trimmed {
 		switch {
 		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
 			b.WriteRune(r)
 		default:
+			altered = true
 			b.WriteByte('_')
 		}
 	}
-	if b.Len() == 0 {
-		return "default"
+	res := b.String()
+	if res == "" {
+		res = "default"
+		altered = true
 	}
-	return b.String()
+	if strings.Trim(res, ".") == "" {
+		// ".", "..", "..." are current/parent-dir segments (or resemble
+		// them); never emit them as a path segment.
+		res = "dot"
+		altered = true
+	}
+	if len(res) > 96 {
+		res = res[:96]
+		altered = true
+	}
+	if altered {
+		// Characters were replaced/trimmed/collapsed, so distinct inputs
+		// (e.g. "a/b", "a:b" and "a_b") could otherwise collide. A short
+		// SHA-256 suffix of the original input keeps them distinct.
+		sum := sha256.Sum256([]byte(s))
+		res += "-" + hex.EncodeToString(sum[:6])
+	}
+	return res
 }

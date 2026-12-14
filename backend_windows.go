@@ -27,9 +27,10 @@ func (windowsJobBackend) Probe(_ context.Context) (Capabilities, error) {
 		ExecutionArch:    runtime.GOARCH,
 		PrivateWorkspace: true,
 		CopyOnWrite:      true,
-		PIDLimit:         true,
-		Backend:          "windows-job",
-		MaxTier:          uint8(TierWorkspace),
+		// PIDLimit stays false: the Job Object below sets only
+		// kill-on-job-close, not an active-process (PID) limit.
+		Backend: "windows-job",
+		MaxTier: uint8(TierWorkspace),
 	}
 	if _, err := exec.LookPath("wsl.exe"); err == nil {
 		if cmd := exec.Command("wsl.exe", "--status"); cmd.Run() == nil {
@@ -104,17 +105,24 @@ func (b windowsJobBackend) Execute(ctx context.Context, req backendExecRequest) 
 		return Exit{Code: 1, Reason: "invalid command"}, err
 	}
 
-	jobHandle, _, _ := procCreateJobObjectW.Call(0, 0)
-	if jobHandle != 0 {
-		defer procCloseHandle.Call(jobHandle)
+	jobHandle, _, jobErr := procCreateJobObjectW.Call(0, 0)
+	if jobHandle == 0 {
+		err := fmt.Errorf("cells: create windows job object: %v", jobErr)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+	defer procCloseHandle.Call(jobHandle)
+	{
 		var info jobObjectExtendedLimitInfo
 		info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
-		_, _, _ = procSetInfoJobObject.Call(
+		if ok, _, serr := procSetInfoJobObject.Call(
 			jobHandle,
 			uintptr(jobObjectExtendedLimitInformation),
 			uintptr(unsafe.Pointer(&info)),
 			unsafe.Sizeof(info),
-		)
+		); ok == 0 {
+			err := fmt.Errorf("cells: set windows job object limits: %v", serr)
+			return Exit{Code: 1, Reason: err.Error()}, err
+		}
 	}
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -128,13 +136,27 @@ func (b windowsJobBackend) Execute(ctx context.Context, req backendExecRequest) 
 	if err := cmd.Start(); err != nil {
 		return Exit{Code: 1, Reason: err.Error(), Duration: time.Since(start)}, err
 	}
-	if jobHandle != 0 && cmd.Process != nil {
-		ph, _, _ := procOpenProcess.Call(uintptr(processSetQuota|processTerminate), 0, uintptr(cmd.Process.Pid))
-		if ph != 0 {
-			_, _, _ = procAssignProcToJobObj.Call(jobHandle, ph)
-			_, _, _ = procCloseHandle.Call(ph)
+	failWithoutJob := func(err error) (Exit, error) {
+		// Never leave a started process running outside the Job
+		// Object that promises kill-on-close cleanup.
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 		}
+		return Exit{Code: 1, Reason: err.Error(), Duration: time.Since(start)}, err
 	}
+	if cmd.Process == nil {
+		return failWithoutJob(fmt.Errorf("cells: windows job assign: process not started"))
+	}
+	ph, _, openErr := procOpenProcess.Call(uintptr(processSetQuota|processTerminate), 0, uintptr(cmd.Process.Pid))
+	if ph == 0 {
+		return failWithoutJob(fmt.Errorf("cells: open process for windows job assignment: %v", openErr))
+	}
+	if ok, _, assignErr := procAssignProcToJobObj.Call(jobHandle, ph); ok == 0 {
+		_, _, _ = procCloseHandle.Call(ph)
+		return failWithoutJob(fmt.Errorf("cells: assign process to windows job object: %v", assignErr))
+	}
+	_, _, _ = procCloseHandle.Call(ph)
 	runErr := cmd.Wait()
 	return exitFromRunErr(cmd, runErr, time.Since(start), ctx)
 }

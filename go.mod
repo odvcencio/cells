@@ -2,7 +2,7 @@ module github.com/odvcencio/cells
 
 go 1.26.11
 
-require github.com/odvcencio/eusocia v0.3.0
+require github.com/odvcencio/eusocia v0.5.1
 
 require (
 	github.com/BurntSushi/toml v1.6.0 // indirect

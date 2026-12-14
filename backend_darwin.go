@@ -32,7 +32,10 @@ func (darwinSandboxBackend) Probe(_ context.Context) (Capabilities, error) {
 	}
 	if _, err := exec.LookPath("sandbox-exec"); err == nil {
 		caps.NetworkIsolation = true
-		caps.MaxTier = uint8(TierHardened)
+		// Seatbelt profile starts from (allow default) and only
+		// restricts writes/network; it does not provide the kernel
+		// isolation promised by TierHardened.
+		caps.MaxTier = uint8(TierWorkspace)
 	}
 	if out, err := exec.Command("sysctl", "-n", "kern.hv_support").Output(); err == nil {
 		if strings.TrimSpace(string(out)) == "1" {
@@ -54,6 +57,9 @@ func (b darwinSandboxBackend) PrepareInstance(ctx context.Context, _ string, _ s
 }
 
 func (b darwinSandboxBackend) Execute(ctx context.Context, req backendExecRequest) (Exit, error) {
+	if req.Tier >= TierHardened {
+		return Exit{Code: 1, Reason: "tier exceeds darwin-sandbox max tier"}, fmt.Errorf("cells: darwin-sandbox supports max tier %d, requested tier %d", TierWorkspace, req.Tier)
+	}
 	workDir := effectiveWorkDir(req.UpperDir, req.WorkspaceRel)
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
 	argv, err := commandArgv(req.Command)

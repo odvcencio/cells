@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -34,8 +35,15 @@ func TestRuntimeProbeIsolationPatchAndRollback(t *testing.T) {
 		t.Fatalf("Probe: %v", err)
 	}
 	if runtime.GOOS == "linux" {
-		if caps.Backend != "linux-ns" || !caps.OverlayFS || caps.MaxTier < uint8(TierHardened) {
+		if caps.Backend != "linux-ns" || !caps.OverlayFS {
 			t.Fatalf("unexpected Linux caps = %+v", caps)
+		}
+		if caps.LandlockABI >= 1 {
+			if caps.MaxTier < uint8(TierHardened) {
+				t.Fatalf("Linux caps should support TierHardened with Landlock ABI >= 1: %+v", caps)
+			}
+		} else if caps.MaxTier >= uint8(TierHardened) {
+			t.Fatalf("Linux caps advertise TierHardened without Landlock ABI >= 1: %+v", caps)
 		}
 	}
 
@@ -294,5 +302,104 @@ func TestInstanceBranchAndReadWriteFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ws, "drop.txt")); !os.IsNotExist(err) {
 		t.Fatalf("expected host drop.txt to be deleted by b1.ApplyPatch")
+	}
+}
+
+func TestSafeSegTraversalAndCollisionResistance(t *testing.T) {
+	base := filepath.Join(string(filepath.Separator), "cache", "mounts")
+	for _, in := range []string{".", "..", "...", "../evil", "../../etc/passwd", "/etc/passwd", `a\b`, "a/b", ""} {
+		seg := safeSeg(in)
+		if seg == "" || seg == "." || seg == ".." {
+			t.Fatalf("safeSeg(%q) = %q, want a non-traversal segment", in, seg)
+		}
+		if strings.Contains(seg, "/") || strings.Contains(seg, "\\") {
+			t.Fatalf("safeSeg(%q) = %q contains a path separator", in, seg)
+		}
+		joined := filepath.Join(base, seg)
+		rel, err := filepath.Rel(base, joined)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Fatalf("safeSeg(%q)=%q escapes mounts root: joined=%q rel=%q err=%v", in, seg, joined, rel, err)
+		}
+	}
+
+	// Distinct inputs whose sanitized forms would previously collide must differ.
+	pairs := [][2]string{
+		{"a/b", "a_b"},
+		{"a:b", "a_b"},
+		{"a b", "a_b"},
+		{"a?b", "a_b"},
+		{".", ".."},
+		{"", "default"},
+		{"../x", ".._x"},
+		{"foo/bar", "foo_bar"},
+	}
+	for _, p := range pairs {
+		if safeSeg(p[0]) == safeSeg(p[1]) {
+			t.Fatalf("safeSeg collision: safeSeg(%q) == safeSeg(%q) == %q", p[0], p[1], safeSeg(p[0]))
+		}
+	}
+	if safeSeg("a/b") == "a_b" || !strings.HasPrefix(safeSeg("a/b"), "a_b-") {
+		t.Fatalf("safeSeg(%q) = %q, want sanitized name with hash suffix", "a/b", safeSeg("a/b"))
+	}
+	if safeSeg("gocache") != "gocache" || safeSeg("default") != "default" {
+		t.Fatalf("safeSeg must preserve already-safe names: gocache=%q default=%q", safeSeg("gocache"), safeSeg("default"))
+	}
+	if safeSeg("a/b") != safeSeg("a/b") {
+		t.Fatalf("safeSeg must be deterministic")
+	}
+
+	// A resolved host cache path built from hostile namespace/name stays strictly under <cacheDir>/mounts.
+	mountsRoot := filepath.Join(t.TempDir(), "mounts")
+	for _, name := range []string{"..", "../../evil", "/etc/passwd", "a/b", ".", ""} {
+		hostCache := filepath.Join(mountsRoot, safeSeg(".."), safeSeg(name))
+		rel, err := filepath.Rel(mountsRoot, hostCache)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Fatalf("cache path for name %q = %q escapes %q (rel=%q err=%v)", name, hostCache, mountsRoot, rel, err)
+		}
+	}
+}
+
+func TestTierHardenedFailsClosedWhenUnsupported(t *testing.T) {
+	ws := t.TempDir()
+	// host-cow only supports TierWorkspace, so TierHardened must fail closed.
+	rt, err := New(WithWorkDir(ws), WithStateDir(filepath.Join(t.TempDir(), "state")), WithCacheDir(filepath.Join(t.TempDir(), "cache")), WithBackend("host-cow"))
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	defer rt.Close()
+
+	caps, err := rt.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if caps.MaxTier >= uint8(TierHardened) {
+		t.Skipf("host-cow unexpectedly supports TierHardened: %+v", caps)
+	}
+	if _, err := rt.Resolve(context.Background(), Spec{MinimumTier: TierHardened}); err == nil {
+		t.Fatal("expected Resolve to fail closed for TierHardened when unsupported (host-cow)")
+	}
+	if _, err := (hostCoWBackend{}).PrepareInstance(context.Background(), t.TempDir(), ws, TierHardened); err == nil {
+		t.Fatal("expected PrepareInstance to fail closed for TierHardened on host-cow")
+	}
+
+	// On Linux without Landlock ABI >= 1, linux-ns must not advertise TierHardened.
+	if runtime.GOOS == "linux" {
+		rt2, err := New(WithWorkDir(ws), WithStateDir(filepath.Join(t.TempDir(), "state")), WithCacheDir(filepath.Join(t.TempDir(), "cache")))
+		if err != nil {
+			t.Fatalf("New linux runtime: %v", err)
+		}
+		defer rt2.Close()
+		caps2, err := rt2.Probe(context.Background())
+		if err != nil {
+			t.Fatalf("Probe linux: %v", err)
+		}
+		if caps2.Backend == "linux-ns" && caps2.LandlockABI < 1 {
+			if caps2.MaxTier >= uint8(TierHardened) {
+				t.Fatalf("linux-ns advertises TierHardened without Landlock ABI >= 1: %+v", caps2)
+			}
+			if _, err := rt2.Resolve(context.Background(), Spec{MinimumTier: TierHardened}); err == nil {
+				t.Fatal("expected Resolve to fail closed for TierHardened without Landlock on linux-ns")
+			}
+		}
 	}
 }

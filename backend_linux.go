@@ -76,8 +76,9 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			ExecutionArch: runtime.GOARCH,
 			Backend:       "linux-ns",
 		}
-		if _, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
+		if kvm, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
 			caps.KVM = true
+			_ = kvm.Close()
 		}
 		if abi := probeLandlockABI(); abi > 0 {
 			caps.Landlock = true
@@ -90,7 +91,11 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			caps.PIDLimit = true
 			caps.CopyOnWrite = ovOK
 			caps.OverlayFS = ovOK
-			caps.MaxTier = uint8(TierHardened)
+			if caps.LandlockABI >= 1 {
+				caps.MaxTier = uint8(TierHardened)
+			} else {
+				caps.MaxTier = uint8(TierWorkspace)
+			}
 		} else {
 			caps.MaxTier = uint8(TierWorkspace)
 		}
@@ -197,8 +202,14 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
 	caps, _ := b.Probe(ctx)
+	if uint8(req.Tier) > caps.MaxTier {
+		return Exit{Code: 1, Reason: "requested tier exceeds backend max tier"}, fmt.Errorf("cells: TierHardened-or-above requested but backend max tier is %d (fail closed)", caps.MaxTier)
+	}
 	var landlockABI int
-	if req.Tier >= TierHardened && caps.LandlockABI >= 1 {
+	if req.Tier >= TierHardened {
+		if caps.LandlockABI < 1 {
+			return Exit{Code: 1, Reason: "landlock unavailable for TierHardened"}, fmt.Errorf("cells: TierHardened requested but Landlock ABI %d unavailable (fail closed)", caps.LandlockABI)
+		}
 		landlockABI = caps.LandlockABI
 		if !hasCacheMountName(req.CacheMounts, "gocache") && req.TempDir != "" {
 			goCacheDir := filepath.Join(req.TempDir, "gocache")
@@ -404,15 +415,26 @@ func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {
 	if cfg.RootFS != "" {
 		rwPaths = append(rwPaths, "/workspace", "/tmp")
 		for _, cm := range cfg.CacheMounts {
-			if cm.Mode != CacheReadOnly && cm.Target != "" {
-				rwPaths = append(rwPaths, cm.Target)
+			if cm.Mode == CacheReadOnly || cm.Target == "" {
+				continue
+			}
+			// Only grant RW to cache Targets under an allowed subdir.
+			// Dangerous or overlapping targets (/, /dev, /proc, /sys, ..,
+			// system dirs, relative paths) are rejected outright rather
+			// than granted, so a hostile Target cannot widen the sandbox.
+			if clean, ok := validLandlockCacheTarget(cm.Target); ok {
+				rwPaths = append(rwPaths, clean)
 			}
 		}
-		return roPaths, rwPaths
+		return roPaths, dedupeLandlockPaths(rwPaths)
 	}
-	rwPaths = append(rwPaths, cfg.MergedDir)
+	if clean, ok := safeLandlockRWPath(cfg.MergedDir); ok {
+		rwPaths = append(rwPaths, clean)
+	}
 	if cfg.TempDir != "" {
-		rwPaths = append(rwPaths, cfg.TempDir)
+		if clean, ok := safeLandlockRWPath(cfg.TempDir); ok {
+			rwPaths = append(rwPaths, clean)
+		}
 	}
 	for _, cm := range cfg.CacheMounts {
 		if cm.Mode == CacheReadOnly {
@@ -421,11 +443,72 @@ func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {
 			}
 			continue
 		}
-		if cm.HostDir != "" {
-			rwPaths = append(rwPaths, cm.HostDir)
+		if clean, ok := safeLandlockRWPath(cm.HostDir); ok {
+			rwPaths = append(rwPaths, clean)
 		}
 	}
-	return roPaths, rwPaths
+	return roPaths, dedupeLandlockPaths(rwPaths)
+}
+
+// safeLandlockRWPath cleans p and reports whether it may be granted RW
+// access under Landlock. It rejects relative paths, ".." segments, "/"
+// itself, and any path at or under /dev, /proc or /sys (so no cache path
+// can become a prefix overlapping those trees or the read-only "/").
+func safeLandlockRWPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+		return "", false
+	}
+	for _, bad := range []string{"/dev", "/proc", "/sys"} {
+		if clean == bad || strings.HasPrefix(clean, bad+"/") {
+			return "", false
+		}
+	}
+	return clean, true
+}
+
+// validLandlockCacheTarget validates a cache mount Target for use as a
+// Landlock RW path inside a rootfs. The target must be a cleaned absolute
+// path under an allowed subdir (/workspace, /tmp, /cache, /var/cache,
+// /root/.cache or /home); "/", "/dev", "/proc", "/sys", system-wide dirs,
+// any ".." segment and relative paths are rejected.
+func validLandlockCacheTarget(p string) (string, bool) {
+	clean, ok := safeLandlockRWPath(p)
+	if !ok {
+		return "", false
+	}
+	for _, bad := range []string{"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/run"} {
+		if clean == bad || strings.HasPrefix(clean, bad+"/") {
+			return "", false
+		}
+	}
+	for _, allow := range []string{"/workspace", "/tmp", "/var/tmp", "/cache", "/var/cache", "/root/.cache", "/home"} {
+		if clean == allow || strings.HasPrefix(clean, allow+"/") {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
+func dedupeLandlockPaths(paths []string) []string {
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
 }
 
 func hasCacheMountName(mounts []resolvedCacheMount, name string) bool {

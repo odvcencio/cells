@@ -69,3 +69,56 @@ pipeline "cellsmoke" {
 		t.Fatalf("extra.txt leaked onto host workspace")
 	}
 }
+
+func TestBridgeForwardsCachesOnResolveAndInstantiate(t *testing.T) {
+	ws := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter, err := New(cells.WithWorkDir(ws), cells.WithStateDir(stateDir), cells.WithCacheDir(cacheDir))
+	if err != nil {
+		t.Fatalf("New adapter: %v", err)
+	}
+	defer adapter.Close()
+
+	cacheMount := eusocia.CellCacheMount{
+		Name:      "gomod",
+		Target:    ".cache/gomod",
+		Namespace: "testns",
+		Mode:      eusocia.CellCacheMode(cells.CachePrivate),
+	}
+	spec := eusocia.CellSpec{
+		Workspace: ws,
+		Network:   eusocia.CellNetworkPolicy{Mode: "none"},
+		Caches:    []eusocia.CellCacheMount{cacheMount},
+	}
+
+	resolved, err := adapter.Resolve(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if len(resolved.Spec.Caches) != 1 {
+		t.Fatalf("Resolve dropped caches: got %+v, want 1 cache %+v", resolved.Spec.Caches, cacheMount)
+	}
+	if got := resolved.Spec.Caches[0]; got != cacheMount {
+		t.Fatalf("Resolve cache mismatch: got %+v, want %+v", got, cacheMount)
+	}
+
+	inst, err := adapter.Instantiate(context.Background(), resolved, "")
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Destroy(context.Background())
+
+	// cells.Runtime.Instantiate creates <cacheDir>/mounts/<ns>/<name> only
+	// from Resolved.Spec.Caches, so its presence proves Instantiate forwarded
+	// resolved.Spec.Caches into cells.Spec.Caches instead of dropping them.
+	mountDir := filepath.Join(cacheDir, "mounts", "testns", "gomod")
+	fi, err := os.Stat(mountDir)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("cache mount dir %s not created after Instantiate: fi=%v err=%v", mountDir, fi, err)
+	}
+}

@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,10 +53,38 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = fmt.Errorf("unknown command %q", args[0])
 	}
 	if err != nil {
+		var ecErr *exitCodeError
+		if errors.As(err, &ecErr) {
+			fmt.Fprintf(stderr, "cells: %v\n", err)
+			if ecErr.Code < 1 || ecErr.Code > 255 {
+				return 1
+			}
+			return ecErr.Code
+		}
 		fmt.Fprintf(stderr, "cells: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// exitCodeError carries a child command's non-zero exit code through
+// cmdRun so run/main can propagate it instead of collapsing it to 1.
+type exitCodeError struct {
+	Code int
+}
+
+func (e *exitCodeError) Error() string {
+	return fmt.Sprintf("command exited with code %d", e.Code)
+}
+
+// nextArg consumes the value following the flag at *i, bounds-checking
+// first so a trailing flag returns an error instead of panicking.
+func nextArg(args []string, i *int, flag string) (string, error) {
+	if *i+1 >= len(args) {
+		return "", fmt.Errorf("%s requires a value", flag)
+	}
+	*i++
+	return args[*i], nil
 }
 
 func printUsage(w io.Writer) {
@@ -81,17 +111,17 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 		case "--json":
 			asJSON = true
 		case "--dir":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--dir requires a value")
+			v, err := nextArg(args, &i, "--dir")
+			if err != nil {
+				return err
 			}
-			dir = args[i]
+			dir = v
 		case "--backend":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--backend requires a value")
+			v, err := nextArg(args, &i, "--backend")
+			if err != nil {
+				return err
 			}
-			backend = args[i]
+			backend = v
 		default:
 			return fmt.Errorf("unexpected flag %q", args[i])
 		}
@@ -130,11 +160,11 @@ func cmdBackends(args []string, stdout io.Writer) error {
 		case "--json":
 			asJSON = true
 		case "--dir":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--dir requires a value")
+			v, err := nextArg(args, &i, "--dir")
+			if err != nil {
+				return err
 			}
-			dir = args[i]
+			dir = v
 		default:
 			return fmt.Errorf("unexpected flag %q", args[i])
 		}
@@ -168,23 +198,41 @@ func cmdPack(args []string, stdout io.Writer) error {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--name":
-			i++
-			opts.Name = args[i]
+			v, err := nextArg(args, &i, "--name")
+			if err != nil {
+				return err
+			}
+			opts.Name = v
 		case "--kind":
-			i++
-			opts.Kind = args[i]
+			v, err := nextArg(args, &i, "--kind")
+			if err != nil {
+				return err
+			}
+			opts.Kind = v
 		case "--profile":
-			i++
-			opts.Profile = args[i]
+			v, err := nextArg(args, &i, "--profile")
+			if err != nil {
+				return err
+			}
+			opts.Profile = v
 		case "--goos":
-			i++
-			opts.GOOS = args[i]
+			v, err := nextArg(args, &i, "--goos")
+			if err != nil {
+				return err
+			}
+			opts.GOOS = v
 		case "--goarch":
-			i++
-			opts.GOARCH = args[i]
+			v, err := nextArg(args, &i, "--goarch")
+			if err != nil {
+				return err
+			}
+			opts.GOARCH = v
 		case "--abi":
-			i++
-			opts.ABI = args[i]
+			v, err := nextArg(args, &i, "--abi")
+			if err != nil {
+				return err
+			}
+			opts.ABI = v
 		case "--compress":
 			opts.Compress = true
 		case "--hugepage":
@@ -217,6 +265,9 @@ func cmdInspect(args []string, stdout io.Writer) error {
 		if a == "--json" {
 			asJSON = true
 			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("unknown flag %q", a)
 		}
 		pos = append(pos, a)
 	}
@@ -255,12 +306,15 @@ func cmdVerify(args []string, stdout io.Writer) error {
 		case "--json":
 			asJSON = true
 		case "--base":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--base requires a path")
+			v, err := nextArg(args, &i, "--base")
+			if err != nil {
+				return err
 			}
-			basePath = args[i]
+			basePath = v
 		default:
+			if strings.HasPrefix(args[i], "-") {
+				return fmt.Errorf("unknown flag %q", args[i])
+			}
 			pos = append(pos, args[i])
 		}
 	}
@@ -320,22 +374,37 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		}
 		switch args[i] {
 		case "--dir":
-			i++
-			dir = args[i]
+			v, err := nextArg(args, &i, "--dir")
+			if err != nil {
+				return err
+			}
+			dir = v
 		case "--backend":
-			i++
-			backend = args[i]
+			v, err := nextArg(args, &i, "--backend")
+			if err != nil {
+				return err
+			}
+			backend = v
 		case "--image":
-			i++
-			image = args[i]
+			v, err := nextArg(args, &i, "--image")
+			if err != nil {
+				return err
+			}
+			image = v
 		case "--network":
-			i++
-			network = args[i]
+			v, err := nextArg(args, &i, "--network")
+			if err != nil {
+				return err
+			}
+			network = v
 		case "--tier":
-			i++
-			t, err := strconv.Atoi(args[i])
+			v, err := nextArg(args, &i, "--tier")
+			if err != nil {
+				return err
+			}
+			t, err := strconv.Atoi(v)
 			if err != nil || t < 0 || t > 2 {
-				return fmt.Errorf("invalid --tier %q", args[i])
+				return fmt.Errorf("invalid --tier %q", v)
 			}
 			tier = cells.Tier(t)
 		case "--json":
@@ -390,13 +459,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	} else {
 		c.Argv = cmdArgs
 	}
-	exit, execErr := inst.Exec(context.Background(), c, cells.Streams{Stdout: stdout, Stderr: stderr})
+	var stdoutW, stderrW io.Writer = stdout, stderr
+	var outBuf, errBuf bytes.Buffer
+	if asJSON {
+		stdoutW, stderrW = &outBuf, &errBuf
+	}
+	exit, execErr := inst.Exec(context.Background(), c, cells.Streams{Stdout: stdoutW, Stderr: stderrW})
 	patch, diffErr := inst.Diff(context.Background(), "")
 	if asJSON {
-		_ = writeJSON(stderr, struct {
-			Exit  cells.Exit  `json:"exit"`
-			Patch cells.Patch `json:"patch"`
-		}{Exit: exit, Patch: patch})
+		if err := writeJSON(stdout, struct {
+			Exit   cells.Exit  `json:"exit"`
+			Patch  cells.Patch `json:"patch"`
+			Stdout string      `json:"stdout"`
+			Stderr string      `json:"stderr"`
+		}{Exit: exit, Patch: patch, Stdout: outBuf.String(), Stderr: errBuf.String()}); err != nil {
+			return err
+		}
 	}
 	if execErr != nil {
 		return execErr
@@ -405,7 +483,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		return diffErr
 	}
 	if exit.Code != 0 {
-		return fmt.Errorf("command exited with code %d", exit.Code)
+		return &exitCodeError{Code: exit.Code}
 	}
 	return nil
 }
@@ -425,42 +503,47 @@ func cmdBench(args []string, stdout io.Writer) error {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--dir":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--dir requires a value")
+			v, err := nextArg(args, &i, "--dir")
+			if err != nil {
+				return err
 			}
-			dir = args[i]
+			dir = v
 		case "--backend":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--backend requires a value")
+			v, err := nextArg(args, &i, "--backend")
+			if err != nil {
+				return err
 			}
-			backend = args[i]
+			backend = v
 		case "--tier":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--tier requires a value")
+			v, err := nextArg(args, &i, "--tier")
+			if err != nil {
+				return err
 			}
-			t, _ := strconv.Atoi(args[i])
+			t, err := strconv.Atoi(v)
+			if err != nil || t < 0 || t > 2 {
+				return fmt.Errorf("invalid --tier %q", v)
+			}
 			tier = cells.Tier(t)
 		case "--iterations":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--iterations requires a value")
+			v, err := nextArg(args, &i, "--iterations")
+			if err != nil {
+				return err
 			}
-			n, _ := strconv.Atoi(args[i])
-			if n > 0 {
-				iters = n
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid --iterations %q", v)
 			}
+			iters = n
 		case "--parallel":
-			i++
-			if i >= len(args) {
-				return fmt.Errorf("--parallel requires a value")
+			v, err := nextArg(args, &i, "--parallel")
+			if err != nil {
+				return err
 			}
-			n, _ := strconv.Atoi(args[i])
-			if n > 0 {
-				parallelN = n
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid --parallel %q", v)
 			}
+			parallelN = n
 		case "--compare":
 			compare = true
 		case "--json":
@@ -534,10 +617,18 @@ func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallel
 		if err != nil {
 			return benchBackendReport{}, err
 		}
-		_, err = inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
+		exit, err := inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
 		if err != nil {
-			_ = inst.Destroy(context.Background())
+			if derr := inst.Destroy(context.Background()); derr != nil {
+				return benchBackendReport{}, derr
+			}
 			return benchBackendReport{}, err
+		}
+		if exit.Code != 0 {
+			if derr := inst.Destroy(context.Background()); derr != nil {
+				return benchBackendReport{}, derr
+			}
+			return benchBackendReport{}, fmt.Errorf("command exited with code %d", exit.Code)
 		}
 		totalExec += time.Since(t0)
 
@@ -545,11 +636,15 @@ func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallel
 		br, berr := inst.Branch(context.Background())
 		if berr == nil {
 			totalBranch += time.Since(b0)
-			_ = br.Destroy(context.Background())
+			if derr := br.Destroy(context.Background()); derr != nil {
+				return benchBackendReport{}, derr
+			}
 		}
 
 		d0 := time.Now()
-		_ = inst.Destroy(context.Background())
+		if derr := inst.Destroy(context.Background()); derr != nil {
+			return benchBackendReport{}, derr
+		}
 		totalDestroy += time.Since(d0)
 	}
 
@@ -567,10 +662,14 @@ func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallel
 					errCh <- ierr
 					return
 				}
-				_, eerr := inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
-				_ = inst.Destroy(context.Background())
-				if eerr != nil {
+				exit, eerr := inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
+				derr := inst.Destroy(context.Background())
+				if derr != nil {
+					errCh <- derr
+				} else if eerr != nil {
 					errCh <- eerr
+				} else if exit.Code != 0 {
+					errCh <- fmt.Errorf("command exited with code %d", exit.Code)
 				}
 			}(w)
 		}
