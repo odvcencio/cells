@@ -1,0 +1,140 @@
+//go:build windows
+
+package cells
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"runtime"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+func availablePlatformBackends() []Backend {
+	return []Backend{windowsJobBackend{}, hostCoWBackend{}}
+}
+
+type windowsJobBackend struct{}
+
+func (windowsJobBackend) Name() string { return "windows-job" }
+
+func (windowsJobBackend) Probe(_ context.Context) (Capabilities, error) {
+	caps := Capabilities{
+		HostOS:           "windows",
+		ExecutionOS:      "windows",
+		ExecutionArch:    runtime.GOARCH,
+		PrivateWorkspace: true,
+		CopyOnWrite:      true,
+		PIDLimit:         true,
+		Backend:          "windows-job",
+		MaxTier:          uint8(TierWorkspace),
+	}
+	if _, err := exec.LookPath("wsl.exe"); err == nil {
+		if cmd := exec.Command("wsl.exe", "--status"); cmd.Run() == nil {
+			caps.WSL2 = true
+		}
+	}
+	return caps, nil
+}
+
+func (b windowsJobBackend) PrepareInstance(ctx context.Context, _ string, _ string, reqTier Tier) (bool, error) {
+	caps, err := b.Probe(ctx)
+	if err != nil {
+		return false, err
+	}
+	if uint8(reqTier) > caps.MaxTier {
+		return false, fmt.Errorf("cells: windows-job supports max tier %d, requested tier %d", caps.MaxTier, reqTier)
+	}
+	return false, nil
+}
+
+const (
+	jobObjectExtendedLimitInformation = 9
+	jobObjectLimitKillOnJobClose      = 0x00002000
+	processSetQuota                   = 0x0100
+	processTerminate                  = 0x0001
+)
+
+type ioCounters struct {
+	ReadOperationCount  uint64
+	WriteOperationCount uint64
+	OtherOperationCount uint64
+	ReadTransferCount   uint64
+	WriteTransferCount  uint64
+	OtherTransferCount  uint64
+}
+
+type jobObjectBasicLimitInformation struct {
+	PerProcessUserTimeLimit int64
+	PerJobUserTimeLimit     int64
+	LimitFlags              uint32
+	MinimumWorkingSetSize   uintptr
+	MaximumWorkingSetSize   uintptr
+	ActiveProcessLimit      uint32
+	Affinity                uintptr
+	PriorityClass           uint32
+	SchedulingClass         uint32
+}
+
+type jobObjectExtendedLimitInfo struct {
+	BasicLimitInformation jobObjectBasicLimitInformation
+	IoInfo                ioCounters
+	ProcessMemoryLimit    uintptr
+	JobMemoryLimit        uintptr
+	PeakProcessMemoryUsed uintptr
+	PeakJobMemoryUsed     uintptr
+}
+
+var (
+	modKernel32            = syscall.NewLazyDLL("kernel32.dll")
+	procCreateJobObjectW   = modKernel32.NewProc("CreateJobObjectW")
+	procSetInfoJobObject   = modKernel32.NewProc("SetInformationJobObject")
+	procAssignProcToJobObj = modKernel32.NewProc("AssignProcessToJobObject")
+	procOpenProcess        = modKernel32.NewProc("OpenProcess")
+	procCloseHandle        = modKernel32.NewProc("CloseHandle")
+)
+
+func (b windowsJobBackend) Execute(ctx context.Context, req backendExecRequest) (Exit, error) {
+	workDir := effectiveWorkDir(req.UpperDir, req.WorkspaceRel)
+	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
+	argv, err := commandArgv(req.Command)
+	if err != nil {
+		return Exit{Code: 1, Reason: "invalid command"}, err
+	}
+
+	jobHandle, _, _ := procCreateJobObjectW.Call(0, 0)
+	if jobHandle != 0 {
+		defer procCloseHandle.Call(jobHandle)
+		var info jobObjectExtendedLimitInfo
+		info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
+		_, _, _ = procSetInfoJobObject.Call(
+			jobHandle,
+			uintptr(jobObjectExtendedLimitInformation),
+			uintptr(unsafe.Pointer(&info)),
+			unsafe.Sizeof(info),
+		)
+	}
+
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = workDir
+	cmd.Env = env
+	cmd.Stdin = req.Streams.Stdin
+	cmd.Stdout = req.Streams.Stdout
+	cmd.Stderr = req.Streams.Stderr
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return Exit{Code: 1, Reason: err.Error(), Duration: time.Since(start)}, err
+	}
+	if jobHandle != 0 && cmd.Process != nil {
+		ph, _, _ := procOpenProcess.Call(uintptr(processSetQuota|processTerminate), 0, uintptr(cmd.Process.Pid))
+		if ph != 0 {
+			_, _, _ = procAssignProcToJobObj.Call(jobHandle, ph)
+			_, _, _ = procCloseHandle.Call(ph)
+		}
+	}
+	runErr := cmd.Wait()
+	return exitFromRunErr(cmd, runErr, time.Since(start), ctx)
+}

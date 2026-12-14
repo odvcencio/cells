@@ -1,0 +1,434 @@
+//go:build linux
+
+package cells
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/odvcencio/cells/workspace"
+)
+
+const (
+	envInitStage   = "_CELLS_INIT_STAGE"
+	envInitConfig  = "_CELLS_INIT_CONFIG"
+	envProbeStage  = "_CELLS_PROBE_STAGE"
+	envProbeDir    = "_CELLS_PROBE_DIR"
+	sysLandlockSet = 444
+)
+
+func init() {
+	if os.Getenv(envProbeStage) == "1" {
+		os.Exit(runLinuxProbeChild())
+	}
+	if os.Getenv(envInitStage) == "1" {
+		os.Exit(runLinuxCellInit())
+	}
+}
+
+func availablePlatformBackends() []Backend {
+	return []Backend{&linuxNSBackend{}, hostCoWBackend{}}
+}
+
+type linuxInitConfig struct {
+	BaseDir      string               `json:"base_dir"`
+	UpperDir     string               `json:"upper_dir"`
+	WorkDir      string               `json:"work_dir"`
+	MergedDir    string               `json:"merged_dir"`
+	InstanceDir  string               `json:"instance_dir"`
+	RootFS       string               `json:"rootfs,omitempty"`
+	WorkspaceRel string               `json:"workspace_rel,omitempty"`
+	CacheMounts  []resolvedCacheMount `json:"cache_mounts,omitempty"`
+	Argv         []string             `json:"argv"`
+	Env          []string             `json:"env"`
+	MaxPIDs      int64                `json:"max_pids,omitempty"`
+	NoNewPrivs   bool                 `json:"no_new_privs"`
+}
+
+type linuxNSBackend struct {
+	probeOnce sync.Once
+	caps      Capabilities
+	probeErr  error
+	workSeq   atomic.Uint64
+}
+
+func (b *linuxNSBackend) Name() string { return "linux-ns" }
+
+func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
+	b.probeOnce.Do(func() {
+		caps := Capabilities{
+			HostOS:        "linux",
+			ExecutionOS:   "linux",
+			ExecutionArch: runtime.GOARCH,
+			Backend:       "linux-ns",
+		}
+		if _, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
+			caps.KVM = true
+		}
+		if abi := probeLandlockABI(); abi > 0 {
+			caps.Landlock = true
+			caps.LandlockABI = abi
+		}
+		if nsOK, ovOK := b.runSelfProbe(); nsOK {
+			caps.PrivateWorkspace = true
+			caps.ProcessIsolation = true
+			caps.NetworkIsolation = true
+			caps.PIDLimit = true
+			caps.CopyOnWrite = ovOK
+			caps.OverlayFS = ovOK
+			caps.MaxTier = uint8(TierHardened)
+		} else {
+			caps.MaxTier = uint8(TierWorkspace)
+		}
+		b.caps = caps
+	})
+	return b.caps, b.probeErr
+}
+
+func (b *linuxNSBackend) runSelfProbe() (nsOK, overlayOK bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return false, false
+	}
+	probeDir, err := os.MkdirTemp("", "cells-probe-*")
+	if err != nil {
+		return false, false
+	}
+	defer workspace.RemoveTree(probeDir)
+
+	for _, sub := range []string{"lo", "up", "wk", "mg"} {
+		if err := os.MkdirAll(filepath.Join(probeDir, sub), 0o755); err != nil {
+			return false, false
+		}
+	}
+
+	cmd := exec.Command(exe)
+	cmd.Env = []string{
+		envProbeStage + "=1",
+		envProbeDir + "=" + probeDir,
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
+		UidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+		},
+		GidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+		},
+		GidMappingsEnableSetgroups: false,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false, false
+	}
+	s := strings.TrimSpace(string(out))
+	return strings.Contains(s, "NS_OK"), strings.Contains(s, "OVERLAY_OK")
+}
+
+func runLinuxProbeChild() int {
+	probeDir := os.Getenv(envProbeDir)
+	if probeDir == "" {
+		return 2
+	}
+	_ = syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, "")
+	fmt.Print("NS_OK ")
+	lo := filepath.Join(probeDir, "lo")
+	up := filepath.Join(probeDir, "up")
+	wk := filepath.Join(probeDir, "wk")
+	mg := filepath.Join(probeDir, "mg")
+	if err := mountOverlay(lo, up, wk, mg); err == nil {
+		_ = syscall.Unmount(mg, syscall.MNT_DETACH)
+		fmt.Println("OVERLAY_OK")
+	} else {
+		fmt.Printf("OVERLAY_ERR=%v\n", err)
+	}
+	return 0
+}
+
+func (b *linuxNSBackend) PrepareInstance(ctx context.Context, _ string, _ string, reqTier Tier) (bool, error) {
+	caps, err := b.Probe(ctx)
+	if err != nil {
+		return false, err
+	}
+	if uint8(reqTier) > caps.MaxTier {
+		return false, fmt.Errorf("cells: linux-ns supports max tier %d, requested tier %d", caps.MaxTier, reqTier)
+	}
+	return caps.OverlayFS, nil
+}
+
+func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (Exit, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, fmt.Errorf("cells: locate self executable: %w", err)
+	}
+	argv, err := commandArgv(req.Command)
+	if err != nil {
+		return Exit{Code: 1, Reason: "invalid command"}, err
+	}
+
+	// Each overlay mount uses a fresh workdir cleaned on exit so sequential
+	// invocations share UpperDir persistently without workdir EBUSY/inuse issues.
+	workDir := filepath.Join(req.InstanceDir, fmt.Sprintf("work-%d", b.workSeq.Add(1)))
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+	defer workspace.RemoveTree(workDir)
+
+	if err := os.MkdirAll(req.UpperDir, 0o755); err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+	if err := os.MkdirAll(req.MergedDir, 0o755); err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+
+	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
+	cfg := linuxInitConfig{
+		BaseDir:      req.BaseDir,
+		UpperDir:     req.UpperDir,
+		WorkDir:      workDir,
+		MergedDir:    req.MergedDir,
+		InstanceDir:  req.InstanceDir,
+		RootFS:       req.RootFS,
+		WorkspaceRel: req.WorkspaceRel,
+		CacheMounts:  req.CacheMounts,
+		Argv:         argv,
+		Env:          env,
+		MaxPIDs:      req.Limits.MaxPIDs,
+		NoNewPrivs:   true,
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+
+	cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC)
+	if strings.ToLower(strings.TrimSpace(req.Network.Mode)) != "host" {
+		cloneFlags |= syscall.CLONE_NEWNET
+	}
+
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.Args = []string{"cells-init"}
+	cmd.Env = []string{
+		envInitStage + "=1",
+		envInitConfig + "=" + string(cfgBytes),
+	}
+	cmd.Stdin = req.Streams.Stdin
+	cmd.Stdout = req.Streams.Stdout
+	cmd.Stderr = req.Streams.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: cloneFlags,
+		UidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+		},
+		GidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+		},
+		GidMappingsEnableSetgroups: false,
+		Pdeathsig:                  syscall.SIGKILL,
+	}
+
+	start := time.Now()
+	runErr := cmd.Run()
+	dur := time.Since(start)
+	exit, retErr := exitFromRunErr(cmd, runErr, dur, ctx)
+	if cmd.ProcessState != nil {
+		if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil && ru.Maxrss > 0 {
+			exit.PeakMemory = ru.Maxrss * 1024
+		}
+	}
+	return exit, retErr
+}
+
+func runLinuxCellInit() int {
+	rawCfg := os.Getenv(envInitConfig)
+	if rawCfg == "" {
+		fmt.Fprintln(os.Stderr, "cells-init: missing config")
+		return 125
+	}
+	var cfg linuxInitConfig
+	if err := json.Unmarshal([]byte(rawCfg), &cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: decode config: %v\n", err)
+		return 125
+	}
+	_ = os.Unsetenv(envInitStage)
+	_ = os.Unsetenv(envInitConfig)
+
+	_ = syscall.Sethostname([]byte("cell"))
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: make mounts private: %v\n", err)
+		return 125
+	}
+
+	if err := mountOverlay(cfg.BaseDir, cfg.UpperDir, cfg.WorkDir, cfg.MergedDir); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: mount workspace overlay: %v\n", err)
+		return 125
+	}
+
+	workDir := effectiveWorkDir(cfg.MergedDir, cfg.WorkspaceRel)
+	if cfg.RootFS != "" {
+		rootUpper := filepath.Join(cfg.InstanceDir, "root-upper")
+		rootWork := filepath.Join(cfg.InstanceDir, "root-work-"+strconv.Itoa(os.Getpid()))
+		rootMerged := filepath.Join(cfg.InstanceDir, "root-merged")
+		for _, d := range []string{rootUpper, rootWork, rootMerged} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "cells-init: mkdir %s: %v\n", d, err)
+				return 125
+			}
+		}
+		if err := mountOverlay(cfg.RootFS, rootUpper, rootWork, rootMerged); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: mount rootfs overlay: %v\n", err)
+			return 125
+		}
+		wsTarget := filepath.Join(rootMerged, "workspace")
+		_ = os.MkdirAll(wsTarget, 0o755)
+		if err := syscall.Mount(cfg.MergedDir, wsTarget, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: bind workspace into rootfs: %v\n", err)
+			return 125
+		}
+		devDir := filepath.Join(rootMerged, "dev")
+		_ = os.MkdirAll(devDir, 0o755)
+		for _, devName := range []string{"null", "zero", "urandom", "random"} {
+			srcDev := filepath.Join("/dev", devName)
+			dstDev := filepath.Join(devDir, devName)
+			if _, serr := os.Stat(srcDev); serr == nil {
+				if f, ferr := os.OpenFile(dstDev, os.O_CREATE|os.O_RDWR, 0o666); ferr == nil {
+					_ = f.Close()
+					_ = syscall.Mount(srcDev, dstDev, "", syscall.MS_BIND, "")
+				}
+			}
+		}
+		procDir := filepath.Join(rootMerged, "proc")
+		_ = os.MkdirAll(procDir, 0o555)
+		_ = syscall.Mount("proc", procDir, "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "")
+
+		oldRoot := filepath.Join(rootMerged, ".oldroot")
+		_ = os.MkdirAll(oldRoot, 0o755)
+		if err := syscall.PivotRoot(rootMerged, oldRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: pivot_root: %v\n", err)
+			return 125
+		}
+		_ = os.Chdir("/")
+		_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
+		_ = os.Remove("/.oldroot")
+
+		if cfg.WorkspaceRel != "" && cfg.WorkspaceRel != "." {
+			sub := filepath.Join("/workspace", cfg.WorkspaceRel)
+			if _, err := os.Stat(sub); err == nil {
+				workDir = sub
+			} else {
+				workDir = "/workspace"
+			}
+		} else {
+			workDir = "/workspace"
+		}
+	}
+
+	if err := os.Chdir(workDir); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: chdir %s: %v\n", workDir, err)
+		return 125
+	}
+
+	if cfg.NoNewPrivs {
+		_, _, _ = syscall.RawSyscall6(syscall.SYS_PRCTL, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0)
+	}
+
+	env := setEnvValue(cfg.Env, "PWD", workDir)
+	pathEnv := envLookup(env, "PATH")
+	binPath, err := lookPathInEnv(cfg.Argv[0], pathEnv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: resolve %q: %v\n", cfg.Argv[0], err)
+		return 127
+	}
+	if err := syscall.Exec(binPath, cfg.Argv, env); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: exec %s: %v\n", binPath, err)
+		var errno syscall.Errno
+		if errors.As(err, &errno) && errno == syscall.ENOENT {
+			return 127
+		}
+		return 126
+	}
+	return 0
+}
+
+func mountOverlay(lower, upper, work, merged string) error {
+	opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err == nil {
+		return nil
+	}
+	optsNoXattr := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	return syscall.Mount("overlay", merged, "overlay", 0, optsNoXattr)
+}
+
+func probeLandlockABI() int {
+	// LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+	r1, _, errno := syscall.Syscall(sysLandlockSet, 0, 0, 1)
+	if errno == 0 && int(r1) > 0 {
+		return int(r1)
+	}
+	// Keep unused unsafe reference suppressed cleanly if future struct attr used.
+	_ = unsafe.Sizeof(uintptr(0))
+	return 0
+}
+
+func setEnvValue(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			out = append(out, prefix+val)
+			replaced = true
+		} else {
+			out = append(out, kv)
+		}
+	}
+	if !replaced {
+		out = append(out, prefix+val)
+	}
+	return out
+}
+
+func envLookup(env []string, key string) string {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return strings.TrimPrefix(kv, prefix)
+		}
+	}
+	return os.Getenv(key)
+}
+
+func lookPathInEnv(file, pathEnv string) (string, error) {
+	if strings.ContainsRune(file, '/') {
+		if _, err := os.Stat(file); err != nil {
+			return "", err
+		}
+		return file, nil
+	}
+	if pathEnv == "" {
+		pathEnv = "/usr/local/bin:/usr/bin:/bin"
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		p := filepath.Join(dir, file)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && (info.Mode().Perm()&0o111 != 0) {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("executable file %q not found in PATH", file)
+}

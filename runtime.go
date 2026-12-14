@@ -1,0 +1,560 @@
+package cells
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/odvcencio/cells/format"
+	"github.com/odvcencio/cells/oci"
+	"github.com/odvcencio/cells/workspace"
+)
+
+// Option configures a Runtime.
+type Option func(*Runtime)
+
+// WithWorkDir sets the default host workspace root used when Spec.Workspace is empty.
+func WithWorkDir(dir string) Option {
+	return func(r *Runtime) { r.workDir = dir }
+}
+
+// WithStateDir sets the directory for ephemeral Cell instances and CoW sandboxes.
+func WithStateDir(dir string) Option {
+	return func(r *Runtime) { r.stateDir = dir }
+}
+
+// WithCacheDir sets the persistent directory for named CacheMounts and materialized rootfs images.
+func WithCacheDir(dir string) Option {
+	return func(r *Runtime) { r.cacheDir = dir }
+}
+
+// WithBackend forces a specific named backend (e.g., "linux-ns", "darwin-sandbox", "windows-job", "host-cow").
+func WithBackend(name string) Option {
+	return func(r *Runtime) { r.backendName = strings.TrimSpace(name) }
+}
+
+// WithZygoteWarmup configures how many staging slots the internal ZygotePool keeps warm.
+func WithZygoteWarmup(n int) Option {
+	return func(r *Runtime) { r.zygoteWarm = n }
+}
+
+// Runtime manages backend probing, .cell/.cellpack resolution, and isolated Cell lifecycle.
+type Runtime struct {
+	workDir     string
+	stateDir    string
+	cacheDir    string
+	backendName string
+	zygoteWarm  int
+
+	initOnce sync.Once
+	initErr  error
+	backend  Backend
+	allBack  []Backend
+	zygote   *ZygotePool
+}
+
+// New constructs a Runtime with the provided options.
+func New(opts ...Option) (*Runtime, error) {
+	r := &Runtime{zygoteWarm: 2}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	if err := r.ensureInit(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *Runtime) ensureInit() error {
+	r.initOnce.Do(func() {
+		if strings.TrimSpace(r.workDir) == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				r.initErr = fmt.Errorf("cells: getwd: %w", err)
+				return
+			}
+			r.workDir = wd
+		}
+		absWD, err := filepath.Abs(r.workDir)
+		if err != nil {
+			r.initErr = fmt.Errorf("cells: abs workdir: %w", err)
+			return
+		}
+		r.workDir = absWD
+
+		if strings.TrimSpace(r.stateDir) == "" {
+			r.stateDir = filepath.Join(r.workDir, ".cells", "state")
+		}
+		if strings.TrimSpace(r.cacheDir) == "" {
+			r.cacheDir = filepath.Join(r.workDir, ".cells", "cache")
+		}
+		for _, dir := range []string{r.stateDir, r.cacheDir, filepath.Join(r.cacheDir, "rootfs"), filepath.Join(r.cacheDir, "mounts")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				r.initErr = fmt.Errorf("cells: create dir %s: %w", dir, err)
+				return
+			}
+		}
+
+		r.allBack = availablePlatformBackends()
+		r.backend, r.initErr = selectBackend(r.allBack, r.backendName)
+		if r.initErr != nil {
+			return
+		}
+
+		r.zygote, r.initErr = NewZygotePool(filepath.Join(r.stateDir, "instances"), r.zygoteWarm)
+		if r.initErr != nil {
+			return
+		}
+		if r.zygoteWarm > 0 {
+			_ = r.zygote.Warmup(r.zygoteWarm)
+		}
+	})
+	return r.initErr
+}
+
+// Close releases pre-warmed unused staging directories.
+func (r *Runtime) Close() error {
+	if r == nil || r.zygote == nil {
+		return nil
+	}
+	return r.zygote.Close()
+}
+
+// Probe returns the active backend's verified host Capabilities.
+func (r *Runtime) Probe(ctx context.Context) (Capabilities, error) {
+	if err := r.ensureInit(); err != nil {
+		return Capabilities{}, err
+	}
+	return r.backend.Probe(ctx)
+}
+
+// Backends returns Capabilities for every backend compiled onto this OS.
+func (r *Runtime) Backends(ctx context.Context) ([]Capabilities, error) {
+	if err := r.ensureInit(); err != nil {
+		return nil, err
+	}
+	out := make([]Capabilities, 0, len(r.allBack))
+	for _, b := range r.allBack {
+		caps, err := b.Probe(ctx)
+		if err != nil {
+			caps = Capabilities{
+				HostOS:  runtime.GOOS,
+				Backend: b.Name(),
+			}
+		}
+		out = append(out, caps)
+	}
+	return out, nil
+}
+
+// Resolve validates and pins a CellSpec into an immutable Resolved descriptor.
+func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
+	if err := r.ensureInit(); err != nil {
+		return Resolved{}, err
+	}
+	caps, err := r.backend.Probe(ctx)
+	if err != nil {
+		return Resolved{}, fmt.Errorf("cells: probe backend: %w", err)
+	}
+	if uint8(spec.MinimumTier) > caps.MaxTier {
+		return Resolved{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
+			spec.MinimumTier, caps.MaxTier, caps.Backend)
+	}
+	if spec.Platform == "" {
+		spec.Platform = runtime.GOOS + "/" + runtime.GOARCH
+	}
+	if spec.Network.Mode == "" {
+		spec.Network.Mode = "none"
+	}
+
+	resolved := Resolved{
+		RuntimeIdentity: fmt.Sprintf("%s:%s/%s", caps.Backend, caps.HostOS, caps.ExecutionArch),
+		Platform:        spec.Platform,
+		Spec:            spec,
+	}
+
+	img := strings.TrimSpace(spec.Image)
+	switch {
+	case img == "", img == "host", img == "local":
+		resolved.ImageDigest = sha256String("host-toolchain:" + spec.Toolchain + ":" + spec.Platform)
+	case strings.HasPrefix(img, "oci://"):
+		layoutDir := strings.TrimPrefix(img, "oci://")
+		if !filepath.IsAbs(layoutDir) {
+			layoutDir = filepath.Join(r.workDir, layoutDir)
+		}
+		outCell := filepath.Join(r.cacheDir, "rootfs", sha256String(layoutDir)[:16]+".cell")
+		art, ierr := oci.ImportLayout(layoutDir, outCell)
+		if ierr != nil {
+			return Resolved{}, fmt.Errorf("cells: import oci image %q: %w", img, ierr)
+		}
+		resolved.ImageDigest = art.Header.MerkleRootHex()
+		rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
+		if merr := format.Materialize(outCell, rootfsDir); merr != nil {
+			return Resolved{}, fmt.Errorf("cells: materialize imported cell: %w", merr)
+		}
+		resolved.RootFSPath = rootfsDir
+	default:
+		// Support single .cell path or comma-separated "base.cell+pack1.cellpack+pack2.cellpack"
+		parts := strings.Split(img, "+")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+			if !filepath.IsAbs(parts[i]) {
+				parts[i] = filepath.Join(r.workDir, parts[i])
+			}
+		}
+		basePath := parts[0]
+		art, verr := format.Verify(basePath, format.VerifyOptions{})
+		if verr != nil {
+			return Resolved{}, fmt.Errorf("cells: verify image %q: %w", basePath, verr)
+		}
+		if len(parts) == 1 {
+			resolved.ImageDigest = art.Header.MerkleRootHex()
+			rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
+			if _, serr := os.Stat(rootfsDir); os.IsNotExist(serr) {
+				if merr := format.Materialize(basePath, rootfsDir); merr != nil {
+					return Resolved{}, fmt.Errorf("cells: materialize cell: %w", merr)
+				}
+			}
+			resolved.RootFSPath = rootfsDir
+		} else {
+			stackDir := filepath.Join(r.cacheDir, "rootfs", "stack-"+sha256String(strings.Join(parts, "|"))[:20])
+			digest, serr := format.Stack(basePath, parts[1:], stackDir)
+			if serr != nil {
+				return Resolved{}, fmt.Errorf("cells: stack cellpacks: %w", serr)
+			}
+			resolved.ImageDigest = digest
+			resolved.RootFSPath = stackDir
+		}
+	}
+
+	wsRoot := r.resolveWorkspacePath(spec.Workspace)
+	if wsRoot != "" {
+		if rootTree, derr := workspace.TreeDigest(wsRoot); derr == nil {
+			resolved.RootTree = rootTree
+		}
+	}
+
+	policyBytes, _ := json.Marshal(struct {
+		Tier    Tier
+		Network NetworkPolicy
+		Limits  Limits
+		Caches  []CacheMount
+	}{spec.MinimumTier, spec.Network, spec.Limits, spec.Caches})
+	resolved.PolicyDigest = sha256String(string(policyBytes))
+	return resolved, nil
+}
+
+func (r *Runtime) resolveWorkspacePath(ws string) string {
+	ws = strings.TrimSpace(ws)
+	if ws == "" || ws == "." {
+		return r.workDir
+	}
+	if filepath.IsAbs(ws) {
+		return ws
+	}
+	return filepath.Join(r.workDir, ws)
+}
+
+// Instantiate creates a live disposable Instance backed by a CoW workspace.
+func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceTree string) (*Instance, error) {
+	if err := r.ensureInit(); err != nil {
+		return nil, err
+	}
+	caps, err := r.backend.Probe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cells: probe backend: %w", err)
+	}
+	if uint8(resolved.Spec.MinimumTier) > caps.MaxTier {
+		return nil, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
+			resolved.Spec.MinimumTier, caps.MaxTier, caps.Backend)
+	}
+
+	slot, err := r.zygote.Acquire()
+	if err != nil {
+		return nil, err
+	}
+
+	baseDir := r.resolveWorkspacePath(resolved.Spec.Workspace)
+	baseTree := workspaceTree
+	if baseTree == "" {
+		baseTree = resolved.RootTree
+	}
+	if baseTree == "" {
+		if td, derr := workspace.TreeDigest(baseDir); derr == nil {
+			baseTree = td
+		}
+	}
+
+	usesOverlay, err := r.backend.PrepareInstance(ctx, slot.RootDir, baseDir, resolved.Spec.MinimumTier)
+	if err != nil {
+		_ = workspace.RemoveTree(slot.RootDir)
+		return nil, err
+	}
+
+	var stamps map[string]workspace.FileStamp
+	if !usesOverlay {
+		stamps, err = workspace.CopySnapshot(baseDir, slot.UpperDir)
+		if err != nil {
+			_ = workspace.RemoveTree(slot.RootDir)
+			return nil, fmt.Errorf("cells: prepare CoW snapshot: %w", err)
+		}
+	}
+
+	mounts := make([]resolvedCacheMount, 0, len(resolved.Spec.Caches))
+	for _, cm := range resolved.Spec.Caches {
+		ns := cm.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		hostCache := filepath.Join(r.cacheDir, "mounts", safeSeg(ns), safeSeg(cm.Name))
+		if err := os.MkdirAll(hostCache, 0o755); err != nil {
+			_ = workspace.RemoveTree(slot.RootDir)
+			return nil, fmt.Errorf("cells: create cache mount %s: %w", cm.Name, err)
+		}
+		mounts = append(mounts, resolvedCacheMount{
+			Name:    cm.Name,
+			HostDir: hostCache,
+			Target:  cm.Target,
+			Mode:    cm.Mode,
+		})
+	}
+
+	return &Instance{
+		id:          slot.ID,
+		backend:     r.backend,
+		caps:        caps,
+		resolved:    resolved,
+		slot:        slot,
+		baseDir:     baseDir,
+		baseTree:    baseTree,
+		usesOverlay: usesOverlay,
+		stamps:      stamps,
+		cacheMounts: mounts,
+	}, nil
+}
+
+// Instance is a live disposable Cell workspace supporting Exec, Snapshot, Diff, ApplyPatch, and Destroy.
+type Instance struct {
+	id          string
+	backend     Backend
+	caps        Capabilities
+	resolved    Resolved
+	slot        ZygoteSlot
+	baseDir     string
+	baseTree    string
+	usesOverlay bool
+	stamps      map[string]workspace.FileStamp
+	cacheMounts []resolvedCacheMount
+
+	mu        sync.Mutex
+	destroyed bool
+}
+
+// ID returns the unique Cell instance identifier.
+func (i *Instance) ID() string { return i.id }
+
+// Effective returns the Capabilities enforced by the active backend for this instance.
+func (i *Instance) Effective() Capabilities { return i.caps }
+
+// Exec runs cmd inside the isolated Cell instance. Sequential calls share the
+// same persistent CoW workspace delta (upperdir or snapshot dir).
+func (i *Instance) Exec(ctx context.Context, cmd Command, streams Streams) (Exit, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return Exit{Code: 1, Reason: "destroyed"}, fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	if cmd.Timeout <= 0 && i.resolved.Spec.Limits.Timeout > 0 {
+		cmd.Timeout = i.resolved.Spec.Limits.Timeout
+	}
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if cmd.Timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, cmd.Timeout)
+		defer cancel()
+	}
+
+	rel := "."
+	if strings.TrimSpace(cmd.Dir) != "" && cmd.Dir != "." {
+		if filepath.IsAbs(cmd.Dir) {
+			if relPath, rerr := filepath.Rel(i.baseDir, cmd.Dir); rerr == nil && !strings.HasPrefix(relPath, "..") {
+				rel = relPath
+			}
+		} else {
+			rel = cmd.Dir
+		}
+	}
+
+	return i.backend.Execute(execCtx, backendExecRequest{
+		InstanceID:   i.id,
+		InstanceDir:  i.slot.RootDir,
+		BaseDir:      i.baseDir,
+		UpperDir:     i.slot.UpperDir,
+		MergedDir:    i.slot.MergedDir,
+		TempDir:      i.slot.TempDir,
+		RootFS:       i.resolved.RootFSPath,
+		CacheMounts:  i.cacheMounts,
+		Network:      i.resolved.Spec.Network,
+		Limits:       i.resolved.Spec.Limits,
+		Command:      cmd,
+		Streams:      streams,
+		WorkspaceRel: rel,
+	})
+}
+
+// Snapshot returns the current tree digest of the Cell workspace.
+func (i *Instance) Snapshot(_ context.Context) (string, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return "", fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	patch, err := i.diffLocked(i.baseTree)
+	if err != nil {
+		return "", err
+	}
+	return patch.ResultTree, nil
+}
+
+// Diff returns the canonical Patch relative to baseTree without mutating the host workspace.
+func (i *Instance) Diff(_ context.Context, baseTree string) (Patch, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return Patch{}, fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	if baseTree == "" {
+		baseTree = i.baseTree
+	}
+	return i.diffLocked(baseTree)
+}
+
+func (i *Instance) diffLocked(baseTree string) (Patch, error) {
+	var wp workspace.Patch
+	var err error
+	if i.usesOverlay {
+		wp, err = workspace.OverlayDiff(i.baseDir, i.slot.UpperDir, baseTree)
+	} else {
+		wp, err = workspace.SnapshotDiff(i.baseDir, i.slot.UpperDir, i.stamps, baseTree)
+	}
+	if err != nil {
+		return Patch{}, err
+	}
+	out := Patch{
+		BaseTree:   wp.BaseTree,
+		ResultTree: wp.ResultTree,
+		Digest:     wp.Digest,
+		Changes:    make([]Change, len(wp.Changes)),
+	}
+	for idx, ch := range wp.Changes {
+		out.Changes[idx] = Change{
+			Path:       ch.Path,
+			Before:     ch.Before,
+			After:      ch.After,
+			BeforeMode: ch.BeforeMode,
+			AfterMode:  ch.AfterMode,
+			Kind:       ChangeKind(ch.Kind),
+		}
+	}
+	return out, nil
+}
+
+// ApplyPatch promotes this instance's verified CoW changes to targetDir (defaults to host BaseDir).
+func (i *Instance) ApplyPatch(ctx context.Context, targetDir string) (Patch, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return Patch{}, fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		targetDir = i.baseDir
+	}
+	p, err := i.diffLocked(i.baseTree)
+	if err != nil {
+		return Patch{}, err
+	}
+	wp := workspace.Patch{
+		BaseTree:   p.BaseTree,
+		ResultTree: p.ResultTree,
+		Digest:     p.Digest,
+		Changes:    make([]workspace.Change, len(p.Changes)),
+	}
+	for idx, ch := range p.Changes {
+		wp.Changes[idx] = workspace.Change{
+			Path:       ch.Path,
+			Before:     ch.Before,
+			After:      ch.After,
+			BeforeMode: ch.BeforeMode,
+			AfterMode:  ch.AfterMode,
+			Kind:       workspace.ChangeKind(ch.Kind),
+		}
+	}
+	if err := workspace.ApplyPatch(targetDir, wp, i.slot.UpperDir); err != nil {
+		return Patch{}, err
+	}
+	return p, nil
+}
+
+// Destroy performs O(1) rollback by tearing down the ephemeral CoW workspace directory.
+func (i *Instance) Destroy(_ context.Context) error {
+	i.mu.Lock()
+	if i.destroyed {
+		i.mu.Unlock()
+		return nil
+	}
+	i.destroyed = true
+	root := i.slot.RootDir
+	i.mu.Unlock()
+	return workspace.RemoveTree(root)
+}
+
+func selectBackend(all []Backend, preferred string) (Backend, error) {
+	if preferred != "" {
+		for _, b := range all {
+			if strings.EqualFold(b.Name(), preferred) {
+				return b, nil
+			}
+		}
+		return nil, fmt.Errorf("cells: unknown backend %q", preferred)
+	}
+	for _, b := range all {
+		caps, err := b.Probe(context.Background())
+		if err == nil && caps.MaxTier > 0 {
+			return b, nil
+		}
+	}
+	if len(all) == 0 {
+		return nil, fmt.Errorf("cells: no backends available")
+	}
+	return all[0], nil
+}
+
+func sha256String(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func safeSeg(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
