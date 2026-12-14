@@ -330,6 +330,7 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 
 	return &Instance{
 		id:          slot.ID,
+		rt:          r,
 		backend:     r.backend,
 		caps:        caps,
 		resolved:    resolved,
@@ -342,9 +343,10 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 	}, nil
 }
 
-// Instance is a live disposable Cell workspace supporting Exec, Snapshot, Diff, ApplyPatch, and Destroy.
+// Instance is a live disposable Cell workspace supporting Exec, Snapshot, Diff, Branch, ApplyPatch, and Destroy.
 type Instance struct {
 	id          string
+	rt          *Runtime
 	backend     Backend
 	caps        Capabilities
 	resolved    Resolved
@@ -364,6 +366,145 @@ func (i *Instance) ID() string { return i.id }
 
 // Effective returns the Capabilities enforced by the active backend for this instance.
 func (i *Instance) Effective() Capabilities { return i.caps }
+
+// UpperDir returns the host CoW upper/snapshot directory backing this instance.
+func (i *Instance) UpperDir() string { return i.slot.UpperDir }
+
+// BaseDir returns the host base workspace directory backing this instance.
+func (i *Instance) BaseDir() string { return i.baseDir }
+
+// UsesOverlay reports whether this instance uses a kernel/user overlay mount over BaseDir.
+func (i *Instance) UsesOverlay() bool { return i.usesOverlay }
+
+// ReadFile reads rel from the Cell's live workspace view (checking UpperDir,
+// whiteouts, and falling back to BaseDir when using overlayfs) without touching the host.
+func (i *Instance) ReadFile(rel string) ([]byte, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return nil, fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	cleanRel, err := cleanCellRelPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	upperPath := filepath.Join(i.slot.UpperDir, filepath.FromSlash(cleanRel))
+	if i.usesOverlay && workspace.IsWhiteout(upperPath) {
+		return nil, os.ErrNotExist
+	}
+	if data, rerr := os.ReadFile(upperPath); rerr == nil {
+		return data, nil
+	} else if !os.IsNotExist(rerr) || !i.usesOverlay {
+		return nil, rerr
+	}
+	return os.ReadFile(filepath.Join(i.baseDir, filepath.FromSlash(cleanRel)))
+}
+
+// WriteFile writes data to rel inside the Cell's CoW delta without modifying BaseDir.
+func (i *Instance) WriteFile(rel string, data []byte, perm os.FileMode) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.destroyed {
+		return fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	cleanRel, err := cleanCellRelPath(rel)
+	if err != nil {
+		return err
+	}
+	if err := workspace.ClearWhiteout(i.slot.UpperDir, cleanRel); err != nil {
+		return err
+	}
+	upperPath := filepath.Join(i.slot.UpperDir, filepath.FromSlash(cleanRel))
+	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
+		return fmt.Errorf("cells: mkdir for %s: %w", cleanRel, err)
+	}
+	if perm.Perm() == 0 {
+		perm = 0o644
+	}
+	if err := os.WriteFile(upperPath, data, perm.Perm()); err != nil {
+		return fmt.Errorf("cells: write %s: %w", cleanRel, err)
+	}
+	return os.Chmod(upperPath, perm.Perm())
+}
+
+// Branch clones this Cell's current CoW workspace delta in O(changed files)
+// into a new independent Instance sharing the same BaseDir and policy.
+func (i *Instance) Branch(ctx context.Context) (*Instance, error) {
+	i.mu.Lock()
+	if i.destroyed {
+		i.mu.Unlock()
+		return nil, fmt.Errorf("cells: instance %s is destroyed", i.id)
+	}
+	if i.rt == nil {
+		i.mu.Unlock()
+		return nil, fmt.Errorf("cells: instance %s has no runtime", i.id)
+	}
+	rt := i.rt
+	srcUpper := i.slot.UpperDir
+	baseDir := i.baseDir
+	baseTree := i.baseTree
+	resolved := i.resolved
+	backend := i.backend
+	caps := i.caps
+	usesOverlay := i.usesOverlay
+	var clonedStamps map[string]workspace.FileStamp
+	if !usesOverlay && len(i.stamps) > 0 {
+		clonedStamps = make(map[string]workspace.FileStamp, len(i.stamps))
+		for k, v := range i.stamps {
+			clonedStamps[k] = v
+		}
+	}
+	caches := append([]resolvedCacheMount(nil), i.cacheMounts...)
+	i.mu.Unlock()
+
+	slot, err := rt.zygote.Acquire()
+	if err != nil {
+		return nil, fmt.Errorf("cells: branch acquire slot: %w", err)
+	}
+	childUsesOverlay, err := backend.PrepareInstance(ctx, slot.RootDir, baseDir, resolved.Spec.MinimumTier)
+	if err != nil {
+		_ = workspace.RemoveTree(slot.RootDir)
+		return nil, fmt.Errorf("cells: branch prepare: %w", err)
+	}
+	pendingDeletes, err := workspace.CopyUpperDir(srcUpper, slot.UpperDir)
+	if err != nil {
+		_ = workspace.RemoveTree(slot.RootDir)
+		return nil, fmt.Errorf("cells: branch copy upperdir: %w", err)
+	}
+
+	child := &Instance{
+		id:          slot.ID,
+		rt:          rt,
+		backend:     backend,
+		caps:        caps,
+		resolved:    resolved,
+		slot:        slot,
+		baseDir:     baseDir,
+		baseTree:    baseTree,
+		usesOverlay: childUsesOverlay,
+		stamps:      clonedStamps,
+		cacheMounts: caches,
+	}
+	if len(pendingDeletes) > 0 && childUsesOverlay {
+		_, err := child.Exec(ctx, Command{
+			Argv: append([]string{"rm", "-f", "--"}, pendingDeletes...),
+		}, Streams{})
+		if err != nil {
+			_ = child.Destroy(context.Background())
+			return nil, fmt.Errorf("cells: branch replay deletes: %w", err)
+		}
+	}
+	return child, nil
+}
+
+func cleanCellRelPath(rel string) (string, error) {
+	trimmed := strings.TrimSpace(filepath.ToSlash(rel))
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(trimmed)), "./")
+	if clean == "" || clean == "." || strings.HasPrefix(clean, "../") || clean == ".." || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("cells: invalid relative path %q", rel)
+	}
+	return clean, nil
+}
 
 // Exec runs cmd inside the isolated Cell instance. Sequential calls share the
 // same persistent CoW workspace delta (upperdir or snapshot dir).
@@ -403,6 +544,7 @@ func (i *Instance) Exec(ctx context.Context, cmd Command, streams Streams) (Exit
 		TempDir:      i.slot.TempDir,
 		RootFS:       i.resolved.RootFSPath,
 		CacheMounts:  i.cacheMounts,
+		Tier:         i.resolved.Spec.MinimumTier,
 		Network:      i.resolved.Spec.Network,
 		Limits:       i.resolved.Spec.Limits,
 		Command:      cmd,

@@ -65,6 +65,7 @@ func sanitizeCellEnv(extra map[string]string, tmpDir string, caches []resolvedCa
 		outMap["TMPDIR"] = tmpDir
 		outMap["TEMP"] = tmpDir
 		outMap["TMP"] = tmpDir
+		outMap["GOTMPDIR"] = tmpDir
 	}
 	for _, cm := range caches {
 		switch strings.ToLower(cm.Name) {

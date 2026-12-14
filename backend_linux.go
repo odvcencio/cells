@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/odvcencio/cells/workspace"
 )
@@ -48,6 +47,7 @@ type linuxInitConfig struct {
 	UpperDir     string               `json:"upper_dir"`
 	WorkDir      string               `json:"work_dir"`
 	MergedDir    string               `json:"merged_dir"`
+	TempDir      string               `json:"temp_dir,omitempty"`
 	InstanceDir  string               `json:"instance_dir"`
 	RootFS       string               `json:"rootfs,omitempty"`
 	WorkspaceRel string               `json:"workspace_rel,omitempty"`
@@ -56,6 +56,7 @@ type linuxInitConfig struct {
 	Env          []string             `json:"env"`
 	MaxPIDs      int64                `json:"max_pids,omitempty"`
 	NoNewPrivs   bool                 `json:"no_new_privs"`
+	LandlockABI  int                  `json:"landlock_abi,omitempty"`
 }
 
 type linuxNSBackend struct {
@@ -195,11 +196,22 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 	}
 
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
+	caps, _ := b.Probe(ctx)
+	var landlockABI int
+	if req.Tier >= TierHardened && caps.LandlockABI >= 1 {
+		landlockABI = caps.LandlockABI
+		if !hasCacheMountName(req.CacheMounts, "gocache") && req.TempDir != "" {
+			goCacheDir := filepath.Join(req.TempDir, "gocache")
+			_ = os.MkdirAll(goCacheDir, 0o755)
+			env = setEnvValue(env, "GOCACHE", goCacheDir)
+		}
+	}
 	cfg := linuxInitConfig{
 		BaseDir:      req.BaseDir,
 		UpperDir:     req.UpperDir,
 		WorkDir:      workDir,
 		MergedDir:    req.MergedDir,
+		TempDir:      req.TempDir,
 		InstanceDir:  req.InstanceDir,
 		RootFS:       req.RootFS,
 		WorkspaceRel: req.WorkspaceRel,
@@ -208,6 +220,7 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		Env:          env,
 		MaxPIDs:      req.Limits.MaxPIDs,
 		NoNewPrivs:   true,
+		LandlockABI:  landlockABI,
 	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
@@ -298,6 +311,14 @@ func runLinuxCellInit() int {
 			fmt.Fprintf(os.Stderr, "cells-init: bind workspace into rootfs: %v\n", err)
 			return 125
 		}
+		if cfg.TempDir != "" {
+			tmpTarget := filepath.Join(rootMerged, "tmp")
+			_ = os.MkdirAll(tmpTarget, 0o755)
+			_ = syscall.Mount(cfg.TempDir, tmpTarget, "", syscall.MS_BIND|syscall.MS_REC, "")
+			cfg.Env = setEnvValue(cfg.Env, "TMPDIR", "/tmp")
+			cfg.Env = setEnvValue(cfg.Env, "TEMP", "/tmp")
+			cfg.Env = setEnvValue(cfg.Env, "TMP", "/tmp")
+		}
 		devDir := filepath.Join(rootMerged, "dev")
 		_ = os.MkdirAll(devDir, 0o755)
 		for _, devName := range []string{"null", "zero", "urandom", "random"} {
@@ -341,11 +362,18 @@ func runLinuxCellInit() int {
 		return 125
 	}
 
+	env := setEnvValue(cfg.Env, "PWD", workDir)
 	if cfg.NoNewPrivs {
 		_, _, _ = syscall.RawSyscall6(syscall.SYS_PRCTL, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0)
 	}
+	if cfg.LandlockABI >= 1 {
+		roPaths, rwPaths := linuxLandlockPaths(cfg)
+		if lerr := applyLandlock(cfg.LandlockABI, roPaths, rwPaths); lerr != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: landlock: %v\n", lerr)
+			return 125
+		}
+	}
 
-	env := setEnvValue(cfg.Env, "PWD", workDir)
 	pathEnv := envLookup(env, "PATH")
 	binPath, err := lookPathInEnv(cfg.Argv[0], pathEnv)
 	if err != nil {
@@ -363,6 +391,52 @@ func runLinuxCellInit() int {
 	return 0
 }
 
+func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {
+	roPaths = []string{"/"}
+	rwPaths = []string{
+		"/dev/null",
+		"/dev/zero",
+		"/dev/full",
+		"/dev/urandom",
+		"/dev/random",
+		"/dev/tty",
+	}
+	if cfg.RootFS != "" {
+		rwPaths = append(rwPaths, "/workspace", "/tmp")
+		for _, cm := range cfg.CacheMounts {
+			if cm.Mode != CacheReadOnly && cm.Target != "" {
+				rwPaths = append(rwPaths, cm.Target)
+			}
+		}
+		return roPaths, rwPaths
+	}
+	rwPaths = append(rwPaths, cfg.MergedDir)
+	if cfg.TempDir != "" {
+		rwPaths = append(rwPaths, cfg.TempDir)
+	}
+	for _, cm := range cfg.CacheMounts {
+		if cm.Mode == CacheReadOnly {
+			if cm.HostDir != "" {
+				roPaths = append(roPaths, cm.HostDir)
+			}
+			continue
+		}
+		if cm.HostDir != "" {
+			rwPaths = append(rwPaths, cm.HostDir)
+		}
+	}
+	return roPaths, rwPaths
+}
+
+func hasCacheMountName(mounts []resolvedCacheMount, name string) bool {
+	for _, m := range mounts {
+		if strings.EqualFold(m.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func mountOverlay(lower, upper, work, merged string) error {
 	opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
 	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err == nil {
@@ -370,17 +444,6 @@ func mountOverlay(lower, upper, work, merged string) error {
 	}
 	optsNoXattr := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
 	return syscall.Mount("overlay", merged, "overlay", 0, optsNoXattr)
-}
-
-func probeLandlockABI() int {
-	// LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
-	r1, _, errno := syscall.Syscall(sysLandlockSet, 0, 0, 1)
-	if errno == 0 && int(r1) > 0 {
-		return int(r1)
-	}
-	// Keep unused unsafe reference suppressed cleanly if future struct attr used.
-	_ = unsafe.Sizeof(uintptr(0))
-	return 0
 }
 
 func setEnvValue(env []string, key, val string) []string {

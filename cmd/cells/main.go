@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odvcencio/cells"
@@ -68,7 +69,7 @@ Commands:
   oci export <in.cell> <layout-dir>
   oci import <layout-dir> <out.cell>
   run [--dir DIR] [--backend NAME] [--image CELL] [--tier 0|1|2] [--network none|host] [--json] -- <command...>
-  bench [--dir DIR] [--backend NAME] [--tier 0|1|2] [--iterations N] [--json]
+  bench [--dir DIR] [--backend NAME] [--tier 0|1|2] [--iterations N] [--parallel N] [--compare] [--json]
 `)
 }
 
@@ -411,27 +412,57 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 
 func cmdBench(args []string, stdout io.Writer) error {
 	var dir, backend string
-	tier := cells.TierWorkspace
+	tier := cells.TierHardened
+	if capsProbe, err := probeDefaultCaps(); err == nil {
+		if uint8(tier) > capsProbe.MaxTier {
+			tier = cells.Tier(capsProbe.MaxTier)
+		}
+	}
 	iters := 5
+	parallelN := 8
+	compare := false
 	asJSON := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--dir":
 			i++
+			if i >= len(args) {
+				return fmt.Errorf("--dir requires a value")
+			}
 			dir = args[i]
 		case "--backend":
 			i++
+			if i >= len(args) {
+				return fmt.Errorf("--backend requires a value")
+			}
 			backend = args[i]
 		case "--tier":
 			i++
+			if i >= len(args) {
+				return fmt.Errorf("--tier requires a value")
+			}
 			t, _ := strconv.Atoi(args[i])
 			tier = cells.Tier(t)
 		case "--iterations":
 			i++
+			if i >= len(args) {
+				return fmt.Errorf("--iterations requires a value")
+			}
 			n, _ := strconv.Atoi(args[i])
 			if n > 0 {
 				iters = n
 			}
+		case "--parallel":
+			i++
+			if i >= len(args) {
+				return fmt.Errorf("--parallel requires a value")
+			}
+			n, _ := strconv.Atoi(args[i])
+			if n > 0 {
+				parallelN = n
+			}
+		case "--compare":
+			compare = true
 		case "--json":
 			asJSON = true
 		default:
@@ -441,14 +472,50 @@ func cmdBench(args []string, stdout io.Writer) error {
 	if dir == "" {
 		dir = "."
 	}
+	if compare {
+		return cmdBenchCompare(dir, backend, iters, parallelN, asJSON, stdout)
+	}
+	rep, err := runSingleBackendBench(dir, backend, tier, iters, parallelN)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSON(stdout, rep)
+	}
+	fmt.Fprintf(stdout, "Backend: %s (tier=%d, n=%d, parallel=%d)\nAvg Cell Instantiate+Exec: %.2fms\nAvg Branch: %.2fms\nAvg O(1) Rollback: %.2fms\nParallel(%d) Wall: %.2fms\n",
+		rep.Backend, rep.Tier, rep.Iterations, rep.Parallel, rep.AvgCellRunMS, rep.AvgBranchMS, rep.AvgRollbackMS, rep.Parallel, rep.ParallelWallMS)
+	return nil
+}
+
+type benchBackendReport struct {
+	Backend        string  `json:"backend"`
+	Tier           uint8   `json:"tier"`
+	Iterations     int     `json:"iterations"`
+	Parallel       int     `json:"parallel"`
+	AvgCellRunMS   float64 `json:"avg_cell_run_ms"`
+	AvgBranchMS    float64 `json:"avg_branch_ms"`
+	AvgRollbackMS  float64 `json:"avg_rollback_ms"`
+	ParallelWallMS float64 `json:"parallel_wall_ms"`
+}
+
+func probeDefaultCaps() (cells.Capabilities, error) {
+	rt, err := cells.New()
+	if err != nil {
+		return cells.Capabilities{}, err
+	}
+	defer rt.Close()
+	return rt.Probe(context.Background())
+}
+
+func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallelN int) (benchBackendReport, error) {
 	var opts []cells.Option
-	opts = append(opts, cells.WithWorkDir(dir), cells.WithZygoteWarmup(iters))
+	opts = append(opts, cells.WithWorkDir(dir), cells.WithZygoteWarmup(iters+parallelN))
 	if backend != "" {
 		opts = append(opts, cells.WithBackend(backend))
 	}
 	rt, err := cells.New(opts...)
 	if err != nil {
-		return err
+		return benchBackendReport{}, err
 	}
 	defer rt.Close()
 
@@ -457,43 +524,172 @@ func cmdBench(args []string, stdout io.Writer) error {
 		Network:     cells.NetworkPolicy{Mode: "none"},
 	})
 	if err != nil {
-		return err
+		return benchBackendReport{}, err
 	}
-	var totalExec, totalDestroy time.Duration
+
+	var totalExec, totalDestroy, totalBranch time.Duration
 	for i := 0; i < iters; i++ {
 		t0 := time.Now()
 		inst, err := rt.Instantiate(context.Background(), res, "")
 		if err != nil {
-			return err
+			return benchBackendReport{}, err
 		}
 		_, err = inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
 		if err != nil {
 			_ = inst.Destroy(context.Background())
-			return err
+			return benchBackendReport{}, err
 		}
 		totalExec += time.Since(t0)
+
+		b0 := time.Now()
+		br, berr := inst.Branch(context.Background())
+		if berr == nil {
+			totalBranch += time.Since(b0)
+			_ = br.Destroy(context.Background())
+		}
+
 		d0 := time.Now()
 		_ = inst.Destroy(context.Background())
 		totalDestroy += time.Since(d0)
 	}
-	rep := struct {
-		Backend       string  `json:"backend"`
-		Tier          uint8   `json:"tier"`
-		Iterations    int     `json:"iterations"`
-		AvgCellRunMS  float64 `json:"avg_cell_run_ms"`
-		AvgRollbackMS float64 `json:"avg_rollback_ms"`
-	}{
-		Backend:       instBackend(rt),
-		Tier:          uint8(tier),
-		Iterations:    iters,
-		AvgCellRunMS:  float64(totalExec.Microseconds()) / float64(iters) / 1000.0,
-		AvgRollbackMS: float64(totalDestroy.Microseconds()) / float64(iters) / 1000.0,
+
+	var parWall time.Duration
+	if parallelN > 0 {
+		p0 := time.Now()
+		var wg sync.WaitGroup
+		errCh := make(chan error, parallelN)
+		for w := 0; w < parallelN; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				inst, ierr := rt.Instantiate(context.Background(), res, "")
+				if ierr != nil {
+					errCh <- ierr
+					return
+				}
+				_, eerr := inst.Exec(context.Background(), cells.Command{Command: "true"}, cells.Streams{})
+				_ = inst.Destroy(context.Background())
+				if eerr != nil {
+					errCh <- eerr
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			if e != nil {
+				return benchBackendReport{}, e
+			}
+		}
+		parWall = time.Since(p0)
+	}
+
+	return benchBackendReport{
+		Backend:        instBackend(rt),
+		Tier:           uint8(tier),
+		Iterations:     iters,
+		Parallel:       parallelN,
+		AvgCellRunMS:   float64(totalExec.Microseconds()) / float64(iters) / 1000.0,
+		AvgBranchMS:    float64(totalBranch.Microseconds()) / float64(iters) / 1000.0,
+		AvgRollbackMS:  float64(totalDestroy.Microseconds()) / float64(iters) / 1000.0,
+		ParallelWallMS: float64(parWall.Microseconds()) / 1000.0,
+	}, nil
+}
+
+func cmdBenchCompare(dir, forcedBackend string, iters, parallelN int, asJSON bool, stdout io.Writer) error {
+	benchWS, err := os.MkdirTemp("", "cells-bench-ws-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(benchWS)
+	for i := 0; i < 4; i++ {
+		_ = os.WriteFile(filepath.Join(benchWS, fmt.Sprintf("f%d.txt", i)), []byte("cells-compare-sample\n"), 0o644)
+	}
+
+	rt, err := cells.New(cells.WithWorkDir(dir))
+	if err != nil {
+		return err
+	}
+	allCaps, err := rt.Backends(context.Background())
+	_ = rt.Close()
+	if err != nil {
+		return err
+	}
+
+	var backends []benchBackendReport
+	for _, c := range allCaps {
+		if forcedBackend != "" && !strings.EqualFold(c.Backend, forcedBackend) {
+			continue
+		}
+		rep, rerr := runSingleBackendBench(benchWS, c.Backend, cells.Tier(c.MaxTier), iters, parallelN)
+		if rerr != nil {
+			continue
+		}
+		backends = append(backends, rep)
+	}
+
+	artTmp, err := os.MkdirTemp("", "cells-bench-art-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(artTmp)
+	cellFile := filepath.Join(artTmp, "sample.cell")
+	ociDir := filepath.Join(artTmp, "oci")
+	tPack0 := time.Now()
+	_, packErr := format.Pack(benchWS, cellFile, format.PackOptions{Name: "sample", Compress: true})
+	cellPackMS := float64(time.Since(tPack0).Microseconds()) / 1000.0
+	var cellSize, ociSize int64
+	var cellMatMS, ociMatMS float64
+	if packErr == nil {
+		if st, serr := os.Stat(cellFile); serr == nil {
+			cellSize = st.Size()
+		}
+		if _, oerr := oci.ExportLayout(cellFile, ociDir); oerr == nil {
+			_ = filepath.WalkDir(ociDir, func(p string, d os.DirEntry, werr error) error {
+				if werr == nil && !d.IsDir() {
+					if info, ierr := d.Info(); ierr == nil {
+						ociSize += info.Size()
+					}
+				}
+				return nil
+			})
+			tOci0 := time.Now()
+			impCell := filepath.Join(artTmp, "imp.cell")
+			if _, ierr := oci.ImportLayout(ociDir, impCell); ierr == nil {
+				_ = format.Materialize(impCell, filepath.Join(artTmp, "oci-mat"))
+			}
+			ociMatMS = float64(time.Since(tOci0).Microseconds()) / 1000.0
+		}
+		tMat0 := time.Now()
+		_ = format.Materialize(cellFile, filepath.Join(artTmp, "cell-mat"))
+		cellMatMS = float64(time.Since(tMat0).Microseconds()) / 1000.0
+	}
+
+	type compareReport struct {
+		Backends          []benchBackendReport `json:"backends"`
+		CellBytes         int64                `json:"cell_bytes"`
+		OCIBytes          int64                `json:"oci_bytes"`
+		CellPackMS        float64              `json:"cell_pack_ms"`
+		CellMaterializeMS float64              `json:"cell_materialize_ms"`
+		OCIMaterializeMS  float64              `json:"oci_materialize_ms"`
+	}
+	out := compareReport{
+		Backends:          backends,
+		CellBytes:         cellSize,
+		OCIBytes:          ociSize,
+		CellPackMS:        cellPackMS,
+		CellMaterializeMS: cellMatMS,
+		OCIMaterializeMS:  ociMatMS,
 	}
 	if asJSON {
-		return writeJSON(stdout, rep)
+		return writeJSON(stdout, out)
 	}
-	fmt.Fprintf(stdout, "Backend: %s (tier=%d, n=%d)\nAvg Cell Instantiate+Exec: %.2fms\nAvg O(1) Rollback: %.2fms\n",
-		rep.Backend, rep.Tier, rep.Iterations, rep.AvgCellRunMS, rep.AvgRollbackMS)
+	for _, b := range out.Backends {
+		fmt.Fprintf(stdout, "%-16s tier=%d run=%.2fms branch=%.2fms rollback=%.2fms parallel(%d)=%.2fms\n",
+			b.Backend, b.Tier, b.AvgCellRunMS, b.AvgBranchMS, b.AvgRollbackMS, b.Parallel, b.ParallelWallMS)
+	}
+	fmt.Fprintf(stdout, "Artifact: .cell=%dB (pack=%.2fms mat=%.2fms) oci=%dB (import+mat=%.2fms)\n",
+		out.CellBytes, out.CellPackMS, out.CellMaterializeMS, out.OCIBytes, out.OCIMaterializeMS)
 	return nil
 }
 

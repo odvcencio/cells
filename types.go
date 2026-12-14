@@ -174,6 +174,7 @@ type backendExecRequest struct {
 	TempDir      string
 	RootFS       string
 	CacheMounts  []resolvedCacheMount
+	Tier         Tier
 	Network      NetworkPolicy
 	Limits       Limits
 	Command      Command

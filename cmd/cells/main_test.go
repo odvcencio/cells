@@ -49,4 +49,8 @@ func TestCLIDoctorPackVerifyOCIAndBench(t *testing.T) {
 	if code := run([]string{"bench", "--dir", tmp, "--iterations", "2", "--json"}, &out, &errB); code != 0 {
 		t.Fatalf("bench code=%d err=%s", code, errB.String())
 	}
+	out.Reset()
+	if code := run([]string{"bench", "--dir", tmp, "--compare", "--iterations", "2", "--parallel", "4", "--json"}, &out, &errB); code != 0 || !strings.Contains(out.String(), `"backends"`) {
+		t.Fatalf("bench compare code=%d out=%q err=%s", code, out.String(), errB.String())
+	}
 }

@@ -196,3 +196,103 @@ func TestParallelCellsNeverInterfereAndGoTestRunsInsideCell(t *testing.T) {
 		t.Fatalf("host shared.txt mutated after 8 parallel workers: %q", string(got))
 	}
 }
+
+func TestInstanceBranchAndReadWriteFile(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "keep.txt"), []byte("base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "drop.txt"), []byte("remove"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := New(WithWorkDir(ws), WithStateDir(filepath.Join(t.TempDir(), "state")), WithCacheDir(filepath.Join(t.TempDir(), "cache")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	caps, err := rt.Probe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tier := TierWorkspace
+	if caps.MaxTier >= uint8(TierHardened) {
+		tier = TierHardened
+	}
+	resolved, err := rt.Resolve(context.Background(), Spec{MinimumTier: tier})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent, err := rt.Instantiate(context.Background(), resolved, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Destroy(context.Background())
+
+	if err := parent.WriteFile("parent.txt", []byte("from-parent"), 0o644); err != nil {
+		t.Fatalf("parent.WriteFile: %v", err)
+	}
+	if got, err := parent.ReadFile("keep.txt"); err != nil || string(got) != "base" {
+		t.Fatalf("parent.ReadFile(keep.txt) = (%q, %v), want base", string(got), err)
+	}
+	if _, err := parent.Exec(context.Background(), Command{Command: "rm -f drop.txt"}, Streams{}); err != nil {
+		t.Fatalf("parent rm drop.txt: %v", err)
+	}
+	if _, err := parent.ReadFile("drop.txt"); !os.IsNotExist(err) {
+		t.Fatalf("expected drop.txt to report not-exist after delete, got %v", err)
+	}
+
+	b1, err := parent.Branch(context.Background())
+	if err != nil {
+		t.Fatalf("Branch 1: %v", err)
+	}
+	defer b1.Destroy(context.Background())
+
+	b2, err := parent.Branch(context.Background())
+	if err != nil {
+		t.Fatalf("Branch 2: %v", err)
+	}
+	defer b2.Destroy(context.Background())
+
+	if got, err := b1.ReadFile("parent.txt"); err != nil || string(got) != "from-parent" {
+		t.Fatalf("b1.ReadFile(parent.txt) = (%q, %v)", string(got), err)
+	}
+	if _, err := b1.ReadFile("drop.txt"); !os.IsNotExist(err) {
+		t.Fatalf("expected drop.txt to stay deleted in b1, got err=%v", err)
+	}
+
+	if err := b1.WriteFile("branch.txt", []byte("b1-only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := b2.WriteFile("branch.txt", []byte("b2-only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Restore drop.txt inside b2 to test whiteout clearing on WriteFile.
+	if err := b2.WriteFile("drop.txt", []byte("revived"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotB1, _ := b1.ReadFile("branch.txt")
+	gotB2, _ := b2.ReadFile("branch.txt")
+	if string(gotB1) != "b1-only" || string(gotB2) != "b2-only" {
+		t.Fatalf("branch isolation broken: b1=%q b2=%q", string(gotB1), string(gotB2))
+	}
+	if _, err := parent.ReadFile("branch.txt"); !os.IsNotExist(err) {
+		t.Fatalf("parent saw child branch file: %v", err)
+	}
+	if gotRevived, err := b2.ReadFile("drop.txt"); err != nil || string(gotRevived) != "revived" {
+		t.Fatalf("b2.ReadFile(drop.txt) = (%q, %v), want revived", string(gotRevived), err)
+	}
+
+	if _, err := b1.ApplyPatch(context.Background(), ws); err != nil {
+		t.Fatalf("b1.ApplyPatch: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "branch.txt")); string(got) != "b1-only" {
+		t.Fatalf("promoted branch.txt = %q, want b1-only", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drop.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected host drop.txt to be deleted by b1.ApplyPatch")
+	}
+}
