@@ -25,6 +25,8 @@ func (hostCoWBackend) Probe(_ context.Context) (Capabilities, error) {
 		CopyOnWrite:      true,
 		Backend:          "host-cow",
 		MaxTier:          uint8(TierWorkspace),
+		TrustBoundary:    TrustWorkspace,
+		MultiTenantSafe:  false,
 	}, nil
 }
 

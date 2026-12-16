@@ -190,3 +190,45 @@ func TestCLIRunJSONCapturesChildOutput(t *testing.T) {
 		t.Fatalf("json doc=%+v out=%q err=%q", doc, out.String(), errB.String())
 	}
 }
+
+func TestCLIMultiTenantAndTrustBoundaryOutput(t *testing.T) {
+	tmp := t.TempDir()
+	var out, errB bytes.Buffer
+
+	if code := run([]string{"doctor", "--dir", tmp, "--json"}, &out, &errB); code != 0 {
+		t.Fatalf("doctor --json failed: code=%d stderr=%s", code, errB.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("doctor json: %v", err)
+	}
+	if _, ok := doc["trust_boundary"]; !ok {
+		t.Fatalf("expected trust_boundary in doctor json: %v", doc)
+	}
+	if _, ok := doc["multi_tenant_safe"]; !ok {
+		t.Fatalf("expected multi_tenant_safe in doctor json: %v", doc)
+	}
+
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{"backends", "--dir", tmp, "--json"}, &out, &errB); code != 0 {
+		t.Fatalf("backends --json failed: code=%d stderr=%s", code, errB.String())
+	}
+	if !strings.Contains(out.String(), `"trust_boundary"`) {
+		t.Fatalf("expected trust_boundary in backends json: %s", out.String())
+	}
+
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{"run", "--dir", tmp, "--multi-tenant", "--tier", "1", "--", "true"}, &out, &errB); code == 0 {
+		t.Fatal("expected conflicting --multi-tenant --tier 1 to fail")
+	}
+
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{"run", "--dir", tmp, "--multi-tenant", "--", "true"}, &out, &errB); code == 0 {
+		t.Skip("host has a ready Tier-2 hardware VM configured")
+	} else if !strings.Contains(errB.String(), "fail closed") && !strings.Contains(errB.String(), "exceeds") {
+		t.Fatalf("expected fail-closed Tier-2 error message, got stderr=%q", errB.String())
+	}
+}

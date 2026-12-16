@@ -478,3 +478,75 @@ func TestRuntimeValidationCloseDirTraversalAndOpaqueRead(t *testing.T) {
 		t.Fatal("expected Instantiate to fail closed after Close")
 	}
 }
+
+func TestRuntimeTier2RoutingAndHonestFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	kernel := filepath.Join(tmp, "vmlinux")
+	rootfs := filepath.Join(tmp, "rootfs.ext4")
+	bin := filepath.Join(tmp, "cloud-hypervisor")
+	for _, p := range []string{kernel, rootfs, bin} {
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := &stubVMDriver{exit: Exit{Code: 0}}
+	kvm := NewKVMBackendForTest(
+		VMConfig{Hypervisor: "cloud-hypervisor", BinaryPath: bin, KernelPath: kernel, RootFSPath: rootfs},
+		"linux",
+		func() bool { return true },
+		func(string) (string, error) { return bin, nil },
+		nil,
+		drv,
+	)
+
+	rt, err := New(
+		WithWorkDir(ws),
+		WithStateDir(filepath.Join(tmp, "state")),
+		WithCacheDir(filepath.Join(tmp, "cache")),
+		WithExtraBackend(kvm),
+	)
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	defer rt.Close()
+
+	// Without explicit backend, TierDedicatedVM routes automatically to the ready Tier-2 backend.
+	res, err := rt.Resolve(context.Background(), Spec{MinimumTier: TierDedicatedVM})
+	if err != nil {
+		t.Fatalf("Resolve TierDedicatedVM: %v", err)
+	}
+	if res.BackendName != "linux-kvm" {
+		t.Fatalf("Resolved.BackendName = %q, want linux-kvm", res.BackendName)
+	}
+	inst, err := rt.Instantiate(context.Background(), res, "")
+	if err != nil {
+		t.Fatalf("Instantiate TierDedicatedVM: %v", err)
+	}
+	defer inst.Destroy(context.Background())
+
+	caps := inst.Effective()
+	if !caps.MultiTenantSafe || caps.TrustBoundary != TrustHardwareVM || caps.MaxTier != uint8(TierDedicatedVM) {
+		t.Fatalf("expected hardware-vm MultiTenantSafe caps, got %+v", caps)
+	}
+	ex, err := inst.Exec(context.Background(), Command{Command: "uname -r"}, Streams{})
+	if err != nil || ex.Code != 0 {
+		t.Fatalf("Tier-2 Exec failed: ex=%+v err=%v", ex, err)
+	}
+	if drv.lastSpec.Command.Command != "uname -r" {
+		t.Fatalf("expected driver to receive command, got %+v", drv.lastSpec.Command)
+	}
+
+	// Lower tier still uses fast local backend, not linux-kvm.
+	localRes, err := rt.Resolve(context.Background(), Spec{MinimumTier: TierWorkspace})
+	if err != nil {
+		t.Fatalf("Resolve TierWorkspace: %v", err)
+	}
+	if localRes.BackendName == "linux-kvm" {
+		t.Fatalf("TierWorkspace unexpectedly routed to linux-kvm: %+v", localRes)
+	}
+}

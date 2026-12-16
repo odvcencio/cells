@@ -12,7 +12,7 @@ import (
 	"unsafe"
 )
 
-func availablePlatformBackends() []Backend {
+func availablePlatformBackends(_ VMConfig, _ VZConfig) []Backend {
 	return []Backend{windowsJobBackend{}, hostCoWBackend{}}
 }
 
@@ -29,8 +29,10 @@ func (windowsJobBackend) Probe(_ context.Context) (Capabilities, error) {
 		CopyOnWrite:      true,
 		// PIDLimit stays false: the Job Object below sets only
 		// kill-on-job-close, not an active-process (PID) limit.
-		Backend: "windows-job",
-		MaxTier: uint8(TierWorkspace),
+		Backend:         "windows-job",
+		MaxTier:         uint8(TierWorkspace),
+		TrustBoundary:   TrustWorkspace,
+		MultiTenantSafe: false,
 	}
 	if _, err := exec.LookPath("wsl.exe"); err == nil {
 		if cmd := exec.Command("wsl.exe", "--status"); cmd.Run() == nil {

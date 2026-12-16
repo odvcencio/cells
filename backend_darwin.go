@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-func availablePlatformBackends() []Backend {
-	return []Backend{darwinSandboxBackend{}, hostCoWBackend{}}
+func availablePlatformBackends(_ VMConfig, vzCfg VZConfig) []Backend {
+	return []Backend{darwinSandboxBackend{}, newDarwinVZBackend(vzCfg), hostCoWBackend{}}
 }
 
 type darwinSandboxBackend struct{}
@@ -28,6 +28,8 @@ func (darwinSandboxBackend) Probe(_ context.Context) (Capabilities, error) {
 		CopyOnWrite:      true,
 		Backend:          "darwin-sandbox",
 		MaxTier:          uint8(TierWorkspace),
+		TrustBoundary:    TrustWorkspace,
+		MultiTenantSafe:  false,
 	}
 	if _, err := exec.LookPath("sandbox-exec"); err == nil {
 		caps.NetworkIsolation = true

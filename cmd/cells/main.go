@@ -98,7 +98,7 @@ Commands:
   verify [--base BASE.cell] [--json] <artifact.cell>
   oci export <in.cell> <layout-dir>
   oci import <layout-dir> <out.cell>
-  run [--dir DIR] [--backend NAME] [--image CELL] [--tier 0|1|2] [--network none|host] [--json] -- <command...>
+  run [--dir DIR] [--backend NAME] [--image CELL] [--tier 0|1|2] [--multi-tenant] [--network none|host] [--json] -- <command...>
   bench [--dir DIR] [--backend NAME] [--tier 0|1|2] [--iterations N] [--parallel N] [--compare] [--json]
 `)
 }
@@ -145,10 +145,17 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 	if asJSON {
 		return writeJSON(stdout, caps)
 	}
-	fmt.Fprintf(stdout, "Backend: %s (%s/%s)\nMaxTier: %d\nCopyOnWrite: %t\nProcessIsolation: %t\nNetworkIsolation: %t\nOverlayFS: %t\nLandlockABI: %d\nKVM: %t\nVirtualizationFramework: %t\nWSL2: %t\n",
+	fmt.Fprintf(stdout, "Backend: %s (%s/%s)\nMaxTier: %d\nTrustBoundary: %s\nMultiTenantSafe: %t\nCopyOnWrite: %t\nProcessIsolation: %t\nNetworkIsolation: %t\nOverlayFS: %t\nLandlockABI: %d\nKVM: %t\nVirtualizationFramework: %t\nWSL2: %t\n",
 		caps.Backend, caps.HostOS, caps.ExecutionArch, caps.MaxTier,
+		caps.TrustBoundary, caps.MultiTenantSafe,
 		caps.CopyOnWrite, caps.ProcessIsolation, caps.NetworkIsolation,
 		caps.OverlayFS, caps.LandlockABI, caps.KVM, caps.VirtualizationFramework, caps.WSL2)
+	if caps.Hypervisor != "" {
+		fmt.Fprintf(stdout, "Hypervisor: %s\n", caps.Hypervisor)
+	}
+	if caps.UnavailableReason != "" {
+		fmt.Fprintf(stdout, "UnavailableReason: %s\n", caps.UnavailableReason)
+	}
 	return nil
 }
 
@@ -186,8 +193,15 @@ func cmdBackends(args []string, stdout io.Writer) error {
 		return writeJSON(stdout, list)
 	}
 	for _, c := range list {
-		fmt.Fprintf(stdout, "%-16s tier=%d cow=%t proc=%t net=%t overlay=%t\n",
-			c.Backend, c.MaxTier, c.CopyOnWrite, c.ProcessIsolation, c.NetworkIsolation, c.OverlayFS)
+		fmt.Fprintf(stdout, "%-16s tier=%d trust=%-13s multi_tenant=%t cow=%t proc=%t net=%t overlay=%t",
+			c.Backend, c.MaxTier, c.TrustBoundary, c.MultiTenantSafe, c.CopyOnWrite, c.ProcessIsolation, c.NetworkIsolation, c.OverlayFS)
+		if c.Hypervisor != "" {
+			fmt.Fprintf(stdout, " hypervisor=%s", c.Hypervisor)
+		}
+		if c.UnavailableReason != "" {
+			fmt.Fprintf(stdout, " reason=%q", c.UnavailableReason)
+		}
+		fmt.Fprintln(stdout)
 	}
 	return nil
 }
@@ -364,6 +378,8 @@ func cmdOCI(args []string, stdout io.Writer) error {
 func cmdRun(args []string, stdout, stderr io.Writer) error {
 	var dir, backend, image string
 	tier := cells.TierWorkspace
+	tierExplicit := false
+	multiTenant := false
 	network := "none"
 	asJSON := false
 	var cmdArgs []string
@@ -407,6 +423,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 				return fmt.Errorf("invalid --tier %q", v)
 			}
 			tier = cells.Tier(t)
+			tierExplicit = true
+		case "--multi-tenant":
+			multiTenant = true
+			tier = cells.TierDedicatedVM
 		case "--json":
 			asJSON = true
 		default:
@@ -416,6 +436,12 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 			cmdArgs = args[i:]
 			i = len(args)
 		}
+	}
+	if multiTenant && tierExplicit && tier < cells.TierDedicatedVM {
+		return fmt.Errorf("--multi-tenant requires tier 2 (hardware VM)")
+	}
+	if multiTenant {
+		tier = cells.TierDedicatedVM
 	}
 	if len(cmdArgs) == 0 {
 		return fmt.Errorf("usage: cells run [flags] -- <command...>")

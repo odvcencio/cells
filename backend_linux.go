@@ -37,8 +37,8 @@ func init() {
 	}
 }
 
-func availablePlatformBackends() []Backend {
-	return []Backend{&linuxNSBackend{}, hostCoWBackend{}}
+func availablePlatformBackends(vmCfg VMConfig, _ VZConfig) []Backend {
+	return []Backend{&linuxNSBackend{}, newLinuxKVMBackend(vmCfg), hostCoWBackend{}}
 }
 
 type linuxInitConfig struct {
@@ -76,6 +76,7 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			ExecutionArch: runtime.GOARCH,
 			Backend:       "linux-ns",
 			PIDLimit:      false,
+			TrustBoundary: TrustWorkspace,
 		}
 		if kvm, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
 			caps.KVM = true
@@ -94,6 +95,7 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			caps.OverlayFS = ovOK
 			if caps.LandlockABI >= 1 {
 				caps.MaxTier = uint8(TierHardened)
+				caps.TrustBoundary = TrustSharedKernel
 			} else {
 				caps.MaxTier = uint8(TierWorkspace)
 			}

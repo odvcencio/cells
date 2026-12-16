@@ -45,13 +45,35 @@ func WithZygoteWarmup(n int) Option {
 	return func(r *Runtime) { r.zygoteWarm = n }
 }
 
+// WithVMConfig configures the optional Linux Tier-2 KVM backend ("linux-kvm").
+func WithVMConfig(cfg VMConfig) Option {
+	return func(r *Runtime) { r.vmConfig = cfg }
+}
+
+// WithVZConfig configures the optional macOS Tier-2 Virtualization.framework backend ("darwin-vz").
+func WithVZConfig(cfg VZConfig) Option {
+	return func(r *Runtime) { r.vzConfig = cfg }
+}
+
+// WithExtraBackend registers an additional execution backend (e.g. a custom or test Tier-2 VM driver).
+func WithExtraBackend(b Backend) Option {
+	return func(r *Runtime) {
+		if b != nil {
+			r.extraBackends = append(r.extraBackends, b)
+		}
+	}
+}
+
 // Runtime manages backend probing, .cell/.cellpack resolution, and isolated Cell lifecycle.
 type Runtime struct {
-	workDir     string
-	stateDir    string
-	cacheDir    string
-	backendName string
-	zygoteWarm  int
+	workDir       string
+	stateDir      string
+	cacheDir      string
+	backendName   string
+	zygoteWarm    int
+	vmConfig      VMConfig
+	vzConfig      VZConfig
+	extraBackends []Backend
 
 	initOnce  sync.Once
 	initErr   error
@@ -107,7 +129,20 @@ func (r *Runtime) ensureInit() error {
 			}
 		}
 
-		r.allBack = availablePlatformBackends()
+		r.allBack = availablePlatformBackends(r.vmConfig, r.vzConfig)
+		for _, extra := range r.extraBackends {
+			replaced := false
+			for i, existing := range r.allBack {
+				if strings.EqualFold(existing.Name(), extra.Name()) {
+					r.allBack[i] = extra
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				r.allBack = append(r.allBack, extra)
+			}
+		}
 		r.backend, r.initErr = selectBackend(r.allBack, r.backendName)
 		if r.initErr != nil {
 			return
@@ -157,8 +192,9 @@ func (r *Runtime) Backends(ctx context.Context) ([]Capabilities, error) {
 		caps, err := b.Probe(ctx)
 		if err != nil {
 			caps = Capabilities{
-				HostOS:  runtime.GOOS,
-				Backend: b.Name(),
+				HostOS:            runtime.GOOS,
+				Backend:           b.Name(),
+				UnavailableReason: err.Error(),
 			}
 		}
 		out = append(out, caps)
@@ -166,21 +202,92 @@ func (r *Runtime) Backends(ctx context.Context) ([]Capabilities, error) {
 	return out, nil
 }
 
+func (r *Runtime) backendForSpec(ctx context.Context, spec Spec, explicitBackend string) (Backend, Capabilities, error) {
+	if explicitBackend != "" {
+		b, err := selectBackend(r.allBack, explicitBackend)
+		if err != nil {
+			return nil, Capabilities{}, err
+		}
+		caps, err := b.Probe(ctx)
+		if err != nil {
+			return nil, Capabilities{}, fmt.Errorf("cells: probe backend %q: %w", b.Name(), err)
+		}
+		if uint8(spec.MinimumTier) > caps.MaxTier {
+			if caps.UnavailableReason != "" {
+				return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q (%s)",
+					spec.MinimumTier, caps.MaxTier, caps.Backend, caps.UnavailableReason)
+			}
+			return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
+				spec.MinimumTier, caps.MaxTier, caps.Backend)
+		}
+		if spec.MinimumTier >= TierDedicatedVM && !caps.MultiTenantSafe {
+			return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d requires a multi-tenant hardware VM boundary on backend %q", spec.MinimumTier, caps.Backend)
+		}
+		return b, caps, nil
+	}
+
+	if r.backendName != "" {
+		return r.backendForSpec(ctx, spec, r.backendName)
+	}
+
+	wantLinuxGuestOnDarwin := runtime.GOOS == "darwin" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Platform)), "linux/")
+	if spec.MinimumTier >= TierDedicatedVM || wantLinuxGuestOnDarwin {
+		var reasons []string
+		for _, b := range r.allBack {
+			caps, err := b.Probe(ctx)
+			if err != nil {
+				reasons = append(reasons, fmt.Sprintf("%s: %v", b.Name(), err))
+				continue
+			}
+			if uint8(spec.MinimumTier) > caps.MaxTier {
+				if caps.UnavailableReason != "" {
+					reasons = append(reasons, fmt.Sprintf("%s: %s", caps.Backend, caps.UnavailableReason))
+				}
+				continue
+			}
+			if spec.MinimumTier >= TierDedicatedVM && (!caps.GuestKernel || !caps.DedicatedGuest || !caps.MultiTenantSafe) {
+				continue
+			}
+			if wantLinuxGuestOnDarwin && !strings.EqualFold(caps.ExecutionOS, "linux") {
+				continue
+			}
+			return b, caps, nil
+		}
+		if len(reasons) > 0 {
+			return nil, Capabilities{}, fmt.Errorf("cells: no backend satisfies requested isolation tier %d / platform %q (fail closed: %s)",
+				spec.MinimumTier, spec.Platform, strings.Join(reasons, "; "))
+		}
+		return nil, Capabilities{}, fmt.Errorf("cells: no backend satisfies requested isolation tier %d / platform %q (fail closed)",
+			spec.MinimumTier, spec.Platform)
+	}
+
+	caps, err := r.backend.Probe(ctx)
+	if err != nil {
+		return nil, Capabilities{}, fmt.Errorf("cells: probe backend: %w", err)
+	}
+	if uint8(spec.MinimumTier) > caps.MaxTier {
+		return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
+			spec.MinimumTier, caps.MaxTier, caps.Backend)
+	}
+	return r.backend, caps, nil
+}
+
 // Resolve validates and pins a CellSpec into an immutable Resolved descriptor.
 func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	if err := r.ensureInit(); err != nil {
 		return Resolved{}, err
 	}
-	caps, err := r.backend.Probe(ctx)
+	capsBackend, caps, err := r.backendForSpec(ctx, spec, "")
 	if err != nil {
-		return Resolved{}, fmt.Errorf("cells: probe backend: %w", err)
+		return Resolved{}, err
 	}
-	if uint8(spec.MinimumTier) > caps.MaxTier {
-		return Resolved{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
-			spec.MinimumTier, caps.MaxTier, caps.Backend)
-	}
+	_ = capsBackend
 	if spec.Platform == "" {
-		spec.Platform = runtime.GOOS + "/" + runtime.GOARCH
+		if caps.ExecutionOS != "" && caps.ExecutionArch != "" {
+			spec.Platform = caps.ExecutionOS + "/" + caps.ExecutionArch
+		} else {
+			spec.Platform = runtime.GOOS + "/" + runtime.GOARCH
+		}
 	}
 	spec.Network.Mode = strings.ToLower(strings.TrimSpace(spec.Network.Mode))
 	if spec.Network.Mode == "" {
@@ -195,6 +302,7 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 
 	resolved := Resolved{
 		RuntimeIdentity: fmt.Sprintf("%s:%s/%s", caps.Backend, caps.HostOS, caps.ExecutionArch),
+		BackendName:     caps.Backend,
 		Platform:        spec.Platform,
 		Spec:            spec,
 	}
@@ -311,13 +419,9 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 	if len(resolved.Spec.Secrets) > 0 {
 		return nil, fmt.Errorf("cells: secrets injection is not supported (%d secrets requested)", len(resolved.Spec.Secrets))
 	}
-	caps, err := r.backend.Probe(ctx)
+	backend, caps, err := r.backendForSpec(ctx, resolved.Spec, resolved.BackendName)
 	if err != nil {
-		return nil, fmt.Errorf("cells: probe backend: %w", err)
-	}
-	if uint8(resolved.Spec.MinimumTier) > caps.MaxTier {
-		return nil, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
-			resolved.Spec.MinimumTier, caps.MaxTier, caps.Backend)
+		return nil, err
 	}
 
 	slot, err := r.zygote.Acquire()
@@ -336,7 +440,7 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 		}
 	}
 
-	usesOverlay, err := r.backend.PrepareInstance(ctx, slot.RootDir, baseDir, resolved.Spec.MinimumTier)
+	usesOverlay, err := backend.PrepareInstance(ctx, slot.RootDir, baseDir, resolved.Spec.MinimumTier)
 	if err != nil {
 		_ = workspace.RemoveTree(slot.RootDir)
 		return nil, err
@@ -380,7 +484,7 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 	return &Instance{
 		id:          slot.ID,
 		rt:          r,
-		backend:     r.backend,
+		backend:     backend,
 		caps:        caps,
 		resolved:    resolved,
 		slot:        slot,

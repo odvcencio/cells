@@ -20,6 +20,13 @@ const (
 	TierDedicatedVM
 )
 
+// Canonical security boundary labels reported honestly in Capabilities.TrustBoundary.
+const (
+	TrustWorkspace    = "workspace"
+	TrustSharedKernel = "shared-kernel"
+	TrustHardwareVM   = "hardware-vm"
+)
+
 // CacheMode selects how build/package caches attach to a Cell.
 type CacheMode string
 
@@ -55,6 +62,34 @@ type Capabilities struct {
 	WSL2                    bool   `json:"wsl2"`
 	Backend                 string `json:"backend"`
 	MaxTier                 uint8  `json:"max_tier"`
+	TrustBoundary           string `json:"trust_boundary,omitempty"`
+	MultiTenantSafe         bool   `json:"multi_tenant_safe"`
+	Hypervisor              string `json:"hypervisor,omitempty"`
+	UnavailableReason       string `json:"unavailable_reason,omitempty"`
+}
+
+// VMConfig configures the optional Linux Tier-2 KVM hardware VM backend ("linux-kvm").
+type VMConfig struct {
+	Hypervisor    string        `json:"hypervisor,omitempty"` // "auto", "firecracker", or "cloud-hypervisor"
+	BinaryPath    string        `json:"binary_path,omitempty"`
+	KernelPath    string        `json:"kernel_path,omitempty"`
+	RootFSPath    string        `json:"rootfs_path,omitempty"`
+	VirtiofsdPath string        `json:"virtiofsd_path,omitempty"`
+	VCPUs         int           `json:"vcpus,omitempty"`
+	MemoryMiB     int           `json:"memory_mib,omitempty"`
+	BootTimeout   time.Duration `json:"boot_timeout,omitempty"`
+}
+
+// VZConfig configures the optional macOS Tier-2 Virtualization.framework Linux guest backend ("darwin-vz").
+type VZConfig struct {
+	HelperPath  string        `json:"helper_path,omitempty"`
+	HelperKind  string        `json:"helper_kind,omitempty"` // "auto", "vfkit", or "cells-vz-helper"
+	KernelPath  string        `json:"kernel_path,omitempty"`
+	InitrdPath  string        `json:"initrd_path,omitempty"`
+	RootFSPath  string        `json:"rootfs_path,omitempty"`
+	VCPUs       int           `json:"vcpus,omitempty"`
+	MemoryMiB   int           `json:"memory_mib,omitempty"`
+	BootTimeout time.Duration `json:"boot_timeout,omitempty"`
 }
 
 // Limits bounds Cell CPU, memory, process count, and wall clock.
@@ -106,6 +141,7 @@ type Resolved struct {
 	RootFSPath      string `json:"rootfs_path,omitempty"`
 	PolicyDigest    string `json:"policy_digest,omitempty"`
 	RuntimeIdentity string `json:"runtime_identity,omitempty"`
+	BackendName     string `json:"backend_name,omitempty"`
 	Platform        string `json:"platform,omitempty"`
 	Spec            Spec   `json:"spec"`
 }
