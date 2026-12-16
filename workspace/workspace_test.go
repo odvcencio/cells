@@ -329,6 +329,122 @@ func TestRemoveTreeDoesNotChmodSymlinkTarget(t *testing.T) {
 	}
 }
 
+func TestSnapshotDiffDirDeleteAndModeAndApplyModeZero(t *testing.T) {
+	tmp := t.TempDir()
+	base := filepath.Join(tmp, "base")
+	snap := filepath.Join(tmp, "snap")
+	if err := os.MkdirAll(filepath.Join(base, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "mode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTree, err := TreeDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamps, err := CopySnapshot(base, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(snap, "empty")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(snap, "mode"), 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	patch, err := SnapshotDiff(base, snap, stamps, baseTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := patchKinds(patch)
+	if kinds["empty"] != ChangeDelete {
+		t.Fatalf("empty directory change = %q, want %q (all: %+v)", kinds["empty"], ChangeDelete, patch.Changes)
+	}
+	if kinds["mode"] != ChangeMode {
+		t.Fatalf("directory mode change = %q, want %q (all: %+v)", kinds["mode"], ChangeMode, patch.Changes)
+	}
+	if err := ApplyPatch(base, patch, snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "empty")); !os.IsNotExist(err) {
+		t.Fatalf("empty directory still exists after delete patch, err=%v", err)
+	}
+	info, err := os.Stat(filepath.Join(base, "mode"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o711 {
+		t.Fatalf("directory mode after patch = %o, want 0711", got)
+	}
+
+	zeroModePatch := Patch{Changes: []Change{{Path: "mode", Kind: ChangeMode, AfterMode: 0}}}
+	if err := ApplyPatch(base, zeroModePatch, snap); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(filepath.Join(base, "mode"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0 {
+		t.Fatalf("directory mode after zero-mode patch = %o, want 0000", got)
+	}
+}
+
+func TestCopySnapshotCleansUpCreatedDestOnError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("unreadable-file permission checks are ineffective as root")
+	}
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(src, "unreadable")
+	if err := os.WriteFile(unreadable, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(unreadable, 0o600) }()
+
+	if _, err := CopySnapshot(src, dst); err == nil {
+		t.Fatal("CopySnapshot succeeded with unreadable source file, want error")
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("new destination still exists after CopySnapshot error, err=%v", err)
+	}
+}
+
+func TestHasOpaqueAncestorNonEscape(t *testing.T) {
+	tmp := t.TempDir()
+	upper := filepath.Join(tmp, "upper")
+	outside := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(upper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An opaque marker outside upper must not be considered for escaping paths.
+	if err := os.WriteFile(filepath.Join(outside, ".wh..wh..opq"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := []string{"", "..", filepath.Join("..", "outside", "child"), filepath.Join(string(filepath.Separator), "absolute", "child")}
+	for _, rel := range paths {
+		t.Run(rel, func(t *testing.T) {
+			if got := HasOpaqueAncestor(upper, rel); got {
+				t.Fatalf("HasOpaqueAncestor(%q) = true, want false", rel)
+			}
+		})
+	}
+}
+
 func TestOverlayDiffSymlinks(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("OverlayDiff upper-layer semantics are linux-specific")

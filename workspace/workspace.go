@@ -133,7 +133,7 @@ func RemoveTree(root string) error {
 
 // TreeDigest computes a deterministic content+mode digest for root.
 func TreeDigest(root string) (string, error) {
-	info, err := os.Stat(root)
+	info, err := os.Lstat(root)
 	if err != nil {
 		return "", fmt.Errorf("workspace: stat %s: %w", root, err)
 	}
@@ -172,16 +172,22 @@ func TreeDigest(root string) (string, error) {
 		full := filepath.Join(root, filepath.FromSlash(rel))
 		linfo, lerr := os.Lstat(full)
 		if lerr != nil {
-			continue
+			return "", fmt.Errorf("workspace: lstat %s: %w", rel, lerr)
 		}
 		switch {
 		case linfo.Mode()&os.ModeSymlink != 0:
-			t, _ := os.Readlink(full)
+			t, rerr := os.Readlink(full)
+			if rerr != nil {
+				return "", fmt.Errorf("workspace: readlink %s: %w", rel, rerr)
+			}
 			fmt.Fprintf(h, "L|%s|%s\n", rel, t)
 		case linfo.IsDir():
 			fmt.Fprintf(h, "D|%s|%o\n", rel, linfo.Mode().Perm())
 		case linfo.Mode().IsRegular():
-			d, _ := FileSHA256(full)
+			d, herr := FileSHA256(full)
+			if herr != nil {
+				return "", fmt.Errorf("workspace: hash %s: %w", rel, herr)
+			}
 			fmt.Fprintf(h, "F|%s|%o|%s\n", rel, linfo.Mode().Perm(), d)
 		}
 	}
@@ -214,8 +220,18 @@ func OverlayDiff(baseDir, upperDir, baseTree string) (Patch, error) {
 // CopySnapshot copies srcDir into dstDir (using APFS clonefile on macOS when available)
 // and returns initial FileStamps for fast diffing.
 func CopySnapshot(srcDir, dstDir string) (map[string]FileStamp, error) {
+	_, statErr := os.Lstat(dstDir)
+	dstCreated := os.IsNotExist(statErr)
+	if statErr != nil && !dstCreated {
+		return nil, statErr
+	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return nil, err
+	}
+	cleanup := func() {
+		if dstCreated {
+			_ = RemoveTree(dstDir)
+		}
 	}
 	stamps := make(map[string]FileStamp)
 	if cloneDirCoW(srcDir, dstDir) {
@@ -223,10 +239,15 @@ func CopySnapshot(srcDir, dstDir string) (map[string]FileStamp, error) {
 			if werr != nil || p == dstDir {
 				return werr
 			}
-			rel, _ := filepath.Rel(dstDir, p)
+			rel, rerr := filepath.Rel(dstDir, p)
+			if rerr != nil {
+				return rerr
+			}
 			rel = filepath.ToSlash(rel)
 			if shouldIgnoreRel(rel) {
-				_ = os.RemoveAll(p)
+				if err := os.RemoveAll(p); err != nil {
+					return err
+				}
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -239,18 +260,25 @@ func CopySnapshot(srcDir, dstDir string) (map[string]FileStamp, error) {
 			if info.IsDir() {
 				stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), IsDir: true}
 			} else if info.Mode()&fs.ModeSymlink != 0 {
-				if target, rerr := os.Readlink(p); rerr == nil {
-					stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), Digest: symlinkDigest(target), IsSymlink: true}
+				target, err := os.Readlink(p)
+				if err != nil {
+					return err
 				}
+				stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), Digest: symlinkDigest(target), IsSymlink: true}
 			} else if info.Mode().IsRegular() {
-				sum, _ := FileSHA256(p)
+				sum, err := FileSHA256(p)
+				if err != nil {
+					return err
+				}
 				stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), Digest: sum}
 			}
 			return nil
 		})
-		if err == nil {
-			return stamps, nil
+		if err != nil {
+			cleanup()
+			return nil, err
 		}
+		return stamps, nil
 	}
 
 	err := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, werr error) error {
@@ -280,7 +308,9 @@ func CopySnapshot(srcDir, dstDir string) (map[string]FileStamp, error) {
 				return err
 			}
 			stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), Digest: symlinkDigest(t), IsSymlink: true}
-			_ = os.RemoveAll(target)
+			if err := os.RemoveAll(target); err != nil {
+				return err
+			}
 			return os.Symlink(t, target)
 		case info.IsDir():
 			stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), IsDir: true}
@@ -294,15 +324,13 @@ func CopySnapshot(srcDir, dstDir string) (map[string]FileStamp, error) {
 				return err
 			}
 			sum := sha256.Sum256(raw)
-			stamps[rel] = FileStamp{
-				Mode:   uint32(info.Mode().Perm()),
-				Digest: "sha256:" + hex.EncodeToString(sum[:]),
-			}
+			stamps[rel] = FileStamp{Mode: uint32(info.Mode().Perm()), Digest: "sha256:" + hex.EncodeToString(sum[:])}
 			return os.WriteFile(target, raw, info.Mode().Perm())
 		}
 		return nil
 	})
 	if err != nil {
+		cleanup()
 		return nil, err
 	}
 	return stamps, nil
@@ -340,13 +368,9 @@ func SnapshotDiff(baseDir, snapDir string, stamps map[string]FileStamp, baseTree
 		prev, existed := stamps[rel]
 		if info.IsDir() {
 			if existed && !prev.IsDir {
-				// Regular file or symlink replaced by a directory.
-				changes = append(changes, Change{
-					Path:       rel,
-					Before:     prev.Digest,
-					BeforeMode: prev.Mode,
-					Kind:       ChangeDelete,
-				})
+				changes = append(changes, Change{Path: rel, Before: prev.Digest, BeforeMode: prev.Mode, Kind: ChangeDelete})
+			} else if existed && prev.IsDir && prev.Mode != uint32(info.Mode().Perm()) {
+				changes = append(changes, Change{Path: rel, BeforeMode: prev.Mode, AfterMode: uint32(info.Mode().Perm()), Kind: ChangeMode})
 			}
 			return nil
 		}
@@ -359,32 +383,15 @@ func SnapshotDiff(baseDir, snapDir string, stamps map[string]FileStamp, baseTree
 			afterMode := uint32(info.Mode().Perm())
 			switch {
 			case !existed || prev.IsDir:
-				changes = append(changes, Change{
-					Path:      rel,
-					After:     afterSum,
-					AfterMode: afterMode,
-					Kind:      ChangeCreate,
-				})
+				changes = append(changes, Change{Path: rel, After: afterSum, AfterMode: afterMode, Kind: ChangeCreate})
 			case !prev.IsSymlink || prev.Digest != afterSum:
-				changes = append(changes, Change{
-					Path:       rel,
-					Before:     prev.Digest,
-					After:      afterSum,
-					BeforeMode: prev.Mode,
-					AfterMode:  afterMode,
-					Kind:       ChangeModify,
-				})
+				changes = append(changes, Change{Path: rel, Before: prev.Digest, After: afterSum, BeforeMode: prev.Mode, AfterMode: afterMode, Kind: ChangeModify})
 			}
 			return nil
 		}
 		if !info.Mode().IsRegular() {
 			if existed && !prev.IsDir {
-				changes = append(changes, Change{
-					Path:       rel,
-					Before:     prev.Digest,
-					BeforeMode: prev.Mode,
-					Kind:       ChangeDelete,
-				})
+				changes = append(changes, Change{Path: rel, Before: prev.Digest, BeforeMode: prev.Mode, Kind: ChangeDelete})
 			}
 			return nil
 		}
@@ -395,30 +402,11 @@ func SnapshotDiff(baseDir, snapDir string, stamps map[string]FileStamp, baseTree
 		afterMode := uint32(info.Mode().Perm())
 		switch {
 		case !existed || prev.IsDir:
-			changes = append(changes, Change{
-				Path:      rel,
-				After:     afterSum,
-				AfterMode: afterMode,
-				Kind:      ChangeCreate,
-			})
+			changes = append(changes, Change{Path: rel, After: afterSum, AfterMode: afterMode, Kind: ChangeCreate})
 		case prev.IsSymlink || prev.Digest != afterSum:
-			changes = append(changes, Change{
-				Path:       rel,
-				Before:     prev.Digest,
-				After:      afterSum,
-				BeforeMode: prev.Mode,
-				AfterMode:  afterMode,
-				Kind:       ChangeModify,
-			})
+			changes = append(changes, Change{Path: rel, Before: prev.Digest, After: afterSum, BeforeMode: prev.Mode, AfterMode: afterMode, Kind: ChangeModify})
 		case prev.Mode != afterMode:
-			changes = append(changes, Change{
-				Path:       rel,
-				Before:     prev.Digest,
-				After:      afterSum,
-				BeforeMode: prev.Mode,
-				AfterMode:  afterMode,
-				Kind:       ChangeMode,
-			})
+			changes = append(changes, Change{Path: rel, Before: prev.Digest, After: afterSum, BeforeMode: prev.Mode, AfterMode: afterMode, Kind: ChangeMode})
 		}
 		return nil
 	})
@@ -427,15 +415,14 @@ func SnapshotDiff(baseDir, snapDir string, stamps map[string]FileStamp, baseTree
 	}
 
 	for rel, prev := range stamps {
-		if prev.IsDir || seen[rel] {
+		if seen[rel] {
 			continue
 		}
-		changes = append(changes, Change{
-			Path:       rel,
-			Before:     prev.Digest,
-			BeforeMode: prev.Mode,
-			Kind:       ChangeDelete,
-		})
+		if prev.IsDir {
+			changes = append(changes, Change{Path: rel, BeforeMode: prev.Mode, Kind: ChangeDelete})
+			continue
+		}
+		changes = append(changes, Change{Path: rel, Before: prev.Digest, BeforeMode: prev.Mode, Kind: ChangeDelete})
 	}
 	return finalizePatch(baseTree, changes), nil
 }
@@ -561,8 +548,7 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 
 	changes := append([]Change(nil), patch.Changes...)
 	sort.SliceStable(changes, func(i, j int) bool {
-		di := changes[i].Kind == ChangeDelete
-		dj := changes[j].Kind == ChangeDelete
+		di, dj := changes[i].Kind == ChangeDelete, changes[j].Kind == ChangeDelete
 		if di != dj {
 			return di
 		}
@@ -604,13 +590,11 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 					return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)
 				}
 			} else if err := os.Remove(dst); err != nil {
-				// Regular file, symlink (link itself, not its target), or other.
 				return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)
 			}
 			continue
 		}
 
-		// Inspect the source without following a final symlink as a file.
 		var src string
 		var srcInfo fs.FileInfo
 		var srcErr error
@@ -631,33 +615,42 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 		if srcErr != nil && ch.Kind != ChangeMode {
 			return fmt.Errorf("workspace: read patch source %s: %w", cleanRel, srcErr)
 		}
-
-		parentDir, err := ensureParentDir(cleanTarget, dst, cleanRel)
-		if err != nil {
+		if err := checkParentComponents(cleanTarget, dst, cleanRel); err != nil {
 			return err
 		}
-
-		mode := fs.FileMode(ch.AfterMode).Perm()
-		if mode == 0 {
-			mode = 0o644
+		if err := verifyResolvedParent(cleanTarget, dst, cleanRel); err != nil {
+			return err
 		}
-
 		dstInfo, dstErr := os.Lstat(dst)
 		dstExists := dstErr == nil
 		if dstErr != nil && !os.IsNotExist(dstErr) {
 			return fmt.Errorf("workspace: inspect %s: %w", cleanRel, dstErr)
 		}
-		isSrcSymlink := srcErr == nil && srcInfo != nil && srcInfo.Mode()&fs.ModeSymlink != 0
 
-		if ch.Kind == ChangeMode && !isSrcSymlink && dstExists && dstInfo.Mode().IsRegular() {
+		mode := fs.FileMode(ch.AfterMode).Perm()
+		if ch.Kind == ChangeMode {
+			if !dstExists {
+				continue
+			}
+			if dstInfo.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("workspace: refusing to chmod symlink %q", cleanRel)
+			}
+			if !dstInfo.Mode().IsRegular() && !dstInfo.IsDir() {
+				return fmt.Errorf("workspace: cannot change mode of %s", cleanRel)
+			}
 			if err := os.Chmod(dst, mode); err != nil {
 				return fmt.Errorf("workspace: chmod %s: %w", cleanRel, err)
 			}
 			continue
 		}
-		if ch.Kind == ChangeMode && dstExists && dstInfo.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("workspace: refusing to replace through symlink %q", cleanRel)
+		if mode == 0 {
+			mode = 0o644
 		}
+		parentDir, err := ensureParentDir(cleanTarget, dst, cleanRel)
+		if err != nil {
+			return err
+		}
+		isSrcSymlink := srcErr == nil && srcInfo != nil && srcInfo.Mode()&fs.ModeSymlink != 0
 
 		if isSrcSymlink {
 			target, terr := os.Readlink(src)
@@ -670,8 +663,6 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 						return fmt.Errorf("workspace: replace %s: %w", cleanRel, err)
 					}
 				} else if err := os.Remove(dst); err != nil {
-					// Replacing a symlink itself (unlink + symlink) never
-					// writes through to its old target.
 					return fmt.Errorf("workspace: replace %s: %w", cleanRel, err)
 				}
 			}
@@ -680,8 +671,6 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 			}
 			continue
 		}
-
-		// Regular-file promotion.
 		if srcErr != nil {
 			return fmt.Errorf("workspace: read patch source %s: %w", cleanRel, srcErr)
 		}
@@ -690,11 +679,6 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 		}
 		if dstExists {
 			if dstInfo.Mode()&fs.ModeSymlink != 0 {
-				// Refuse writing through a planted symlink. The one
-				// exception is an intentional symlink->file transition
-				// from a generated patch: its Before digest must match
-				// the existing link target, and rename below replaces
-				// the link itself rather than following it.
 				dstTarget, rerr := os.Readlink(dst)
 				if rerr != nil || ch.Before == "" || ch.Before != symlinkDigest(dstTarget) {
 					return fmt.Errorf("workspace: refusing to replace through symlink %q", cleanRel)

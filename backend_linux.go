@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +49,7 @@ type linuxInitConfig struct {
 	TempDir      string               `json:"temp_dir,omitempty"`
 	InstanceDir  string               `json:"instance_dir"`
 	RootFS       string               `json:"rootfs,omitempty"`
+	RootWorkDir  string               `json:"root_work_dir,omitempty"`
 	WorkspaceRel string               `json:"workspace_rel,omitempty"`
 	CacheMounts  []resolvedCacheMount `json:"cache_mounts,omitempty"`
 	Argv         []string             `json:"argv"`
@@ -75,6 +75,7 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			ExecutionOS:   "linux",
 			ExecutionArch: runtime.GOARCH,
 			Backend:       "linux-ns",
+			PIDLimit:      false,
 		}
 		if kvm, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
 			caps.KVM = true
@@ -88,7 +89,7 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			caps.PrivateWorkspace = true
 			caps.ProcessIsolation = true
 			caps.NetworkIsolation = true
-			caps.PIDLimit = true
+			caps.PIDLimit = false
 			caps.CopyOnWrite = ovOK
 			caps.OverlayFS = ovOK
 			if caps.LandlockABI >= 1 {
@@ -121,7 +122,9 @@ func (b *linuxNSBackend) runSelfProbe() (nsOK, overlayOK bool) {
 		}
 	}
 
-	cmd := exec.Command(exe)
+	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, exe)
 	cmd.Env = []string{
 		envProbeStage + "=1",
 		envProbeDir + "=" + probeDir,
@@ -188,6 +191,8 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 	// Each overlay mount uses a fresh workdir cleaned on exit so sequential
 	// invocations share UpperDir persistently without workdir EBUSY/inuse issues.
 	workDir := filepath.Join(req.InstanceDir, fmt.Sprintf("work-%d", b.workSeq.Add(1)))
+	rootWork := filepath.Join(req.InstanceDir, fmt.Sprintf("root-work-%d", b.workSeq.Add(1)))
+	defer workspace.RemoveTree(rootWork)
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return Exit{Code: 1, Reason: err.Error()}, err
 	}
@@ -225,6 +230,7 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		TempDir:      req.TempDir,
 		InstanceDir:  req.InstanceDir,
 		RootFS:       req.RootFS,
+		RootWorkDir:  rootWork,
 		WorkspaceRel: req.WorkspaceRel,
 		CacheMounts:  req.CacheMounts,
 		Argv:         argv,
@@ -238,8 +244,14 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		return Exit{Code: 1, Reason: err.Error()}, err
 	}
 
+	networkMode := strings.ToLower(strings.TrimSpace(req.Network.Mode))
+	switch networkMode {
+	case "", "none", "host":
+	default:
+		return Exit{Code: 1, Reason: "invalid network mode"}, fmt.Errorf("cells: unsupported network mode %q (fail closed)", req.Network.Mode)
+	}
 	cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC)
-	if strings.ToLower(strings.TrimSpace(req.Network.Mode)) != "host" {
+	if networkMode != "host" {
 		cloneFlags |= syscall.CLONE_NEWNET
 	}
 
@@ -304,7 +316,11 @@ func runLinuxCellInit() int {
 	workDir := effectiveWorkDir(cfg.MergedDir, cfg.WorkspaceRel)
 	if cfg.RootFS != "" {
 		rootUpper := filepath.Join(cfg.InstanceDir, "root-upper")
-		rootWork := filepath.Join(cfg.InstanceDir, "root-work-"+strconv.Itoa(os.Getpid()))
+		rootWork := cfg.RootWorkDir
+		if rootWork == "" {
+			fmt.Fprintln(os.Stderr, "cells-init: missing rootfs overlay work directory")
+			return 125
+		}
 		rootMerged := filepath.Join(cfg.InstanceDir, "root-merged")
 		for _, d := range []string{rootUpper, rootWork, rootMerged} {
 			if err := os.MkdirAll(d, 0o755); err != nil {
@@ -322,10 +338,38 @@ func runLinuxCellInit() int {
 			fmt.Fprintf(os.Stderr, "cells-init: bind workspace into rootfs: %v\n", err)
 			return 125
 		}
+		for _, cm := range cfg.CacheMounts {
+			target, ok := validLandlockCacheTarget(cm.Target)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "cells-init: invalid cache mount target %q\n", cm.Target)
+				return 125
+			}
+			mountTarget := filepath.Join(rootMerged, strings.TrimPrefix(target, "/"))
+			if err := os.MkdirAll(mountTarget, 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "cells-init: mkdir cache mount target %s: %v\n", target, err)
+				return 125
+			}
+			if err := syscall.Mount(cm.HostDir, mountTarget, "", syscall.MS_BIND, ""); err != nil {
+				fmt.Fprintf(os.Stderr, "cells-init: bind cache mount %s: %v\n", target, err)
+				return 125
+			}
+			if cm.Mode == CacheReadOnly {
+				if err := syscall.Mount("", mountTarget, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, ""); err != nil {
+					fmt.Fprintf(os.Stderr, "cells-init: make cache mount %s read-only: %v\n", target, err)
+					return 125
+				}
+			}
+		}
 		if cfg.TempDir != "" {
 			tmpTarget := filepath.Join(rootMerged, "tmp")
-			_ = os.MkdirAll(tmpTarget, 0o755)
-			_ = syscall.Mount(cfg.TempDir, tmpTarget, "", syscall.MS_BIND|syscall.MS_REC, "")
+			if err := os.MkdirAll(tmpTarget, 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "cells-init: mkdir temp mount target: %v\n", err)
+				return 125
+			}
+			if err := syscall.Mount(cfg.TempDir, tmpTarget, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+				fmt.Fprintf(os.Stderr, "cells-init: bind temp directory: %v\n", err)
+				return 125
+			}
 			cfg.Env = setEnvValue(cfg.Env, "TMPDIR", "/tmp")
 			cfg.Env = setEnvValue(cfg.Env, "TEMP", "/tmp")
 			cfg.Env = setEnvValue(cfg.Env, "TMP", "/tmp")
@@ -343,8 +387,14 @@ func runLinuxCellInit() int {
 			}
 		}
 		procDir := filepath.Join(rootMerged, "proc")
-		_ = os.MkdirAll(procDir, 0o555)
-		_ = syscall.Mount("proc", procDir, "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "")
+		if err := os.MkdirAll(procDir, 0o555); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: mkdir proc mount target: %v\n", err)
+			return 125
+		}
+		if err := syscall.Mount("proc", procDir, "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: mount proc: %v\n", err)
+			return 125
+		}
 
 		oldRoot := filepath.Join(rootMerged, ".oldroot")
 		_ = os.MkdirAll(oldRoot, 0o755)
@@ -352,8 +402,14 @@ func runLinuxCellInit() int {
 			fmt.Fprintf(os.Stderr, "cells-init: pivot_root: %v\n", err)
 			return 125
 		}
-		_ = os.Chdir("/")
-		_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
+		if err := os.Chdir("/"); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: chdir after pivot_root: %v\n", err)
+			return 125
+		}
+		if err := syscall.Unmount("/.oldroot", syscall.MNT_DETACH); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: unmount old root: %v\n", err)
+			return 125
+		}
 		_ = os.Remove("/.oldroot")
 
 		if cfg.WorkspaceRel != "" && cfg.WorkspaceRel != "." {

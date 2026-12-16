@@ -73,3 +73,31 @@ func TestLinuxLandlockConfinement(t *testing.T) {
 		t.Fatalf("expected stderr containing %q or %q on blocked outside write, got code=%d stderr=%q", "permission denied", "operation not permitted", exit2.Code, errBuf.String())
 	}
 }
+
+func TestLandlockHandledRightsABI(t *testing.T) {
+	tests := []struct {
+		name         string
+		abi          int
+		wantRefer    bool
+		wantTruncate bool
+	}{
+		{name: "ABI 1", abi: 1},
+		{name: "ABI 2", abi: 2, wantRefer: true},
+		{name: "ABI 3", abi: 3, wantRefer: true, wantTruncate: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handled, _, roDir, _ := landlockHandledRights(tt.abi)
+			if got := handled&landlockFSRefer != 0; got != tt.wantRefer {
+				t.Errorf("handled includes LANDLOCK_ACCESS_FS_REFER = %t, want %t", got, tt.wantRefer)
+			}
+			if got := handled&landlockFSTruncate != 0; got != tt.wantTruncate {
+				t.Errorf("handled includes LANDLOCK_ACCESS_FS_TRUNCATE = %t, want %t", got, tt.wantTruncate)
+			}
+			if roDir&landlockFSRefer != 0 {
+				t.Errorf("roDir includes LANDLOCK_ACCESS_FS_REFER: %#x", roDir)
+			}
+		})
+	}
+}

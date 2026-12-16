@@ -98,6 +98,14 @@ var (
 )
 
 func (b windowsJobBackend) Execute(ctx context.Context, req backendExecRequest) (Exit, error) {
+	if req.Tier > TierWorkspace {
+		err := fmt.Errorf("cells: windows-job supports max tier %d, requested tier %d", TierWorkspace, req.Tier)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+	if !validNetworkMode(req.Network.Mode) {
+		err := fmt.Errorf("cells: windows-job does not support network mode %q", req.Network.Mode)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
 	workDir := effectiveWorkDir(req.UpperDir, req.WorkspaceRel)
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
 	argv, err := commandArgv(req.Command)

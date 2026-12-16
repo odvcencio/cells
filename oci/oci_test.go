@@ -274,3 +274,61 @@ func TestUntarSafeBoundsTotalExtractedBytes(t *testing.T) {
 		t.Fatal("oversized entry was written to dest")
 	}
 }
+
+func TestOCIHardeningEdgeCases(t *testing.T) {
+	layout := t.TempDir()
+
+	// 1. Traversal / malformed digest is rejected before reading.
+	if _, err := readBlob(layout, "sha256:../../etc/passwd"); err == nil {
+		t.Fatal("expected readBlob to reject traversal digest")
+	}
+	if _, err := readBlob(layout, "sha256:short"); err == nil {
+		t.Fatal("expected readBlob to reject short digest")
+	}
+
+	// 2. Empty whiteout (.wh.) is rejected rather than deleting its parent dir.
+	dest := filepath.Join(t.TempDir(), "dest")
+	if err := os.MkdirAll(filepath.Join(dest, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "sub", "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badWh := writeTarFixture(t, []tarEntryFixture{
+		{header: tar.Header{Name: "sub/.wh.", Typeflag: tar.TypeReg, Mode: 0o644}},
+	})
+	if err := untarSafe(bytes.NewReader(badWh), dest); err == nil {
+		t.Fatal("expected untarSafe to reject malformed sub/.wh. entry")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "sub", "keep.txt")); err != nil {
+		t.Fatalf("sub/keep.txt should remain untouched, got %v", err)
+	}
+
+	// 3. Cumulative budget across multiple calls to untarSafeWithBudget is enforced.
+	var budgetUsed int64 = maxExtractedBytes - 4
+	layerOver := writeTarFixture(t, []tarEntryFixture{
+		{header: tar.Header{Name: "five.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("12345")},
+	})
+	if err := untarSafeWithBudget(bytes.NewReader(layerOver), t.TempDir(), &budgetUsed); err == nil {
+		t.Fatal("expected untarSafeWithBudget to reject cumulative overflow across layers")
+	}
+
+	// 4. Safe hardlinks succeed while escaping hardlinks fail.
+	linkDest := filepath.Join(t.TempDir(), "hardlink")
+	goodLinks := writeTarFixture(t, []tarEntryFixture{
+		{header: tar.Header{Name: "orig.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("hello")},
+		{header: tar.Header{Name: "alias.txt", Typeflag: tar.TypeLink, Linkname: "orig.txt"}},
+	})
+	if err := untarSafe(bytes.NewReader(goodLinks), linkDest); err != nil {
+		t.Fatalf("expected valid hardlink to extract cleanly, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(linkDest, "alias.txt")); err != nil || string(got) != "hello" {
+		t.Fatalf("alias.txt = (%q, %v), want hello", string(got), err)
+	}
+	badLinks := writeTarFixture(t, []tarEntryFixture{
+		{header: tar.Header{Name: "escape.txt", Typeflag: tar.TypeLink, Linkname: "../../etc/passwd"}},
+	})
+	if err := untarSafe(bytes.NewReader(badLinks), t.TempDir()); err == nil {
+		t.Fatal("expected untarSafe to reject escaping hardlink")
+	}
+}

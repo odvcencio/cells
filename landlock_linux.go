@@ -32,6 +32,7 @@ const (
 	landlockFSMakeFIFO   uint64 = 1 << 10
 	landlockFSMakeBlock  uint64 = 1 << 11
 	landlockFSMakeSym    uint64 = 1 << 12
+	landlockFSRefer      uint64 = 1 << 13
 	landlockFSTruncate   uint64 = 1 << 14
 
 	landlockAllABIv1 uint64 = 0x1FFF
@@ -53,6 +54,9 @@ func probeLandlockABI() int {
 func landlockHandledRights(abi int) (handled, fileMask, roDir, roFile uint64) {
 	handled = landlockAllABIv1
 	fileMask = landlockFSExecute | landlockFSWriteFile | landlockFSReadFile
+	if abi >= 2 {
+		handled |= landlockFSRefer
+	}
 	if abi >= 3 {
 		handled |= landlockFSTruncate
 		fileMask |= landlockFSTruncate

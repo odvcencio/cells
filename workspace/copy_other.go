@@ -65,13 +65,16 @@ func CopyUpperDir(srcDir, dstDir string) ([]string, error) {
 	return nil, err
 }
 
+// HasOpaqueAncestor is unavailable on non-Linux hosts using snapshot CoW.
+func HasOpaqueAncestor(string, string) bool { return false }
+
 // IsWhiteout always returns false on non-Linux hosts using snapshot CoW.
 func IsWhiteout(string) bool { return false }
 
 // ClearWhiteout validates rel and returns nil on non-Linux hosts.
 func ClearWhiteout(_ string, rel string) error {
 	cleanRel := filepath.ToSlash(filepath.Clean(rel))
-	if cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") || filepath.IsAbs(rel) {
 		return fmt.Errorf("workspace: unsafe relative path %q", rel)
 	}
 	return nil

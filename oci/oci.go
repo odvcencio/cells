@@ -148,18 +148,47 @@ func ImportLayout(layoutDir, outCellPath string) (*format.Artifact, error) {
 		return nil, fmt.Errorf("oci: image manifest has no layers")
 	}
 
+	if len(manifest.Layers) > maxLayerCount {
+		return nil, fmt.Errorf("oci: layer count %d exceeds limit %d", len(manifest.Layers), maxLayerCount)
+	}
+
 	if len(manifest.Layers) == 1 && manifest.Layers[0].MediaType == MediaTypeCellBin {
 		raw, err := readBlob(layoutDir, manifest.Layers[0].Digest)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(outCellPath), 0o755); err != nil {
+		if manifest.Layers[0].Size > 0 && int64(len(raw)) != manifest.Layers[0].Size {
+			return nil, fmt.Errorf("oci: layer %s size %d != descriptor size %d", manifest.Layers[0].Digest, len(raw), manifest.Layers[0].Size)
+		}
+		outDir := filepath.Dir(outCellPath)
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(outCellPath, raw, 0o644); err != nil {
+		tmpFile, err := os.CreateTemp(outDir, ".cell-import-*")
+		if err != nil {
 			return nil, err
 		}
-		return format.Verify(outCellPath, format.VerifyOptions{})
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.Write(raw); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		art, verr := format.Verify(tmpPath, format.VerifyOptions{})
+		if verr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, verr
+		}
+		if err := os.Rename(tmpPath, outCellPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		art.Path = outCellPath
+		return art, nil
 	}
 
 	// Unpack standard OCI tar / tar+gzip layers into a staging directory and pack to .cell.
@@ -169,22 +198,30 @@ func ImportLayout(layoutDir, outCellPath string) (*format.Artifact, error) {
 	}
 	defer os.RemoveAll(stageDir)
 
+	var totalExtracted int64
 	for _, layer := range manifest.Layers {
 		raw, err := readBlob(layoutDir, layer.Digest)
 		if err != nil {
 			return nil, err
 		}
+		if layer.Size > 0 && int64(len(raw)) != layer.Size {
+			return nil, fmt.Errorf("oci: layer %s size %d != descriptor size %d", layer.Digest, len(raw), layer.Size)
+		}
 		var r io.Reader = bytes.NewReader(raw)
+		var gz *gzip.Reader
 		if strings.HasSuffix(layer.MediaType, "+gzip") || isGzip(raw) {
-			gz, gerr := gzip.NewReader(r)
-			if gerr != nil {
-				return nil, fmt.Errorf("oci: open gzip layer %s: %w", layer.Digest, gerr)
+			gz, err = gzip.NewReader(r)
+			if err != nil {
+				return nil, fmt.Errorf("oci: open gzip layer %s: %w", layer.Digest, err)
 			}
-			defer gz.Close()
 			r = gz
 		}
-		if err := untarSafe(r, stageDir); err != nil {
-			return nil, fmt.Errorf("oci: extract layer %s: %w", layer.Digest, err)
+		uerr := untarSafeWithBudget(r, stageDir, &totalExtracted)
+		if gz != nil {
+			_ = gz.Close()
+		}
+		if uerr != nil {
+			return nil, fmt.Errorf("oci: extract layer %s: %w", layer.Digest, uerr)
 		}
 	}
 
@@ -210,13 +247,28 @@ func writeBlob(blobRoot, mediaType string, data []byte) (descriptor, error) {
 
 func readBlob(layoutDir, digest string) ([]byte, error) {
 	algo, hexSum, ok := strings.Cut(digest, ":")
-	if !ok || algo != "sha256" || hexSum == "" {
-		return nil, fmt.Errorf("oci: unsupported blob digest %q", digest)
+	if !ok || algo != "sha256" || !isValidSHA256Hex(hexSum) {
+		return nil, fmt.Errorf("oci: unsupported or malformed blob digest %q", digest)
 	}
 	p := filepath.Join(layoutDir, "blobs", algo, hexSum)
-	raw, err := os.ReadFile(p)
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil, fmt.Errorf("oci: stat blob %s: %w", digest, err)
+	}
+	if fi.Size() > maxBlobBytes {
+		return nil, fmt.Errorf("oci: blob %s size %d exceeds limit %d bytes", digest, fi.Size(), maxBlobBytes)
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		return nil, fmt.Errorf("oci: read blob %s: %w", digest, err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBlobBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("oci: read blob %s: %w", digest, err)
+	}
+	if int64(len(raw)) > maxBlobBytes {
+		return nil, fmt.Errorf("oci: blob %s exceeds limit %d bytes", digest, maxBlobBytes)
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != hexSum {
@@ -225,13 +277,30 @@ func readBlob(layoutDir, digest string) ([]byte, error) {
 	return raw, nil
 }
 
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isGzip(b []byte) bool {
 	return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
 }
 
-// maxExtractedBytes bounds the total regular-file bytes untarSafe will write
-// for a single layer, preventing decompression/tar bombs from exhausting disk.
-const maxExtractedBytes int64 = 512 << 20
+// maxExtractedBytes bounds cumulative regular-file bytes untarSafe will write,
+// maxBlobBytes bounds a single OCI blob read, and maxLayerCount bounds layers per manifest.
+const (
+	maxExtractedBytes int64 = 512 << 20
+	maxBlobBytes      int64 = maxExtractedBytes + (64 << 20)
+	maxLayerCount     int   = 128
+)
 
 func pathWithinDir(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
@@ -320,6 +389,11 @@ func ensureSafeParentDir(root, target string) (string, error) {
 }
 
 func untarSafe(r io.Reader, dst string) error {
+	var totalExtracted int64
+	return untarSafeWithBudget(r, dst, &totalExtracted)
+}
+
+func untarSafeWithBudget(r io.Reader, dst string, totalExtracted *int64) error {
 	cleanDst := filepath.Clean(dst)
 	if err := os.MkdirAll(cleanDst, 0o755); err != nil {
 		return err
@@ -334,7 +408,6 @@ func untarSafe(r io.Reader, dst string) error {
 	}
 
 	tr := tar.NewReader(r)
-	var totalExtracted int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -367,7 +440,11 @@ func untarSafe(r io.Reader, dst string) error {
 					return err
 				}
 			} else {
-				removed := filepath.Join(filepath.Dir(target), strings.TrimPrefix(base, ".wh."))
+				whTarget := strings.TrimPrefix(base, ".wh.")
+				if whTarget == "" || whTarget == "." || whTarget == ".." || strings.ContainsRune(whTarget, '/') {
+					return fmt.Errorf("oci: malformed whiteout entry %q", hdr.Name)
+				}
+				removed := filepath.Join(filepath.Dir(target), whTarget)
 				resolvedRemoved, err := resolvePathWithin(root, removed)
 				if err != nil {
 					return err
@@ -432,6 +509,39 @@ func untarSafe(r io.Reader, dst string) error {
 			if err := os.Symlink(hdr.Linkname, resolvedTarget); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			resolvedTarget, err := ensureSafeParentDir(root, target)
+			if err != nil {
+				return err
+			}
+			cleanLink := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(hdr.Linkname)), "./")
+			if hdr.Linkname == "" || filepath.IsAbs(hdr.Linkname) || cleanLink == "." || cleanLink == ".." || strings.HasPrefix(cleanLink, "../") || strings.HasPrefix(cleanLink, "/") {
+				return fmt.Errorf("oci: hardlink %q -> %q escapes destination %q", hdr.Name, hdr.Linkname, root)
+			}
+			linkSrc, err := resolvePathWithin(root, filepath.Join(root, filepath.FromSlash(cleanLink)))
+			if err != nil {
+				return fmt.Errorf("oci: hardlink %q -> %q rejected: %w", hdr.Name, hdr.Linkname, err)
+			}
+			srcInfo, err := os.Lstat(linkSrc)
+			if err != nil {
+				return fmt.Errorf("oci: stat hardlink target %q: %w", hdr.Linkname, err)
+			}
+			if !srcInfo.Mode().IsRegular() {
+				return fmt.Errorf("oci: refusing hardlink %q to non-regular target %q", hdr.Name, hdr.Linkname)
+			}
+			if fi, err := os.Lstat(resolvedTarget); err == nil {
+				if fi.IsDir() {
+					return fmt.Errorf("oci: tar entry %q collides with directory", hdr.Name)
+				}
+				if err := os.Remove(resolvedTarget); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.Link(linkSrc, resolvedTarget); err != nil {
+				return err
+			}
 		case tar.TypeReg, tar.TypeRegA:
 			resolvedTarget, err := ensureSafeParentDir(root, target)
 			if err != nil {
@@ -455,7 +565,7 @@ func untarSafe(r io.Reader, dst string) error {
 			if hdr.Size < 0 {
 				return fmt.Errorf("oci: tar entry %q has negative size %d", hdr.Name, hdr.Size)
 			}
-			remaining := maxExtractedBytes - totalExtracted
+			remaining := maxExtractedBytes - *totalExtracted
 			if hdr.Size > remaining {
 				return fmt.Errorf("oci: tar entry %q exceeds maximum extracted size (%d bytes)", hdr.Name, maxExtractedBytes)
 			}
@@ -480,7 +590,7 @@ func untarSafe(r io.Reader, dst string) error {
 				_ = os.Remove(resolvedTarget)
 				return fmt.Errorf("oci: tar entry %q truncated: wrote %d of %d bytes", hdr.Name, written, hdr.Size)
 			}
-			totalExtracted += written
+			*totalExtracted += written
 			if err := os.Chmod(resolvedTarget, mode); err != nil {
 				return err
 			}

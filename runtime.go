@@ -53,11 +53,14 @@ type Runtime struct {
 	backendName string
 	zygoteWarm  int
 
-	initOnce sync.Once
-	initErr  error
-	backend  Backend
-	allBack  []Backend
-	zygote   *ZygotePool
+	initOnce  sync.Once
+	initErr   error
+	backend   Backend
+	allBack   []Backend
+	zygote    *ZygotePool
+	resolveMu sync.Mutex
+	closeMu   sync.RWMutex
+	closed    bool
 }
 
 // New constructs a Runtime with the provided options.
@@ -123,10 +126,17 @@ func (r *Runtime) ensureInit() error {
 
 // Close releases pre-warmed unused staging directories.
 func (r *Runtime) Close() error {
-	if r == nil || r.zygote == nil {
+	if r == nil {
 		return nil
 	}
-	return r.zygote.Close()
+	r.closeMu.Lock()
+	r.closed = true
+	zygote := r.zygote
+	r.closeMu.Unlock()
+	if zygote == nil {
+		return nil
+	}
+	return zygote.Close()
 }
 
 // Probe returns the active backend's verified host Capabilities.
@@ -172,8 +182,15 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	if spec.Platform == "" {
 		spec.Platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
+	spec.Network.Mode = strings.ToLower(strings.TrimSpace(spec.Network.Mode))
 	if spec.Network.Mode == "" {
 		spec.Network.Mode = "none"
+	}
+	if spec.Network.Mode != "none" && spec.Network.Mode != "host" {
+		return Resolved{}, fmt.Errorf("cells: unsupported network mode %q (want none or host)", spec.Network.Mode)
+	}
+	if len(spec.Secrets) > 0 {
+		return Resolved{}, fmt.Errorf("cells: secrets injection is not supported (%d secrets requested)", len(spec.Secrets))
 	}
 
 	resolved := Resolved{
@@ -191,19 +208,27 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 		if !filepath.IsAbs(layoutDir) {
 			layoutDir = filepath.Join(r.workDir, layoutDir)
 		}
+		r.resolveMu.Lock()
 		outCell := filepath.Join(r.cacheDir, "rootfs", sha256String(layoutDir)[:16]+".cell")
 		art, ierr := oci.ImportLayout(layoutDir, outCell)
 		if ierr != nil {
+			r.resolveMu.Unlock()
 			return Resolved{}, fmt.Errorf("cells: import oci image %q: %w", img, ierr)
 		}
 		resolved.ImageDigest = art.Header.MerkleRootHex()
 		rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
-		if merr := format.Materialize(outCell, rootfsDir); merr != nil {
-			return Resolved{}, fmt.Errorf("cells: materialize imported cell: %w", merr)
+		if _, serr := os.Stat(rootfsDir); os.IsNotExist(serr) {
+			if merr := materializeAtomic(rootfsDir, func(stage string) error {
+				return format.Materialize(outCell, stage)
+			}); merr != nil {
+				r.resolveMu.Unlock()
+				return Resolved{}, fmt.Errorf("cells: materialize imported cell: %w", merr)
+			}
 		}
+		r.resolveMu.Unlock()
 		resolved.RootFSPath = rootfsDir
 	default:
-		// Support single .cell path or comma-separated "base.cell+pack1.cellpack+pack2.cellpack"
+		// Support single .cell path or plus-separated "base.cell+pack1.cellpack+pack2.cellpack"
 		parts := strings.Split(img, "+")
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
@@ -219,15 +244,22 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 		if len(parts) == 1 {
 			resolved.ImageDigest = art.Header.MerkleRootHex()
 			rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
+			r.resolveMu.Lock()
 			if _, serr := os.Stat(rootfsDir); os.IsNotExist(serr) {
-				if merr := format.Materialize(basePath, rootfsDir); merr != nil {
+				if merr := materializeAtomic(rootfsDir, func(stage string) error {
+					return format.Materialize(basePath, stage)
+				}); merr != nil {
+					r.resolveMu.Unlock()
 					return Resolved{}, fmt.Errorf("cells: materialize cell: %w", merr)
 				}
 			}
+			r.resolveMu.Unlock()
 			resolved.RootFSPath = rootfsDir
 		} else {
 			stackDir := filepath.Join(r.cacheDir, "rootfs", "stack-"+sha256String(strings.Join(parts, "|"))[:20])
+			r.resolveMu.Lock()
 			digest, serr := format.Stack(basePath, parts[1:], stackDir)
+			r.resolveMu.Unlock()
 			if serr != nil {
 				return Resolved{}, fmt.Errorf("cells: stack cellpacks: %w", serr)
 			}
@@ -248,7 +280,8 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 		Network NetworkPolicy
 		Limits  Limits
 		Caches  []CacheMount
-	}{spec.MinimumTier, spec.Network, spec.Limits, spec.Caches})
+		Secrets []SecretRef
+	}{spec.MinimumTier, spec.Network, spec.Limits, spec.Caches, spec.Secrets})
 	resolved.PolicyDigest = sha256String(string(policyBytes))
 	return resolved, nil
 }
@@ -268,6 +301,15 @@ func (r *Runtime) resolveWorkspacePath(ws string) string {
 func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceTree string) (*Instance, error) {
 	if err := r.ensureInit(); err != nil {
 		return nil, err
+	}
+	r.closeMu.RLock()
+	closed := r.closed
+	r.closeMu.RUnlock()
+	if closed {
+		return nil, fmt.Errorf("cells: runtime is closed")
+	}
+	if len(resolved.Spec.Secrets) > 0 {
+		return nil, fmt.Errorf("cells: secrets injection is not supported (%d secrets requested)", len(resolved.Spec.Secrets))
 	}
 	caps, err := r.backend.Probe(ctx)
 	if err != nil {
@@ -404,6 +446,9 @@ func (i *Instance) ReadFile(rel string) ([]byte, error) {
 	} else if !os.IsNotExist(rerr) || !i.usesOverlay {
 		return nil, rerr
 	}
+	if workspace.HasOpaqueAncestor(i.slot.UpperDir, cleanRel) {
+		return nil, os.ErrNotExist
+	}
 	return os.ReadFile(filepath.Join(i.baseDir, filepath.FromSlash(cleanRel)))
 }
 
@@ -538,13 +583,37 @@ func (i *Instance) Exec(ctx context.Context, cmd Command, streams Streams) (Exit
 	}
 
 	rel := "."
-	if strings.TrimSpace(cmd.Dir) != "" && cmd.Dir != "." {
-		if filepath.IsAbs(cmd.Dir) {
-			if relPath, rerr := filepath.Rel(i.baseDir, cmd.Dir); rerr == nil && !strings.HasPrefix(relPath, "..") {
-				rel = relPath
+	if rawDir := strings.TrimSpace(cmd.Dir); rawDir != "" && rawDir != "." {
+		if filepath.IsAbs(rawDir) {
+			if i.resolved.RootFSPath != "" {
+				cleanAbs := filepath.ToSlash(filepath.Clean(rawDir))
+				if cleanAbs == "/workspace" || strings.HasPrefix(cleanAbs, "/workspace/") {
+					sub := strings.TrimPrefix(cleanAbs, "/workspace")
+					sub = strings.TrimPrefix(sub, "/")
+					if sub == "" {
+						rel = "."
+					} else {
+						rel = sub
+					}
+					cmd.Dir = rel
+				} else {
+					return Exit{Code: 1, Reason: "invalid working directory"}, fmt.Errorf("cells: working directory %q escapes workspace", cmd.Dir)
+				}
+			} else {
+				relPath, rerr := filepath.Rel(i.baseDir, rawDir)
+				if rerr != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+					return Exit{Code: 1, Reason: "invalid working directory"}, fmt.Errorf("cells: working directory %q escapes base workspace %q", cmd.Dir, i.baseDir)
+				}
+				rel = filepath.ToSlash(filepath.Clean(relPath))
+				cmd.Dir = rel
 			}
 		} else {
-			rel = cmd.Dir
+			cleanRel := filepath.ToSlash(filepath.Clean(rawDir))
+			if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+				return Exit{Code: 1, Reason: "invalid working directory"}, fmt.Errorf("cells: invalid working directory %q", cmd.Dir)
+			}
+			rel = cleanRel
+			cmd.Dir = rel
 		}
 	}
 
@@ -691,6 +760,29 @@ func selectBackend(all []Backend, preferred string) (Backend, error) {
 		return nil, fmt.Errorf("cells: no backends available")
 	}
 	return all[0], nil
+}
+
+func materializeAtomic(targetDir string, fn func(stage string) error) error {
+	parent := filepath.Dir(targetDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(parent, ".cells-stage-*")
+	if err != nil {
+		return err
+	}
+	if err := fn(stage); err != nil {
+		_ = workspace.RemoveTree(stage)
+		return err
+	}
+	if err := os.Rename(stage, targetDir); err != nil {
+		_ = workspace.RemoveTree(stage)
+		if _, serr := os.Stat(targetDir); serr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func sha256String(s string) string {

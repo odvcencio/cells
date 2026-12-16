@@ -396,4 +396,35 @@ func TestStackRejectsUnsafeDestDirHardened(t *testing.T) {
 			t.Fatalf("expected Stack to reject unsafe destDir %q", dest)
 		}
 	}
+
+	// Stack fails closed if manifest GOOS/GOARCH/ABI disagrees even with matching header BaseABIHash,
+	// and preserves pre-existing destDir on pack failure.
+	destDir := filepath.Join(tmp, "existing-dest")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseArt, err := Open(cell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPack := filepath.Join(tmp, "forged-abi.cellpack")
+	if _, err := Pack(src, forgedPack, PackOptions{
+		Name:        "forged",
+		Kind:        "cellpack",
+		GOOS:        "plan9",
+		GOARCH:      "mips",
+		ABI:         "plan9/v1",
+		BaseABIHash: &baseArt.Header.BaseABIHash,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Stack(cell, []string{forgedPack}, destDir); err == nil {
+		t.Fatal("expected Stack to reject mismatched pack manifest GOOS/GOARCH/ABI")
+	}
+	if got, err := os.ReadFile(filepath.Join(destDir, "keep.txt")); err != nil || string(got) != "keep" {
+		t.Fatalf("Stack corrupted existing destDir on failure: %q, %v", string(got), err)
+	}
 }

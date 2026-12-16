@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -60,6 +59,10 @@ func (b darwinSandboxBackend) Execute(ctx context.Context, req backendExecReques
 	if req.Tier >= TierHardened {
 		return Exit{Code: 1, Reason: "tier exceeds darwin-sandbox max tier"}, fmt.Errorf("cells: darwin-sandbox supports max tier %d, requested tier %d", TierWorkspace, req.Tier)
 	}
+	if !validNetworkMode(req.Network.Mode) {
+		err := fmt.Errorf("cells: darwin-sandbox does not support network mode %q", req.Network.Mode)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
 	workDir := effectiveWorkDir(req.UpperDir, req.WorkspaceRel)
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
 	argv, err := commandArgv(req.Command)
@@ -68,7 +71,8 @@ func (b darwinSandboxBackend) Execute(ctx context.Context, req backendExecReques
 	}
 
 	if _, err := exec.LookPath("sandbox-exec"); err != nil {
-		return runHostCommand(ctx, workDir, env, req.Command, req.Streams)
+		err := fmt.Errorf("cells: darwin-sandbox requires sandbox-exec: %w", err)
+		return Exit{Code: 1, Reason: err.Error()}, err
 	}
 
 	profile := buildSeatbeltProfile(req.UpperDir, req.TempDir, req.CacheMounts, req.Network.Mode)
@@ -83,27 +87,4 @@ func (b darwinSandboxBackend) Execute(ctx context.Context, req backendExecReques
 	start := time.Now()
 	runErr := cmd.Run()
 	return exitFromRunErr(cmd, runErr, time.Since(start), ctx)
-}
-
-func buildSeatbeltProfile(upperDir, tempDir string, caches []resolvedCacheMount, netMode string) string {
-	var b strings.Builder
-	b.WriteString("(version 1)\n(allow default)\n")
-	if strings.ToLower(strings.TrimSpace(netMode)) != "host" {
-		b.WriteString("(deny network*)\n")
-	}
-	b.WriteString("(deny file-write*)\n")
-	writeSubpaths := []string{upperDir, tempDir, "/private/tmp", "/tmp"}
-	for _, cm := range caches {
-		if cm.HostDir != "" {
-			writeSubpaths = append(writeSubpaths, cm.HostDir)
-		}
-	}
-	for _, p := range writeSubpaths {
-		if p == "" {
-			continue
-		}
-		clean := filepath.Clean(p)
-		fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", clean)
-	}
-	return b.String()
 }

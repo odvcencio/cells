@@ -49,7 +49,11 @@ func NewZygotePool(baseDir string, maxWarm int) (*ZygotePool, error) {
 // Acquire returns a clean staging slot, pre-allocating another asynchronously if configured.
 func (p *ZygotePool) Acquire() (ZygoteSlot, error) {
 	p.mu.Lock()
-	if !p.closed && len(p.warm) > 0 {
+	if p.closed {
+		p.mu.Unlock()
+		return ZygoteSlot{}, fmt.Errorf("cells: zygote pool is closed")
+	}
+	if len(p.warm) > 0 {
 		last := len(p.warm) - 1
 		slot := p.warm[last]
 		p.warm = p.warm[:last]

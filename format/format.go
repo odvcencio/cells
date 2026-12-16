@@ -317,6 +317,9 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 			}
 			ent.Kind = EntryFile
 			ent.RawLen = uint64(len(raw))
+			if totalRaw > math.MaxUint64-ent.RawLen {
+				return nil, fmt.Errorf("format: unpacked size overflow")
+			}
 			totalRaw += ent.RawLen
 			sum := sha256.Sum256(raw)
 			ent.SHA256 = "sha256:" + hex.EncodeToString(sum[:])
@@ -332,6 +335,9 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 			}
 			ent.Offset = uint64(payloadBuf.Len())
 			ent.PackedLen = uint64(len(payload))
+			if ent.Offset > math.MaxUint64-ent.PackedLen || ent.Offset+ent.PackedLen > uint64(math.MaxInt-payloadBuf.Len()) {
+				return nil, fmt.Errorf("format: payload size overflow")
+			}
 			payloadBuf.Write(payload)
 		default:
 			continue
@@ -352,6 +358,10 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 				Kind: EntryWhiteout,
 			},
 		})
+	}
+
+	if uint64(len(staged)) > MaxEntryCount {
+		return nil, fmt.Errorf("format: entry count %d exceeds limit %d", len(staged), MaxEntryCount)
 	}
 
 	if !opts.AllowOverBudget && prof.MaxDiskBytes > 0 && int64(totalRaw) > prof.MaxDiskBytes {
@@ -386,9 +396,15 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 	if err != nil {
 		return nil, fmt.Errorf("format: marshal manifest: %w", err)
 	}
+	if uint64(len(manifestJSON)) > MaxManifestBytes {
+		return nil, fmt.Errorf("format: manifest length %d exceeds limit %d bytes", len(manifestJSON), MaxManifestBytes)
+	}
 	tocJSON, err := json.Marshal(entries)
 	if err != nil {
 		return nil, fmt.Errorf("format: marshal entry TOC: %w", err)
+	}
+	if uint64(len(tocJSON)) > MaxTOCBytes {
+		return nil, fmt.Errorf("format: entry TOC length %d exceeds limit %d bytes", len(tocJSON), MaxTOCBytes)
 	}
 
 	align := uint64(HeaderSize)
@@ -405,9 +421,20 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 	}
 
 	manifestOffset := uint64(HeaderSize)
-	tocOffset := manifestOffset + uint64(len(manifestJSON))
-	rawPayloadStart := tocOffset + uint64(len(tocJSON))
+	manifestLength := uint64(len(manifestJSON))
+	tocLength := uint64(len(tocJSON))
+	if manifestOffset > math.MaxUint64-manifestLength {
+		return nil, fmt.Errorf("format: manifest offset overflow")
+	}
+	tocOffset := manifestOffset + manifestLength
+	if tocOffset > math.MaxUint64-tocLength {
+		return nil, fmt.Errorf("format: entry TOC offset overflow")
+	}
+	rawPayloadStart := tocOffset + tocLength
 	payloadOffset := alignUp(rawPayloadStart, align)
+	if payloadOffset < rawPayloadStart || payloadOffset > math.MaxUint64-uint64(payloadBuf.Len()) {
+		return nil, fmt.Errorf("format: payload offset/length overflow")
+	}
 
 	var hdr Header
 	copy(hdr.Magic[:], Magic)
@@ -655,16 +682,25 @@ func Materialize(path, destDir string) error {
 	if err != nil {
 		return err
 	}
-	return materializeArtifact(art, destDir)
+	_, statErr := os.Lstat(destDir)
+	created := os.IsNotExist(statErr)
+	if err := materializeArtifact(art, destDir); err != nil {
+		if created {
+			_ = os.RemoveAll(destDir)
+		}
+		return err
+	}
+	return nil
 }
 
 // Stack verifies a base .cell plus zero or more .cellpack delta layers against
-// the base's BaseABIHash and materializes the combined rootfs into destDir.
+// the base's BaseABIHash and materializes the combined rootfs into destDir atomically.
 func Stack(basePath string, packPaths []string, destDir string) (string, error) {
 	if strings.TrimSpace(destDir) == "" {
 		return "", fmt.Errorf("format: Stack destDir must not be empty")
 	}
-	if clean := filepath.Clean(destDir); clean == string(filepath.Separator) || clean == "." {
+	cleanDest := filepath.Clean(destDir)
+	if cleanDest == string(filepath.Separator) || cleanDest == "." {
 		return "", fmt.Errorf("format: Stack destDir %q is unsafe", destDir)
 	}
 	baseArt, err := Verify(basePath, VerifyOptions{})
@@ -680,22 +716,56 @@ func Stack(basePath string, packPaths []string, destDir string) (string, error) 
 		if perr != nil {
 			return "", perr
 		}
+		if err := checkPackManifestABI(baseArt.Manifest, pArt.Manifest, pp); err != nil {
+			return "", err
+		}
 		packs = append(packs, pArt)
 		fmt.Fprintln(h, pArt.Header.MerkleRootHex())
 	}
 
-	if err := os.RemoveAll(destDir); err != nil {
+	parent := filepath.Dir(cleanDest)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", err
 	}
-	if err := materializeArtifact(baseArt, destDir); err != nil {
+	stageDir, err := os.MkdirTemp(parent, ".cells-stack-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if stageDir != "" {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	if err := materializeArtifact(baseArt, stageDir); err != nil {
 		return "", err
 	}
 	for _, pArt := range packs {
-		if err := materializeArtifact(pArt, destDir); err != nil {
+		if err := materializeArtifact(pArt, stageDir); err != nil {
 			return "", err
 		}
 	}
+	if err := os.RemoveAll(cleanDest); err != nil {
+		return "", err
+	}
+	if err := os.Rename(stageDir, cleanDest); err != nil {
+		return "", err
+	}
+	stageDir = ""
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func checkPackManifestABI(baseM, packM Manifest, packPath string) error {
+	if baseM.GOOS != "" && packM.GOOS != "" && baseM.GOOS != packM.GOOS {
+		return fmt.Errorf("format: pack %s GOOS %q != base %q", packPath, packM.GOOS, baseM.GOOS)
+	}
+	if baseM.GOARCH != "" && packM.GOARCH != "" && baseM.GOARCH != packM.GOARCH {
+		return fmt.Errorf("format: pack %s GOARCH %q != base %q", packPath, packM.GOARCH, baseM.GOARCH)
+	}
+	if baseM.ABI != "" && packM.ABI != "" && baseM.ABI != packM.ABI {
+		return fmt.Errorf("format: pack %s ABI %q != base %q", packPath, packM.ABI, baseM.ABI)
+	}
+	return nil
 }
 
 // readBoundedSection reads length bytes at offset, refusing to allocate more

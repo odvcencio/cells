@@ -55,6 +55,30 @@ func TestCLIDoctorPackVerifyOCIAndBench(t *testing.T) {
 	}
 }
 
+func TestCLIBenchAndRunUseRequestedWorkDir(t *testing.T) {
+	cwdTmp := t.TempDir()
+	benchDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "missing")
+	t.Chdir(cwdTmp)
+
+	var out, errB bytes.Buffer
+	if code := run([]string{"bench", "--dir", benchDir, "--iterations", "1", "--parallel", "1", "--json"}, &out, &errB); code != 0 {
+		t.Fatalf("bench code=%d stderr=%s", code, errB.String())
+	}
+	if _, err := os.Stat(filepath.Join(cwdTmp, ".cells")); !os.IsNotExist(err) {
+		t.Fatalf("bench created .cells in cwd %q (stat err=%v)", cwdTmp, err)
+	}
+
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{"run", "--dir", missingDir, "--", "true"}, &out, &errB); code == 0 || !strings.Contains(errB.String(), "cannot access run directory") {
+		t.Fatalf("run missing directory code=%d stderr=%q, want clear error", code, errB.String())
+	}
+	if _, err := os.Stat(filepath.Join(cwdTmp, ".cells")); !os.IsNotExist(err) {
+		t.Fatalf("run created .cells in cwd %q (stat err=%v)", cwdTmp, err)
+	}
+}
+
 func TestCLITrailingValueFlags(t *testing.T) {
 	cases := []struct {
 		name string

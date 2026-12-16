@@ -36,18 +36,46 @@ func (hostCoWBackend) PrepareInstance(_ context.Context, _ string, _ string, req
 }
 
 func (hostCoWBackend) Execute(ctx context.Context, req backendExecRequest) (Exit, error) {
+	if req.Tier > TierWorkspace {
+		err := fmt.Errorf("cells: host-cow backend supports max tier %d, requested tier %d", TierWorkspace, req.Tier)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
+	if !validNetworkMode(req.Network.Mode) {
+		err := fmt.Errorf("cells: host-cow does not support network mode %q", req.Network.Mode)
+		return Exit{Code: 1, Reason: err.Error()}, err
+	}
 	workDir := effectiveWorkDir(req.UpperDir, req.WorkspaceRel)
 	env := sanitizeCellEnv(req.Command.Env, req.TempDir, req.CacheMounts)
 	return runHostCommand(ctx, workDir, env, req.Command, req.Streams)
 }
 
+func validNetworkMode(mode string) bool {
+	return mode == "" || mode == "none" || mode == "host"
+}
+
 func effectiveWorkDir(root, rel string) string {
-	if strings.TrimSpace(rel) == "" || rel == "." {
+	cleanRel := filepath.Clean(rel)
+	if cleanRel == "." || cleanRel == "" {
 		return root
 	}
-	candidate := filepath.Join(root, rel)
-	if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-		return candidate
+	if filepath.IsAbs(rel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return root
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return root
+	}
+	candidate := filepath.Join(root, cleanRel)
+	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return root
+	}
+	relToRoot, err := filepath.Rel(resolvedRoot, resolvedCandidate)
+	if err != nil || relToRoot == ".." || filepath.IsAbs(relToRoot) || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return root
+	}
+	if info, err := os.Stat(resolvedCandidate); err == nil && info.IsDir() {
+		return resolvedCandidate
 	}
 	return root
 }
@@ -76,7 +104,11 @@ func sanitizeCellEnv(extra map[string]string, tmpDir string, caches []resolvedCa
 		}
 	}
 	for k, v := range extra {
-		if strings.HasPrefix(k, "_CELLS_") {
+		upperKey := strings.ToUpper(k)
+		if k == "" || strings.ContainsAny(k, "=\x00") || strings.HasPrefix(upperKey, "_CELLS_") {
+			continue
+		}
+		if tmpDir != "" && (upperKey == "GOTMPDIR" || upperKey == "TMPDIR" || upperKey == "TEMP" || upperKey == "TMP") {
 			continue
 		}
 		outMap[k] = v

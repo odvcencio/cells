@@ -403,3 +403,78 @@ func TestTierHardenedFailsClosedWhenUnsupported(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeValidationCloseDirTraversalAndOpaqueRead(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "sub", "old.txt"), []byte("old-base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := New(WithWorkDir(ws), WithStateDir(filepath.Join(t.TempDir(), "state")), WithCacheDir(filepath.Join(t.TempDir(), "cache")))
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+
+	// Unsupported network mode and secrets fail closed.
+	for _, tc := range []struct {
+		name string
+		spec Spec
+	}{
+		{name: "unknown network mode", spec: Spec{Network: NetworkPolicy{Mode: "allowlist"}}},
+		{name: "bogus network mode", spec: Spec{Network: NetworkPolicy{Mode: "bridge"}}},
+		{name: "unsupported secrets", spec: Spec{Secrets: []SecretRef{{Name: "API_KEY"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := rt.Resolve(context.Background(), tc.spec); err == nil {
+				t.Fatalf("expected Resolve(%+v) to fail closed", tc.spec)
+			}
+		})
+	}
+
+	res, err := rt.Resolve(context.Background(), Spec{Network: NetworkPolicy{Mode: "none"}})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	inst, err := rt.Instantiate(context.Background(), res, "")
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Destroy(context.Background())
+
+	// Exec rejects relative traversal and outside absolute directories.
+	outside := t.TempDir()
+	for _, badDir := range []string{"..", "../outside", filepath.Join("..", "x"), outside} {
+		if _, err := inst.Exec(context.Background(), Command{Command: "true", Dir: badDir}, Streams{}); err == nil {
+			t.Fatalf("expected Exec(Dir=%q) to fail closed", badDir)
+		}
+	}
+
+	// Replacing a directory inside overlay keeps base children hidden via opaque dir,
+	// while files written inside that new upper dir remain readable.
+	if inst.UsesOverlay() {
+		var errB bytes.Buffer
+		ex, err := inst.Exec(context.Background(), Command{
+			Command: "rm -rf sub && mkdir sub && printf 'fresh' > sub/new.txt",
+		}, Streams{Stderr: &errB})
+		if err != nil || ex.Code != 0 {
+			t.Fatalf("opaque replace exec failed: code=%d err=%v stderr=%s", ex.Code, err, errB.String())
+		}
+		if _, err := inst.ReadFile("sub/old.txt"); !os.IsNotExist(err) {
+			t.Fatalf("expected sub/old.txt hidden behind opaque dir, got err=%v", err)
+		}
+		if got, err := inst.ReadFile("sub/new.txt"); err != nil || string(got) != "fresh" {
+			t.Fatalf("ReadFile(sub/new.txt) = (%q, %v), want fresh", string(got), err)
+		}
+	}
+
+	// Closing Runtime prevents further Instantiate and ZygotePool.Acquire calls.
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := rt.Instantiate(context.Background(), res, ""); err == nil {
+		t.Fatal("expected Instantiate to fail closed after Close")
+	}
+}

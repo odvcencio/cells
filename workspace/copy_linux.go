@@ -57,7 +57,9 @@ func CopyUpperDir(srcDir, dstDir string) (pendingDeletes []string, err error) {
 				return err
 			}
 			if isOpaqueOverlayDir(p) {
-				_ = syscall.Setxattr(target, "user.overlay.opaque", []byte("y"), 0)
+				if err := syscall.Setxattr(target, "user.overlay.opaque", []byte("y"), 0); err != nil {
+					return fmt.Errorf("workspace: copy opaque directory %s: %w", rel, err)
+				}
 			}
 			return nil
 		}
@@ -85,6 +87,27 @@ func CopyUpperDir(srcDir, dstDir string) (pendingDeletes []string, err error) {
 	return pendingDeletes, err
 }
 
+// HasOpaqueAncestor reports whether an existing parent directory of rel is opaque.
+func HasOpaqueAncestor(upperDir, rel string) bool {
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") || filepath.IsAbs(rel) {
+		return false
+	}
+	parts := strings.Split(cleanRel, "/")
+	parent := upperDir
+	for _, part := range parts[:len(parts)-1] {
+		parent = filepath.Join(parent, filepath.FromSlash(part))
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if isOpaqueOverlayDir(parent) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsWhiteout reports whether upperPath represents a Linux overlayfs whiteout (char 0:0).
 func IsWhiteout(upperPath string) bool {
 	var st syscall.Stat_t
@@ -94,16 +117,19 @@ func IsWhiteout(upperPath string) bool {
 	return (st.Mode&syscall.S_IFMT) == syscall.S_IFCHR && st.Rdev == 0
 }
 
-// ClearWhiteout removes any overlayfs whiteout at upperPath or any opaque ancestor dir flag
-// along the path hierarchy when restoring/writing a file.
+// ClearWhiteout removes any overlayfs whiteout at upperPath when restoring/writing
+// a file inside UpperDir. Opaque markers on ancestor directories are preserved
+// so other deleted base-layer siblings stay hidden.
 func ClearWhiteout(upperDir, rel string) error {
 	cleanRel := filepath.ToSlash(filepath.Clean(rel))
-	if cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") || filepath.IsAbs(rel) {
 		return fmt.Errorf("workspace: unsafe relative path %q", rel)
 	}
 	target := filepath.Join(upperDir, filepath.FromSlash(cleanRel))
 	if IsWhiteout(target) {
-		return os.Remove(target)
+		if err := os.Remove(target); err != nil {
+			return err
+		}
 	}
 	return nil
 }

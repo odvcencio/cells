@@ -427,6 +427,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return fmt.Errorf("cannot access run directory %q: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("run directory %q is not a directory", absDir)
+	}
 	var opts []cells.Option
 	opts = append(opts, cells.WithWorkDir(absDir))
 	if backend != "" {
@@ -491,11 +498,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 func cmdBench(args []string, stdout io.Writer) error {
 	var dir, backend string
 	tier := cells.TierHardened
-	if capsProbe, err := probeDefaultCaps(); err == nil {
-		if uint8(tier) > capsProbe.MaxTier {
-			tier = cells.Tier(capsProbe.MaxTier)
-		}
-	}
+	tierExplicit := false
 	iters := 5
 	parallelN := 8
 	compare := false
@@ -524,6 +527,7 @@ func cmdBench(args []string, stdout io.Writer) error {
 				return fmt.Errorf("invalid --tier %q", v)
 			}
 			tier = cells.Tier(t)
+			tierExplicit = true
 		case "--iterations":
 			v, err := nextArg(args, &i, "--iterations")
 			if err != nil {
@@ -555,6 +559,11 @@ func cmdBench(args []string, stdout io.Writer) error {
 	if dir == "" {
 		dir = "."
 	}
+	if !tierExplicit {
+		if capsProbe, err := probeCapsForDir(dir, backend); err == nil && uint8(tier) > capsProbe.MaxTier {
+			tier = cells.Tier(capsProbe.MaxTier)
+		}
+	}
 	if compare {
 		return cmdBenchCompare(dir, backend, iters, parallelN, asJSON, stdout)
 	}
@@ -581,8 +590,12 @@ type benchBackendReport struct {
 	ParallelWallMS float64 `json:"parallel_wall_ms"`
 }
 
-func probeDefaultCaps() (cells.Capabilities, error) {
-	rt, err := cells.New()
+func probeCapsForDir(dir, backend string) (cells.Capabilities, error) {
+	opts := []cells.Option{cells.WithWorkDir(dir)}
+	if backend != "" {
+		opts = append(opts, cells.WithBackend(backend))
+	}
+	rt, err := cells.New(opts...)
 	if err != nil {
 		return cells.Capabilities{}, err
 	}
