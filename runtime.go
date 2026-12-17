@@ -541,6 +541,9 @@ func (i *Instance) ReadFile(rel string) ([]byte, error) {
 		return nil, err
 	}
 	upperPath := filepath.Join(i.slot.UpperDir, filepath.FromSlash(cleanRel))
+	if err := ensurePathWithinRoot(i.slot.UpperDir, cleanRel, false); err != nil {
+		return nil, err
+	}
 	if i.usesOverlay && workspace.IsWhiteout(upperPath) {
 		return nil, os.ErrNotExist
 	}
@@ -552,7 +555,11 @@ func (i *Instance) ReadFile(rel string) ([]byte, error) {
 	if workspace.HasOpaqueAncestor(i.slot.UpperDir, cleanRel) {
 		return nil, os.ErrNotExist
 	}
-	return os.ReadFile(filepath.Join(i.baseDir, filepath.FromSlash(cleanRel)))
+	basePath := filepath.Join(i.baseDir, filepath.FromSlash(cleanRel))
+	if err := ensurePathWithinRoot(i.baseDir, cleanRel, false); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(basePath)
 }
 
 // WriteFile writes data to rel inside the Cell's CoW delta without modifying BaseDir.
@@ -570,6 +577,9 @@ func (i *Instance) WriteFile(rel string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	upperPath := filepath.Join(i.slot.UpperDir, filepath.FromSlash(cleanRel))
+	if err := ensurePathWithinRoot(i.slot.UpperDir, cleanRel, true); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
 		return fmt.Errorf("cells: mkdir for %s: %w", cleanRel, err)
 	}
@@ -580,6 +590,52 @@ func (i *Instance) WriteFile(rel string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("cells: write %s: %w", cleanRel, err)
 	}
 	return os.Chmod(upperPath, perm.Perm())
+}
+
+// ensurePathWithinRoot rejects any symlink in rel whose target resolves outside root.
+// The final component may be allowed to be a symlink for read operations.
+func ensurePathWithinRoot(root, rel string, rejectFinalSymlink bool) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil { return err }
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil { return err }
+	rootPath := filepath.Clean(resolvedRoot)
+	current := rootPath
+	parts := strings.Split(filepath.Clean(filepath.FromSlash(rel)), string(filepath.Separator))
+	for index, part := range parts {
+		if part == "" || part == "." { continue }
+		current = filepath.Join(current, part)
+		info, lerr := os.Lstat(current)
+		if lerr != nil {
+			if os.IsNotExist(lerr) { continue }
+			return lerr
+		}
+		if info.Mode()&os.ModeSymlink == 0 { continue }
+		if rejectFinalSymlink && index == len(parts)-1 {
+			return fmt.Errorf("cells: refusing symlink path %q", rel)
+		}
+		target, err := os.Readlink(current)
+		if err != nil { return err }
+		for hops := 0; ; hops++ {
+			if hops >= 40 { return fmt.Errorf("cells: too many symlinks in path %q", rel) }
+			if !filepath.IsAbs(target) { target = filepath.Join(filepath.Dir(current), target) }
+			resolved, evalErr := filepath.EvalSymlinks(target)
+			if evalErr == nil { target = resolved; break }
+			if !os.IsNotExist(evalErr) { return evalErr }
+			// For dangling links, resolve the nearest existing parent and keep the missing suffix lexical.
+			parent, base := filepath.Dir(target), filepath.Base(target)
+			resolvedParent, parentErr := filepath.EvalSymlinks(parent)
+			if parentErr != nil { return parentErr }
+			target = filepath.Join(resolvedParent, base)
+			break
+		}
+		relTarget, err := filepath.Rel(rootPath, target)
+		if err != nil || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("cells: symlink path %q escapes workspace root", rel)
+		}
+		current = target
+	}
+	return nil
 }
 
 // Branch clones this Cell's current CoW workspace delta in O(changed files)

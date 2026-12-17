@@ -332,8 +332,9 @@ func runLinuxCellInit() int {
 			fmt.Fprintf(os.Stderr, "cells-init: mount rootfs overlay: %v\n", err)
 			return 125
 		}
-		wsTarget := filepath.Join(rootMerged, "workspace")
-		_ = os.MkdirAll(wsTarget, 0o755)
+		wsTarget, err := ensurePathInsideRootFS(rootMerged, "workspace")
+		if err != nil { return 125 }
+		if err := os.MkdirAll(wsTarget, 0o755); err != nil { return 125 }
 		if err := syscall.Mount(cfg.MergedDir, wsTarget, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 			fmt.Fprintf(os.Stderr, "cells-init: bind workspace into rootfs: %v\n", err)
 			return 125
@@ -344,7 +345,8 @@ func runLinuxCellInit() int {
 				fmt.Fprintf(os.Stderr, "cells-init: invalid cache mount target %q\n", cm.Target)
 				return 125
 			}
-			mountTarget := filepath.Join(rootMerged, strings.TrimPrefix(target, "/"))
+			mountTarget, err := ensurePathInsideRootFS(rootMerged, strings.TrimPrefix(target, "/"))
+			if err != nil { return 125 }
 			if err := os.MkdirAll(mountTarget, 0o755); err != nil {
 				fmt.Fprintf(os.Stderr, "cells-init: mkdir cache mount target %s: %v\n", target, err)
 				return 125
@@ -361,7 +363,8 @@ func runLinuxCellInit() int {
 			}
 		}
 		if cfg.TempDir != "" {
-			tmpTarget := filepath.Join(rootMerged, "tmp")
+			tmpTarget, err := ensurePathInsideRootFS(rootMerged, "tmp")
+			if err != nil { return 125 }
 			if err := os.MkdirAll(tmpTarget, 0o755); err != nil {
 				fmt.Fprintf(os.Stderr, "cells-init: mkdir temp mount target: %v\n", err)
 				return 125
@@ -374,11 +377,13 @@ func runLinuxCellInit() int {
 			cfg.Env = setEnvValue(cfg.Env, "TEMP", "/tmp")
 			cfg.Env = setEnvValue(cfg.Env, "TMP", "/tmp")
 		}
-		devDir := filepath.Join(rootMerged, "dev")
-		_ = os.MkdirAll(devDir, 0o755)
+		devDir, err := ensurePathInsideRootFS(rootMerged, "dev")
+		if err != nil { return 125 }
+		if err := os.MkdirAll(devDir, 0o755); err != nil { return 125 }
 		for _, devName := range []string{"null", "zero", "urandom", "random"} {
 			srcDev := filepath.Join("/dev", devName)
-			dstDev := filepath.Join(devDir, devName)
+			dstDev, derr := ensurePathInsideRootFS(rootMerged, filepath.Join("dev", devName))
+			if derr != nil { return 125 }
 			if _, serr := os.Stat(srcDev); serr == nil {
 				if f, ferr := os.OpenFile(dstDev, os.O_CREATE|os.O_RDWR, 0o666); ferr == nil {
 					_ = f.Close()
@@ -386,7 +391,8 @@ func runLinuxCellInit() int {
 				}
 			}
 		}
-		procDir := filepath.Join(rootMerged, "proc")
+		procDir, err := ensurePathInsideRootFS(rootMerged, "proc")
+		if err != nil { return 125 }
 		if err := os.MkdirAll(procDir, 0o555); err != nil {
 			fmt.Fprintf(os.Stderr, "cells-init: mkdir proc mount target: %v\n", err)
 			return 125
@@ -396,8 +402,9 @@ func runLinuxCellInit() int {
 			return 125
 		}
 
-		oldRoot := filepath.Join(rootMerged, ".oldroot")
-		_ = os.MkdirAll(oldRoot, 0o755)
+		oldRoot, err := ensurePathInsideRootFS(rootMerged, ".oldroot")
+		if err != nil { return 125 }
+		if err := os.MkdirAll(oldRoot, 0o755); err != nil { return 125 }
 		if err := syscall.PivotRoot(rootMerged, oldRoot); err != nil {
 			fmt.Fprintf(os.Stderr, "cells-init: pivot_root: %v\n", err)
 			return 125
@@ -456,6 +463,26 @@ func runLinuxCellInit() int {
 		return 126
 	}
 	return 0
+}
+
+func ensurePathInsideRootFS(rootMerged, relTarget string) (string, error) {
+	if rootMerged == "" || relTarget == "" || filepath.IsAbs(relTarget) { return "", fmt.Errorf("target must be relative") }
+	for _, segment := range strings.Split(filepath.ToSlash(relTarget), "/") {
+		if segment == ".." { return "", fmt.Errorf("parent traversal is not allowed") }
+	}
+	clean := filepath.Clean(relTarget)
+	if clean == "." || clean == ".." { return "", fmt.Errorf("invalid target") }
+	root := filepath.Clean(rootMerged)
+	full := filepath.Join(root, clean)
+	for current := full; ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 { return "", fmt.Errorf("symlink component %q", current) }
+		if err != nil && !os.IsNotExist(err) { return "", err }
+		if current == root { break }
+		parent := filepath.Dir(current)
+		if parent == current || !strings.HasPrefix(parent, root+string(filepath.Separator)) && parent != root { return "", fmt.Errorf("target escapes root") }
+	}
+	return full, nil
 }
 
 func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {

@@ -4,9 +4,53 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
+
+func TestInstanceFileMethodsRejectSymlinkEscapes(t *testing.T) {
+	root := t.TempDir()
+	upper := filepath.Join(root, "upper")
+	base := filepath.Join(root, "base")
+	outside := filepath.Join(root, "outside")
+	for _, dir := range []string{upper, base, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil { t.Fatal(err) }
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("secret"), 0o600); err != nil { t.Fatal(err) }
+	inst := &Instance{slot: ZygoteSlot{UpperDir: upper}, baseDir: base, usesOverlay: true}
+	if err := os.WriteFile(filepath.Join(upper, "ok"), []byte("ok"), 0o600); err != nil { t.Fatal(err) }
+	if got, err := inst.ReadFile("ok"); err != nil || string(got) != "ok" { t.Fatalf("normal upper read: %q, %v", got, err) }
+	if err := inst.WriteFile("normal/file", []byte("written"), 0o600); err != nil { t.Fatalf("normal write: %v", err) }
+	if got, err := os.ReadFile(filepath.Join(upper, "normal", "file")); err != nil || string(got) != "written" { t.Fatalf("normal write contents: %q, %v", got, err) }
+
+	for _, tc := range []struct{name, root, nameInRoot string}{
+		{"upper read", upper, "escape"}, {"base read", base, "escape"},
+	} {
+		link := filepath.Join(tc.root, tc.nameInRoot)
+		if err := os.Symlink(filepath.Join(outside, "secret"), link); err != nil { t.Fatal(err) }
+		if tc.name == "base read" {
+			if _, err := inst.ReadFile("escape"); err == nil { t.Errorf("%s unexpectedly succeeded", tc.name) }
+		} else {
+			if _, err := inst.ReadFile("escape"); err == nil { t.Errorf("%s unexpectedly succeeded", tc.name) }
+		}
+		if err := os.Remove(link); err != nil { t.Fatal(err) }
+		if tc.root == upper { inst.usesOverlay = false }
+	}
+	// Force a base lookup after confirming an upper symlink is not present.
+	inst.usesOverlay = true
+	if err := os.Symlink(filepath.Join(outside, "secret"), filepath.Join(base, "base-escape")); err != nil { t.Fatal(err) }
+	if _, err := inst.ReadFile("base-escape"); err == nil { t.Fatal("base symlink read unexpectedly succeeded") }
+
+	for _, target := range []string{outside, filepath.Join(outside, "missing") } {
+		name := "live"
+		if strings.HasSuffix(target, "missing") { name = "dangling" }
+		if err := os.Symlink(target, filepath.Join(upper, name)); err != nil { t.Fatal(err) }
+		if err := inst.WriteFile(name, []byte("nope"), 0o600); err == nil { t.Errorf("write through %s symlink unexpectedly succeeded", name) }
+	}
+	if err := os.Symlink(outside, filepath.Join(upper, "parent")); err != nil { t.Fatal(err) }
+	if err := inst.WriteFile("parent/new", []byte("nope"), 0o600); err == nil { t.Fatal("write through ancestor symlink unexpectedly succeeded") }
+}
 
 func TestRuntime_CloseInstantiateAndZygoteRace(t *testing.T) {
 	for iter := 0; iter < 10; iter++ {

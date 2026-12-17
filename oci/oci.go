@@ -254,6 +254,7 @@ func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string
 	defer os.RemoveAll(stageDir)
 
 	var totalExtracted int64
+	var totalEntries int
 	for _, layer := range manifest.Layers {
 		raw, err := readBlob(layoutDir, layer.Digest)
 		if err != nil {
@@ -271,7 +272,7 @@ func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string
 			}
 			r = gz
 		}
-		uerr := untarSafeWithBudget(r, stageDir, &totalExtracted)
+		uerr := untarSafeWithEntryBudget(r, stageDir, &totalExtracted, &totalEntries)
 		if gz != nil {
 			_ = gz.Close()
 		}
@@ -349,8 +350,10 @@ func isGzip(b []byte) bool {
 	return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b
 }
 
+var maxExtractedEntries = 100000
+
 // maxExtractedBytes bounds cumulative regular-file bytes untarSafe will write,
-// maxBlobBytes bounds a single OCI blob read, and maxLayerCount bounds layers per manifest.
+// maxExtractedEntries bounds cumulative tar headers, maxBlobBytes bounds a single OCI blob read, and maxLayerCount bounds layers per manifest.
 const (
 	maxIndexBytes     int64 = 4 << 20
 	maxExtractedBytes int64 = 512 << 20
@@ -450,6 +453,11 @@ func untarSafe(r io.Reader, dst string) error {
 }
 
 func untarSafeWithBudget(r io.Reader, dst string, totalExtracted *int64) error {
+	var totalEntries int
+	return untarSafeWithEntryBudget(r, dst, totalExtracted, &totalEntries)
+}
+
+func untarSafeWithEntryBudget(r io.Reader, dst string, totalExtracted *int64, totalEntries *int) error {
 	cleanDst := filepath.Clean(dst)
 	if err := os.MkdirAll(cleanDst, 0o755); err != nil {
 		return err
@@ -472,6 +480,10 @@ func untarSafeWithBudget(r io.Reader, dst string, totalExtracted *int64) error {
 		if err != nil {
 			return err
 		}
+		*totalEntries++
+		if *totalEntries > maxExtractedEntries {
+			return fmt.Errorf("oci: tar entry count exceeds limit %d", maxExtractedEntries)
+		}
 		cleanName := filepath.ToSlash(filepath.Clean(hdr.Name))
 		cleanName = strings.TrimPrefix(cleanName, "./")
 		if cleanName == "." || cleanName == "" {
@@ -489,11 +501,23 @@ func untarSafeWithBudget(r io.Reader, dst string, totalExtracted *int64) error {
 				if err != nil {
 					return err
 				}
-				if err := os.RemoveAll(resolvedDir); err != nil {
-					return err
-				}
-				if err := os.MkdirAll(resolvedDir, 0o755); err != nil {
-					return err
+				if resolvedDir == root {
+					children, err := os.ReadDir(root)
+					if err != nil {
+						return err
+					}
+					for _, child := range children {
+						if err := os.RemoveAll(filepath.Join(root, child.Name())); err != nil {
+							return err
+						}
+					}
+				} else {
+					if err := os.RemoveAll(resolvedDir); err != nil {
+						return err
+					}
+					if err := os.MkdirAll(resolvedDir, 0o755); err != nil {
+						return err
+					}
 				}
 			} else {
 				whTarget := strings.TrimPrefix(base, ".wh.")
