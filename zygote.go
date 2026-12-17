@@ -46,7 +46,7 @@ func NewZygotePool(baseDir string, maxWarm int) (*ZygotePool, error) {
 	}, nil
 }
 
-// Acquire returns a clean staging slot, pre-allocating another asynchronously if configured.
+// Acquire returns a clean staging slot, creating one synchronously if none are warmed.
 func (p *ZygotePool) Acquire() (ZygoteSlot, error) {
 	p.mu.Lock()
 	if p.closed {
@@ -61,7 +61,18 @@ func (p *ZygotePool) Acquire() (ZygoteSlot, error) {
 		return slot, nil
 	}
 	p.mu.Unlock()
-	return p.newSlot()
+	slot, err := p.newSlot()
+	if err != nil {
+		return ZygoteSlot{}, err
+	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		_ = workspace.RemoveTree(slot.RootDir)
+		return ZygoteSlot{}, fmt.Errorf("cells: zygote pool is closed")
+	}
+	return slot, nil
 }
 
 // Warmup pre-populates up to maxWarm staging slots on disk.

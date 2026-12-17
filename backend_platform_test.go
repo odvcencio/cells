@@ -7,6 +7,21 @@ import (
 	"testing"
 )
 
+func TestHostCoWReportsNoNetworkIsolation(t *testing.T) {
+	caps, err := (hostCoWBackend{}).Probe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if caps.NetworkIsolation {
+		t.Fatal("host-cow must not claim network isolation")
+	}
+	// network=none remains accepted for existing development workflows;
+	// this backend's capability report still makes no isolation promise.
+	if !validNetworkMode("none") {
+		t.Fatal("host-cow should continue accepting network=none")
+	}
+}
+
 func TestBuildSeatbeltProfile(t *testing.T) {
 	caches := []resolvedCacheMount{
 		{Name: "ro", HostDir: "/var/cache/ro", Mode: CacheReadOnly},
@@ -76,6 +91,12 @@ func TestEffectiveWorkDirAndSanitizeCellEnv(t *testing.T) {
 	resolvedRoot, _ := filepath.EvalSymlinks(root)
 	resolvedSub, _ := filepath.EvalSymlinks(sub)
 
+	if err := os.Symlink(root, filepath.Join(tmp, "root-alias")); err != nil {
+		t.Fatal(err)
+	}
+	if got := effectiveWorkDir(filepath.Join(tmp, "root-alias"), "."); got != resolvedRoot {
+		t.Fatalf("effectiveWorkDir(root alias) = %q, want canonical root %q", got, resolvedRoot)
+	}
 	if got := effectiveWorkDir(root, "sub"); got != resolvedSub {
 		t.Fatalf("effectiveWorkDir(sub) = %q, want %q", got, resolvedSub)
 	}

@@ -48,6 +48,10 @@ func (execVZDriver) Run(ctx context.Context, spec VZRunSpec) (Exit, error) {
 	var args []string
 	switch spec.HelperKind {
 	case "vfkit":
+		if len(spec.Command.Argv) > 0 || strings.TrimSpace(spec.Command.Command) != "" {
+			err := fmt.Errorf("cells: vfkit helper does not provide a guest command transport")
+			return Exit{Code: 1, Reason: err.Error()}, err
+		}
 		var err error
 		args, err = BuildVFKitArgs(spec)
 		if err != nil {

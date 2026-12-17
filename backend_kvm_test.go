@@ -255,3 +255,34 @@ func TestLinuxKVMBackendExecuteWithMockDriver(t *testing.T) {
 		t.Fatalf("expected kvm-run temp dir cleaned up after Execute, got err=%v", err)
 	}
 }
+
+func TestLinuxKVMBackendRejectsNonExecutableHypervisorBinary(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "vmlinux")
+	rootfs := filepath.Join(tmp, "rootfs.ext4")
+	bin := filepath.Join(tmp, "cloud-hypervisor")
+	if err := os.WriteFile(kernel, []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootfs, []byte("r"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := NewKVMBackendForTest(
+		VMConfig{Hypervisor: "cloud-hypervisor", BinaryPath: bin, KernelPath: kernel, RootFSPath: rootfs},
+		"linux",
+		func() bool { return true },
+		nil,
+		nil,
+		&stubVMDriver{},
+	)
+	caps, err := b.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if caps.MaxTier != 0 || !strings.Contains(caps.UnavailableReason, "not executable") {
+		t.Fatalf("expected non-executable hypervisor rejection, got %+v", caps)
+	}
+}

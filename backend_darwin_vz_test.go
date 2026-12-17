@@ -236,3 +236,69 @@ func TestDarwinVZBackendExecuteWithMockDriver(t *testing.T) {
 		t.Fatalf("expected vz-run temp dir cleaned up after Execute, got err=%v", err)
 	}
 }
+
+func TestDarwinVZHardening_NonExecHelperInvalidKindAndBootTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "Image")
+	rootfs := filepath.Join(tmp, "rootfs.img")
+	helper := filepath.Join(tmp, "cells-vz-helper")
+	if err := os.WriteFile(kernel, []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootfs, []byte("r"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helper, []byte("h"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewDarwinVZBackendForTest(
+		VZConfig{HelperKind: "cells-vz-helper", HelperPath: helper, KernelPath: kernel, RootFSPath: rootfs},
+		"darwin",
+		func() bool { return true },
+		nil,
+		nil,
+		&stubVZDriver{},
+	)
+	caps, err := b.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if caps.MaxTier != 0 || !strings.Contains(caps.UnavailableReason, "not executable") {
+		t.Fatalf("expected non-executable VZ helper rejection, got %+v", caps)
+	}
+
+	if err := os.Chmod(helper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badKind := NewDarwinVZBackendForTest(
+		VZConfig{HelperKind: "unknown-helper", HelperPath: helper, KernelPath: kernel, RootFSPath: rootfs},
+		"darwin",
+		func() bool { return true },
+		nil,
+		nil,
+		&stubVZDriver{},
+	)
+	caps2, err := badKind.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe badKind: %v", err)
+	}
+	if caps2.MaxTier != 0 || !strings.Contains(caps2.UnavailableReason, "unsupported VZ helper kind") {
+		t.Fatalf("expected explicit unsupported helper kind error, got %+v", caps2)
+	}
+
+	raw, err := marshalVZSpecJSON(VZRunSpec{
+		KernelPath:  kernel,
+		RootFSPath:  rootfs,
+		VCPUs:       2,
+		MemoryMiB:   1024,
+		BootTimeout: 7 * time.Second,
+		NetworkMode: "none",
+	})
+	if err != nil {
+		t.Fatalf("marshalVZSpecJSON: %v", err)
+	}
+	if !strings.Contains(string(raw), `"boot_timeout_ms": 7000`) {
+		t.Fatalf("expected boot_timeout_ms in helper JSON: %s", raw)
+	}
+}

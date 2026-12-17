@@ -34,6 +34,7 @@ const (
 	landlockFSMakeSym    uint64 = 1 << 12
 	landlockFSRefer      uint64 = 1 << 13
 	landlockFSTruncate   uint64 = 1 << 14
+	landlockFSIOCTLDev    uint64 = 1 << 15
 
 	landlockAllABIv1 uint64 = 0x1FFF
 )
@@ -60,6 +61,9 @@ func landlockHandledRights(abi int) (handled, fileMask, roDir, roFile uint64) {
 	if abi >= 3 {
 		handled |= landlockFSTruncate
 		fileMask |= landlockFSTruncate
+	}
+	if abi >= 5 {
+		handled |= landlockFSIOCTLDev
 	}
 	roDir = landlockFSExecute | landlockFSReadFile | landlockFSReadDir
 	roFile = landlockFSExecute | landlockFSReadFile
@@ -125,7 +129,19 @@ func applyLandlock(abi int, roPaths, rwPaths []string) error {
 }
 
 func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint64, optionalMissing bool) error {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if optionalMissing {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			if isOptionalPathErr(err) {
+				return nil
+			}
+			return err
+		}
+		if filepath.Clean(resolved) != filepath.Clean(path) {
+			return fmt.Errorf("refusing symlink RW path %q resolves to %q", path, resolved)
+		}
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if optionalMissing && isOptionalPathErr(err) {
 			return nil

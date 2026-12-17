@@ -428,3 +428,34 @@ func TestStackRejectsUnsafeDestDirHardened(t *testing.T) {
 		t.Fatalf("Stack corrupted existing destDir on failure: %q, %v", string(got), err)
 	}
 }
+
+func TestPack_StreamingCompressedAndIncompressibleRoundtrip(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compressible := []byte(strings.Repeat("cells-streaming-pack-", 256))
+	tiny := []byte("ok")
+	if err := os.WriteFile(filepath.Join(src, "big.txt"), compressible, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "tiny.txt"), tiny, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(tmp, "stream.cell")
+	if _, err := Pack(src, out, PackOptions{Name: "stream", Compress: true}); err != nil {
+		t.Fatalf("Pack: %v", err)
+	}
+	dest := filepath.Join(tmp, "out")
+	if err := Materialize(out, dest); err != nil {
+		t.Fatalf("Materialize: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "big.txt")); err != nil || string(got) != string(compressible) {
+		t.Fatalf("big.txt mismatch len=%d err=%v", len(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "tiny.txt")); err != nil || string(got) != "ok" {
+		t.Fatalf("tiny.txt = %q, err=%v", string(got), err)
+	}
+}

@@ -232,3 +232,74 @@ func TestCLIMultiTenantAndTrustBoundaryOutput(t *testing.T) {
 		t.Fatalf("expected fail-closed Tier-2 error message, got stderr=%q", errB.String())
 	}
 }
+
+func TestCLIPackBaseABIWhiteoutMaterializeAndStack(t *testing.T) {
+	tmp := t.TempDir()
+	baseSrc := filepath.Join(tmp, "base-src")
+	if err := os.MkdirAll(baseSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseSrc, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseSrc, "drop.txt"), []byte("drop"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseCell := filepath.Join(tmp, "base.cell")
+	var out, errB bytes.Buffer
+	if code := run([]string{"pack", "--name", "base", baseSrc, baseCell}, &out, &errB); code != 0 {
+		t.Fatalf("pack base failed: %s", errB.String())
+	}
+
+	matDir := filepath.Join(tmp, "mat")
+	if code := run([]string{"materialize", baseCell, matDir}, &out, &errB); code != 0 {
+		t.Fatalf("materialize failed: %s", errB.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(matDir, "keep.txt")); err != nil || string(got) != "keep" {
+		t.Fatalf("materialized keep.txt = %q, err=%v", string(got), err)
+	}
+
+	deltaSrc := filepath.Join(tmp, "delta-src")
+	if err := os.MkdirAll(deltaSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deltaSrc, "new.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deltaPack := filepath.Join(tmp, "delta.cellpack")
+	baseHash := strings.Repeat("00", 32)
+	// Read actual BaseABIHash from inspect --json.
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{"inspect", "--json", baseCell}, &out, &errB); code != 0 {
+		t.Fatalf("inspect base failed: %s", errB.String())
+	}
+	var inspected struct {
+		BaseABIHash string `json:"base_abi_hash"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &inspected); err == nil && inspected.BaseABIHash != "" {
+		baseHash = inspected.BaseABIHash
+	}
+
+	out.Reset()
+	errB.Reset()
+	if code := run([]string{
+		"pack", "--name", "delta", "--kind", "cellpack",
+		"--base-abi", baseHash, "--whiteout", "drop.txt",
+		deltaSrc, deltaPack,
+	}, &out, &errB); code != 0 {
+		t.Fatalf("pack delta failed: %s", errB.String())
+	}
+
+	stackDir := filepath.Join(tmp, "stacked")
+	if code := run([]string{"stack", baseCell, "--pack", deltaPack, stackDir}, &out, &errB); code != 0 {
+		t.Fatalf("stack failed: %s", errB.String())
+	}
+	if _, err := os.Stat(filepath.Join(stackDir, "drop.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected drop.txt to be removed by whiteout, err=%v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stackDir, "new.txt")); err != nil || string(got) != "new" {
+		t.Fatalf("stacked new.txt = %q, err=%v", string(got), err)
+	}
+}

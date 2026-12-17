@@ -220,7 +220,7 @@ func (r *Runtime) backendForSpec(ctx context.Context, spec Spec, explicitBackend
 			return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d exceeds max available tier %d on backend %q",
 				spec.MinimumTier, caps.MaxTier, caps.Backend)
 		}
-		if spec.MinimumTier >= TierDedicatedVM && !caps.MultiTenantSafe {
+		if spec.MinimumTier >= TierDedicatedVM && (!caps.GuestKernel || !caps.DedicatedGuest || !caps.MultiTenantSafe) {
 			return nil, Capabilities{}, fmt.Errorf("cells: requested isolation tier %d requires a multi-tenant hardware VM boundary on backend %q", spec.MinimumTier, caps.Backend)
 		}
 		return b, caps, nil
@@ -277,11 +277,10 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	if err := r.ensureInit(); err != nil {
 		return Resolved{}, err
 	}
-	capsBackend, caps, err := r.backendForSpec(ctx, spec, "")
+	_, caps, err := r.backendForSpec(ctx, spec, "")
 	if err != nil {
 		return Resolved{}, err
 	}
-	_ = capsBackend
 	if spec.Platform == "" {
 		if caps.ExecutionOS != "" && caps.ExecutionArch != "" {
 			spec.Platform = caps.ExecutionOS + "/" + caps.ExecutionArch
@@ -410,12 +409,6 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 	if err := r.ensureInit(); err != nil {
 		return nil, err
 	}
-	r.closeMu.RLock()
-	closed := r.closed
-	r.closeMu.RUnlock()
-	if closed {
-		return nil, fmt.Errorf("cells: runtime is closed")
-	}
 	if len(resolved.Spec.Secrets) > 0 {
 		return nil, fmt.Errorf("cells: secrets injection is not supported (%d secrets requested)", len(resolved.Spec.Secrets))
 	}
@@ -424,7 +417,13 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 		return nil, err
 	}
 
+	r.closeMu.RLock()
+	if r.closed {
+		r.closeMu.RUnlock()
+		return nil, fmt.Errorf("cells: runtime is closed")
+	}
 	slot, err := r.zygote.Acquire()
+	r.closeMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}

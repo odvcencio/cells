@@ -332,3 +332,78 @@ func TestOCIHardeningEdgeCases(t *testing.T) {
 		t.Fatal("expected untarSafe to reject escaping hardlink")
 	}
 }
+
+func TestImportLayoutForPlatform_MultiArchSelection(t *testing.T) {
+	tmp := t.TempDir()
+	srcArm := filepath.Join(tmp, "arm-src")
+	srcAmd := filepath.Join(tmp, "amd-src")
+	for _, pair := range []struct {
+		dir, msg string
+	}{
+		{srcArm, "from-arm64"},
+		{srcAmd, "from-amd64"},
+	} {
+		if err := os.MkdirAll(pair.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pair.dir, "arch.txt"), []byte(pair.msg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	armCell := filepath.Join(tmp, "arm.cell")
+	amdCell := filepath.Join(tmp, "amd.cell")
+	if _, err := format.Pack(srcArm, armCell, format.PackOptions{Name: "multi", GOOS: "linux", GOARCH: "arm64"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := format.Pack(srcAmd, amdCell, format.PackOptions{Name: "multi", GOOS: "linux", GOARCH: "amd64"}); err != nil {
+		t.Fatal(err)
+	}
+
+	layoutArm := filepath.Join(tmp, "layout-arm")
+	layoutAmd := filepath.Join(tmp, "layout-amd")
+	if _, err := ExportLayout(armCell, layoutArm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportLayout(amdCell, layoutAmd); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy amd64 blobs and manifest into layoutArm's multi-arch index.
+	var armIdx, amdIdx ociIndex
+	armIdxBytes, _ := os.ReadFile(filepath.Join(layoutArm, "index.json"))
+	amdIdxBytes, _ := os.ReadFile(filepath.Join(layoutAmd, "index.json"))
+	_ = json.Unmarshal(armIdxBytes, &armIdx)
+	_ = json.Unmarshal(amdIdxBytes, &amdIdx)
+	_ = filepath.Walk(filepath.Join(layoutAmd, "blobs"), func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(layoutAmd, p)
+		dst := filepath.Join(layoutArm, rel)
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		b, _ := os.ReadFile(p)
+		return os.WriteFile(dst, b, 0o644)
+	})
+	armIdx.Manifests = append(armIdx.Manifests, amdIdx.Manifests...)
+	merged, _ := json.MarshalIndent(armIdx, "", "  ")
+	if err := os.WriteFile(filepath.Join(layoutArm, "index.json"), merged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outAmd := filepath.Join(tmp, "out-amd.cell")
+	if _, err := ImportLayoutForPlatform(layoutArm, outAmd, "linux", "amd64"); err != nil {
+		t.Fatalf("ImportLayoutForPlatform(linux/amd64): %v", err)
+	}
+	mat := filepath.Join(tmp, "mat-amd")
+	if err := format.Materialize(outAmd, mat); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(mat, "arch.txt")); err != nil || string(got) != "from-amd64" {
+		t.Fatalf("got %q, err=%v, want from-amd64", string(got), err)
+	}
+
+	if _, err := ImportLayoutForPlatform(layoutArm, filepath.Join(tmp, "missing.cell"), "linux", "riscv64"); err == nil {
+		t.Fatal("expected ImportLayoutForPlatform to reject missing platform linux/riscv64")
+	}
+}

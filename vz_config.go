@@ -258,16 +258,20 @@ func (b *darwinVZBackend) resolveHelper(cfg VZConfig) (string, string, error) {
 		lookPath = exec.LookPath
 	}
 	if cfg.HelperPath != "" {
-		if err := b.checkRegularFile(cfg.HelperPath); err != nil {
+		if err := b.checkExecutableFile(cfg.HelperPath); err != nil {
 			return "", "", fmt.Errorf("VZ helper binary %q invalid: %w", cfg.HelperPath, err)
 		}
 		kind := cfg.HelperKind
-		if kind == "" || kind == "auto" {
+		switch kind {
+		case "", "auto":
 			if strings.Contains(strings.ToLower(filepath.Base(cfg.HelperPath)), "vfkit") {
 				kind = "vfkit"
 			} else {
 				kind = "cells-vz-helper"
 			}
+		case "vfkit", "cells-vz-helper":
+		default:
+			return "", "", fmt.Errorf("unsupported VZ helper kind %q (want auto, vfkit, or cells-vz-helper)", cfg.HelperKind)
 		}
 		return kind, cfg.HelperPath, nil
 	}
@@ -298,6 +302,29 @@ func (b *darwinVZBackend) checkRegularFile(path string) error {
 	}
 	if info.IsDir() {
 		return fmt.Errorf("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file")
+	}
+	return nil
+}
+
+func (b *darwinVZBackend) checkExecutableFile(path string) error {
+	if b.statFileFn != nil {
+		return b.statFileFn(path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file")
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("file is not executable")
 	}
 	return nil
 }
@@ -388,26 +415,28 @@ func (b *darwinVZBackend) Execute(ctx context.Context, req backendExecRequest) (
 
 func marshalVZSpecJSON(spec VZRunSpec) ([]byte, error) {
 	payload := struct {
-		KernelPath   string         `json:"kernel_path"`
-		InitrdPath   string         `json:"initrd_path,omitempty"`
-		RootFSPath   string         `json:"rootfs_path"`
-		WorkspaceDir string         `json:"workspace_dir"`
-		TempDir      string         `json:"temp_dir,omitempty"`
-		VsockSocket  string         `json:"vsock_socket,omitempty"`
-		VCPUs        int            `json:"vcpus"`
-		MemoryMiB    int            `json:"memory_mib"`
-		NetworkMode  string         `json:"network_mode"`
-		Envelope     VZExecEnvelope `json:"envelope"`
+		KernelPath    string         `json:"kernel_path"`
+		InitrdPath    string         `json:"initrd_path,omitempty"`
+		RootFSPath    string         `json:"rootfs_path"`
+		WorkspaceDir  string         `json:"workspace_dir"`
+		TempDir       string         `json:"temp_dir,omitempty"`
+		VsockSocket   string         `json:"vsock_socket,omitempty"`
+		VCPUs         int            `json:"vcpus"`
+		MemoryMiB     int            `json:"memory_mib"`
+		BootTimeoutMS int64          `json:"boot_timeout_ms,omitempty"`
+		NetworkMode   string         `json:"network_mode"`
+		Envelope      VZExecEnvelope `json:"envelope"`
 	}{
-		KernelPath:   spec.KernelPath,
-		InitrdPath:   spec.InitrdPath,
-		RootFSPath:   spec.RootFSPath,
-		WorkspaceDir: spec.WorkspaceDir,
-		TempDir:      spec.TempDir,
-		VsockSocket:  spec.VsockSocket,
-		VCPUs:        spec.VCPUs,
-		MemoryMiB:    spec.MemoryMiB,
-		NetworkMode:  spec.NetworkMode,
+		KernelPath:    spec.KernelPath,
+		InitrdPath:    spec.InitrdPath,
+		RootFSPath:    spec.RootFSPath,
+		WorkspaceDir:  spec.WorkspaceDir,
+		TempDir:       spec.TempDir,
+		VsockSocket:   spec.VsockSocket,
+		VCPUs:         spec.VCPUs,
+		MemoryMiB:     spec.MemoryMiB,
+		BootTimeoutMS: spec.BootTimeout.Milliseconds(),
+		NetworkMode:   spec.NetworkMode,
 		Envelope: VZExecEnvelope{
 			Argv:         spec.Command.Argv,
 			Command:      spec.Command.Command,

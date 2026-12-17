@@ -91,7 +91,9 @@ func BuiltinProfile(name string) (HardwareProfile, error) {
 	}
 }
 
-// Header is encoded into the fixed 4096-byte page 0 of every .cell / .cellpack file.
+// MerkleRoot is a deterministic SHA-256 digest over sorted entry metadata
+// records (kind, path, mode, raw length, content digest, and symlink target).
+// It is not a Merkle tree over the entry payload bytes.
 type Header struct {
 	Magic          [8]byte
 	Version        uint32
@@ -286,6 +288,8 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 
 	staged := make([]stagedEntry, 0, len(relPaths)+len(opts.Whiteouts))
 	var payloadBuf bytes.Buffer
+	var gzBuf bytes.Buffer
+	copyBuf := make([]byte, 32*1024)
 	var totalRaw uint64
 	useGzip := opts.Compress
 
@@ -299,7 +303,6 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 			Path: rel,
 			Mode: uint32(linfo.Mode().Perm()),
 		}
-		var payload []byte
 		switch {
 		case linfo.Mode()&os.ModeSymlink != 0:
 			target, lerr := os.Readlink(full)
@@ -311,34 +314,65 @@ func Pack(srcDir, outPath string, opts PackOptions) (*Artifact, error) {
 		case linfo.IsDir():
 			ent.Kind = EntryDir
 		case linfo.Mode().IsRegular():
-			raw, rerr := os.ReadFile(full)
+			f, rerr := os.Open(full)
 			if rerr != nil {
 				return nil, fmt.Errorf("format: read %s: %w", rel, rerr)
 			}
-			ent.Kind = EntryFile
-			ent.RawLen = uint64(len(raw))
-			if totalRaw > math.MaxUint64-ent.RawLen {
+			rawLen := uint64(linfo.Size())
+			if totalRaw > math.MaxUint64-rawLen {
+				_ = f.Close()
 				return nil, fmt.Errorf("format: unpacked size overflow")
 			}
-			totalRaw += ent.RawLen
-			sum := sha256.Sum256(raw)
-			ent.SHA256 = "sha256:" + hex.EncodeToString(sum[:])
-
-			payload = raw
-			if useGzip && len(raw) > 64 {
-				var gz bytes.Buffer
-				zw := gzip.NewWriter(&gz)
-				if _, werr := zw.Write(raw); werr == nil && zw.Close() == nil && gz.Len() < len(raw) {
-					payload = gz.Bytes()
-					ent.Compressed = true
+			h := sha256.New()
+			startOff := payloadBuf.Len()
+			var (
+				n    int64
+				cerr error
+			)
+			if useGzip && rawLen > 64 {
+				gzBuf.Reset()
+				zw := gzip.NewWriter(&gzBuf)
+				n, cerr = io.CopyBuffer(io.MultiWriter(h, zw), f, copyBuf)
+				zerr := zw.Close()
+				_ = f.Close()
+				if cerr != nil {
+					return nil, fmt.Errorf("format: read %s: %w", rel, cerr)
 				}
+				if zerr == nil && uint64(gzBuf.Len()) < uint64(n) {
+					ent.Compressed = true
+					ent.PackedLen = uint64(gzBuf.Len())
+					ent.Offset = uint64(startOff)
+					if ent.Offset > math.MaxUint64-ent.PackedLen || ent.Offset+ent.PackedLen > uint64(math.MaxInt-startOff) {
+						return nil, fmt.Errorf("format: payload size overflow")
+					}
+					payloadBuf.Write(gzBuf.Bytes())
+				} else {
+					f2, oerr := os.Open(full)
+					if oerr != nil {
+						return nil, fmt.Errorf("format: read %s: %w", rel, oerr)
+					}
+					ent.Offset = uint64(startOff)
+					n, cerr = io.CopyBuffer(&payloadBuf, f2, copyBuf)
+					_ = f2.Close()
+					if cerr != nil {
+						return nil, fmt.Errorf("format: read %s: %w", rel, cerr)
+					}
+					ent.PackedLen = uint64(n)
+				}
+			} else {
+				ent.Offset = uint64(startOff)
+				n, cerr = io.CopyBuffer(io.MultiWriter(h, &payloadBuf), f, copyBuf)
+				_ = f.Close()
+				if cerr != nil {
+					return nil, fmt.Errorf("format: read %s: %w", rel, cerr)
+				}
+				ent.PackedLen = uint64(n)
 			}
-			ent.Offset = uint64(payloadBuf.Len())
-			ent.PackedLen = uint64(len(payload))
-			if ent.Offset > math.MaxUint64-ent.PackedLen || ent.Offset+ent.PackedLen > uint64(math.MaxInt-payloadBuf.Len()) {
-				return nil, fmt.Errorf("format: payload size overflow")
-			}
-			payloadBuf.Write(payload)
+			ent.Kind = EntryFile
+			ent.RawLen = uint64(n)
+			totalRaw += ent.RawLen
+			sum := h.Sum(nil)
+			ent.SHA256 = "sha256:" + hex.EncodeToString(sum)
 		default:
 			continue
 		}

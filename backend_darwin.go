@@ -31,13 +31,19 @@ func (darwinSandboxBackend) Probe(_ context.Context) (Capabilities, error) {
 		TrustBoundary:    TrustWorkspace,
 		MultiTenantSafe:  false,
 	}
-	if _, err := exec.LookPath("sandbox-exec"); err == nil {
-		caps.NetworkIsolation = true
-		// Seatbelt profile starts from (allow default) and only
-		// restricts writes/network; it does not provide the kernel
-		// isolation promised by TierHardened.
-		caps.MaxTier = uint8(TierWorkspace)
+	if _, err := exec.LookPath("sandbox-exec"); err != nil {
+		caps.MaxTier = 0
+		caps.UnavailableReason = fmt.Sprintf("darwin-sandbox requires sandbox-exec: %v", err)
+		if out, sysctlErr := exec.Command("sysctl", "-n", "kern.hv_support").Output(); sysctlErr == nil && strings.TrimSpace(string(out)) == "1" {
+			caps.VirtualizationFramework = true
+		}
+		return caps, nil
 	}
+	caps.NetworkIsolation = true
+	// Seatbelt profile starts from (allow default) and only
+	// restricts writes/network; it does not provide the kernel
+	// isolation promised by TierHardened.
+	caps.MaxTier = uint8(TierWorkspace)
 	if out, err := exec.Command("sysctl", "-n", "kern.hv_support").Output(); err == nil {
 		if strings.TrimSpace(string(out)) == "1" {
 			caps.VirtualizationFramework = true

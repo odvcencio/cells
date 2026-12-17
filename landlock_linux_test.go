@@ -84,6 +84,7 @@ func TestLandlockHandledRightsABI(t *testing.T) {
 		{name: "ABI 1", abi: 1},
 		{name: "ABI 2", abi: 2, wantRefer: true},
 		{name: "ABI 3", abi: 3, wantRefer: true, wantTruncate: true},
+		{name: "ABI 5", abi: 5, wantRefer: true, wantTruncate: true},
 	}
 
 	for _, tt := range tests {
@@ -94,6 +95,9 @@ func TestLandlockHandledRightsABI(t *testing.T) {
 			}
 			if got := handled&landlockFSTruncate != 0; got != tt.wantTruncate {
 				t.Errorf("handled includes LANDLOCK_ACCESS_FS_TRUNCATE = %t, want %t", got, tt.wantTruncate)
+			}
+			if got := handled&landlockFSIOCTLDev != 0; got != (tt.abi >= 5) {
+				t.Errorf("handled includes LANDLOCK_ACCESS_FS_IOCTL_DEV = %t, want %t", got, tt.abi >= 5)
 			}
 			if roDir&landlockFSRefer != 0 {
 				t.Errorf("roDir includes LANDLOCK_ACCESS_FS_REFER: %#x", roDir)

@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/odvcencio/cells/format"
@@ -34,7 +35,13 @@ type descriptor struct {
 	MediaType   string            `json:"mediaType"`
 	Digest      string            `json:"digest"`
 	Size        int64             `json:"size"`
+	Platform    *ociPlatform      `json:"platform,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+type ociPlatform struct {
+	Architecture string `json:"architecture"`
+	OS           string `json:"os"`
 }
 
 type ociIndex struct {
@@ -105,6 +112,12 @@ func ExportLayout(cellPath, layoutDir string) (string, error) {
 	manifestDesc.Annotations = map[string]string{
 		"org.opencontainers.image.ref.name": art.Manifest.Name,
 	}
+	if art.Manifest.GOOS != "" || art.Manifest.GOARCH != "" {
+		manifestDesc.Platform = &ociPlatform{
+			OS:           art.Manifest.GOOS,
+			Architecture: art.Manifest.GOARCH,
+		}
+	}
 
 	idx := ociIndex{
 		SchemaVersion: 2,
@@ -124,6 +137,11 @@ func ExportLayout(cellPath, layoutDir string) (string, error) {
 // ImportLayout converts an OCI Image Layout (native .cell layer or standard
 // OCI tar/tar+gzip layers) into a verified .cell file at outCellPath.
 func ImportLayout(layoutDir, outCellPath string) (*format.Artifact, error) {
+	return ImportLayoutForPlatform(layoutDir, outCellPath, runtime.GOOS, runtime.GOARCH)
+}
+
+// ImportLayoutForPlatform imports the OCI manifest matching targetOS/targetArch.
+func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string) (*format.Artifact, error) {
 	idxBytes, err := os.ReadFile(filepath.Join(layoutDir, "index.json"))
 	if err != nil {
 		return nil, fmt.Errorf("oci: read index.json: %w", err)
@@ -136,13 +154,35 @@ func ImportLayout(layoutDir, outCellPath string) (*format.Artifact, error) {
 		return nil, fmt.Errorf("oci: empty index.json in %s", layoutDir)
 	}
 
-	manifestBytes, err := readBlob(layoutDir, idx.Manifests[0].Digest)
+	selected := -1
+	for i, desc := range idx.Manifests {
+		if desc.Platform != nil && desc.Platform.OS == targetOS && desc.Platform.Architecture == targetArch {
+			selected = i
+			break
+		}
+	}
+	if selected < 0 {
+		if len(idx.Manifests) == 1 && idx.Manifests[0].Platform == nil {
+			selected = 0
+		} else {
+			return nil, fmt.Errorf("oci: no manifest for platform %s/%s", targetOS, targetArch)
+		}
+	}
+	manifestBytes, err := readBlob(layoutDir, idx.Manifests[selected].Digest)
 	if err != nil {
 		return nil, err
 	}
 	var manifest ociImageManifest
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return nil, fmt.Errorf("oci: decode manifest: %w", err)
+	}
+	if manifest.Config.MediaType != "" && manifest.Config.MediaType != MediaTypeOCIConfig {
+		return nil, fmt.Errorf("oci: unsupported config media type %q", manifest.Config.MediaType)
+	}
+	if manifest.Config.Digest != "" {
+		if _, err := readBlob(layoutDir, manifest.Config.Digest); err != nil {
+			return nil, fmt.Errorf("oci: read config: %w", err)
+		}
 	}
 	if len(manifest.Layers) == 0 {
 		return nil, fmt.Errorf("oci: image manifest has no layers")

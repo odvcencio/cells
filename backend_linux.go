@@ -54,7 +54,6 @@ type linuxInitConfig struct {
 	CacheMounts  []resolvedCacheMount `json:"cache_mounts,omitempty"`
 	Argv         []string             `json:"argv"`
 	Env          []string             `json:"env"`
-	MaxPIDs      int64                `json:"max_pids,omitempty"`
 	NoNewPrivs   bool                 `json:"no_new_privs"`
 	LandlockABI  int                  `json:"landlock_abi,omitempty"`
 }
@@ -237,7 +236,6 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		CacheMounts:  req.CacheMounts,
 		Argv:         argv,
 		Env:          env,
-		MaxPIDs:      req.Limits.MaxPIDs,
 		NoNewPrivs:   true,
 		LandlockABI:  landlockABI,
 	}
@@ -522,6 +520,10 @@ func safeLandlockRWPath(p string) (string, bool) {
 		}
 	}
 	clean := filepath.Clean(p)
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil || filepath.Clean(resolved) != clean {
+		return "", false
+	}
 	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
 		return "", false
 	}
@@ -589,18 +591,18 @@ func mountOverlay(lower, upper, work, merged string) error {
 
 func setEnvValue(env []string, key, val string) []string {
 	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
+	updated := prefix + val
+	out := make([]string, len(env), len(env)+1)
+	copy(out, env)
 	replaced := false
-	for _, kv := range env {
+	for i, kv := range out {
 		if strings.HasPrefix(kv, prefix) {
-			out = append(out, prefix+val)
+			out[i] = updated
 			replaced = true
-		} else {
-			out = append(out, kv)
 		}
 	}
 	if !replaced {
-		out = append(out, prefix+val)
+		out = append(out, updated)
 	}
 	return out
 }

@@ -33,6 +33,7 @@ func (windowsJobBackend) Probe(_ context.Context) (Capabilities, error) {
 		MaxTier:         uint8(TierWorkspace),
 		TrustBoundary:   TrustWorkspace,
 		MultiTenantSafe: false,
+		NetworkIsolation: false,
 	}
 	if _, err := exec.LookPath("wsl.exe"); err == nil {
 		if cmd := exec.Command("wsl.exe", "--status"); cmd.Run() == nil {

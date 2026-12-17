@@ -23,6 +23,7 @@ func (hostCoWBackend) Probe(_ context.Context) (Capabilities, error) {
 		ExecutionArch:    runtime.GOARCH,
 		PrivateWorkspace: true,
 		CopyOnWrite:      true,
+		NetworkIsolation: false,
 		Backend:          "host-cow",
 		MaxTier:          uint8(TierWorkspace),
 		TrustBoundary:    TrustWorkspace,
@@ -56,30 +57,38 @@ func validNetworkMode(mode string) bool {
 }
 
 func effectiveWorkDir(root, rel string) string {
-	cleanRel := filepath.Clean(rel)
-	if cleanRel == "." || cleanRel == "" {
-		return root
-	}
-	if filepath.IsAbs(rel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
-		return root
-	}
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return root
 	}
-	candidate := filepath.Join(root, cleanRel)
-	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
+	resolvedRoot, err = filepath.Abs(filepath.Clean(resolvedRoot))
 	if err != nil {
 		return root
 	}
+	cleanRel := filepath.Clean(rel)
+	if cleanRel == "." || cleanRel == "" {
+		return resolvedRoot
+	}
+	if filepath.IsAbs(rel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return resolvedRoot
+	}
+	candidate := filepath.Join(resolvedRoot, cleanRel)
+	resolvedCandidate, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return resolvedRoot
+	}
+	resolvedCandidate, err = filepath.Abs(filepath.Clean(resolvedCandidate))
+	if err != nil {
+		return resolvedRoot
+	}
 	relToRoot, err := filepath.Rel(resolvedRoot, resolvedCandidate)
 	if err != nil || relToRoot == ".." || filepath.IsAbs(relToRoot) || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return root
+		return resolvedRoot
 	}
 	if info, err := os.Stat(resolvedCandidate); err == nil && info.IsDir() {
 		return resolvedCandidate
 	}
-	return root
+	return resolvedRoot
 }
 
 func sanitizeCellEnv(extra map[string]string, tmpDir string, caches []resolvedCacheMount) []string {

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdBackends(args[1:], stdout)
 	case "pack":
 		err = cmdPack(args[1:], stdout)
+	case "materialize":
+		err = cmdMaterialize(args[1:], stdout)
+	case "stack":
+		err = cmdStack(args[1:], stdout)
 	case "inspect":
 		err = cmdInspect(args[1:], stdout)
 	case "verify":
@@ -93,7 +98,9 @@ func printUsage(w io.Writer) {
 Commands:
   doctor [--dir DIR] [--backend NAME] [--json]
   backends [--dir DIR] [--json]
-  pack [--name NAME] [--kind cell|cellpack] [--profile edge|dev|ci] [--goos OS] [--goarch ARCH] [--abi ABI] [--compress] [--hugepage] [--allow-over-budget] <src-dir> <out.cell>
+  pack [--name NAME] [--kind cell|cellpack] [--profile edge|dev|ci] [--goos OS] [--goarch ARCH] [--abi ABI] [--base-abi HASH] [--whiteout PATH] [--compress] [--hugepage] [--allow-over-budget] <src-dir> <out.cell>
+  materialize <artifact.cell> <dest-dir>
+  stack <base.cell> [--pack DELTA.cellpack]... <dest-dir>
   inspect [--json] <artifact.cell>
   verify [--base BASE.cell] [--json] <artifact.cell>
   oci export <in.cell> <layout-dir>
@@ -247,6 +254,18 @@ func cmdPack(args []string, stdout io.Writer) error {
 				return err
 			}
 			opts.ABI = v
+		case "--base-abi":
+			v, err := nextArg(args, &i, "--base-abi")
+			if err != nil { return err }
+			decoded, err := hex.DecodeString(strings.TrimPrefix(v, "sha256:"))
+			if err != nil || len(decoded) != 32 { return fmt.Errorf("invalid --base-abi hash") }
+			var hash [32]byte
+			copy(hash[:], decoded)
+			opts.BaseABIHash = &hash
+		case "--whiteout":
+			v, err := nextArg(args, &i, "--whiteout")
+			if err != nil { return err }
+			opts.Whiteouts = append(opts.Whiteouts, v)
 		case "--compress":
 			opts.Compress = true
 		case "--hugepage":
@@ -269,6 +288,27 @@ func cmdPack(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Packed: %s\nKind: %s\nEntries: %d\nMerkleRoot: %s\nBaseABIHash: %s\n",
 		art.Path, art.Manifest.Kind, len(art.Entries), art.Header.MerkleRootHex(), art.Header.BaseABIHashHex())
+	return nil
+}
+
+func cmdMaterialize(args []string, stdout io.Writer) error {
+	if len(args) != 2 { return fmt.Errorf("usage: cells materialize <artifact.cell> <dest-dir>") }
+	if err := format.Materialize(args[0], args[1]); err != nil { return err }
+	fmt.Fprintf(stdout, "Materialized: %s\\n", args[1])
+	return nil
+}
+
+func cmdStack(args []string, stdout io.Writer) error {
+	var packs []string
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--pack" {
+			v, err := nextArg(args, &i, "--pack"); if err != nil { return err }; packs = append(packs, v)
+		} else if strings.HasPrefix(args[i], "-") { return fmt.Errorf("unknown flag %q", args[i]) } else { pos = append(pos, args[i]) }
+	}
+	if len(pos) != 2 { return fmt.Errorf("usage: cells stack <base.cell> [--pack DELTA.cellpack]... <dest-dir>") }
+	digest, err := format.Stack(pos[0], packs, pos[1]); if err != nil { return err }
+	fmt.Fprintf(stdout, "Stacked: %s (digest=%s)\\n", pos[1], digest)
 	return nil
 }
 

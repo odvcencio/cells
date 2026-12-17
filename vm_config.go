@@ -300,7 +300,7 @@ func (b *linuxKVMBackend) resolveHypervisorBinary(cfg VMConfig) (string, string,
 		lookPath = exec.LookPath
 	}
 	if cfg.BinaryPath != "" {
-		if err := b.checkRegularFile(cfg.BinaryPath); err != nil {
+		if err := b.checkExecutableFile(cfg.BinaryPath); err != nil {
 			return "", "", fmt.Errorf("hypervisor binary %q invalid: %w", cfg.BinaryPath, err)
 		}
 		hv := cfg.Hypervisor
@@ -340,6 +340,29 @@ func (b *linuxKVMBackend) checkRegularFile(path string) error {
 	}
 	if info.IsDir() {
 		return fmt.Errorf("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file")
+	}
+	return nil
+}
+
+func (b *linuxKVMBackend) checkExecutableFile(path string) error {
+	if b.statFileFn != nil {
+		return b.statFileFn(path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file")
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("file is not executable")
 	}
 	return nil
 }
