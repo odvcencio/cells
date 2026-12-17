@@ -142,9 +142,20 @@ func ImportLayout(layoutDir, outCellPath string) (*format.Artifact, error) {
 
 // ImportLayoutForPlatform imports the OCI manifest matching targetOS/targetArch.
 func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string) (*format.Artifact, error) {
-	idxBytes, err := os.ReadFile(filepath.Join(layoutDir, "index.json"))
+	indexFile, err := os.Open(filepath.Join(layoutDir, "index.json"))
 	if err != nil {
 		return nil, fmt.Errorf("oci: read index.json: %w", err)
+	}
+	idxBytes, readErr := io.ReadAll(io.LimitReader(indexFile, maxIndexBytes+1))
+	closeErr := indexFile.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("oci: read index.json: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("oci: close index.json: %w", closeErr)
+	}
+	if int64(len(idxBytes)) > maxIndexBytes {
+		return nil, fmt.Errorf("oci: index.json exceeds limit %d bytes", maxIndexBytes)
 	}
 	var idx ociIndex
 	if err := json.Unmarshal(idxBytes, &idx); err != nil {
@@ -180,8 +191,12 @@ func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string
 		return nil, fmt.Errorf("oci: unsupported config media type %q", manifest.Config.MediaType)
 	}
 	if manifest.Config.Digest != "" {
-		if _, err := readBlob(layoutDir, manifest.Config.Digest); err != nil {
+		cfgRaw, err := readBlob(layoutDir, manifest.Config.Digest)
+		if err != nil {
 			return nil, fmt.Errorf("oci: read config: %w", err)
+		}
+		if manifest.Config.Size > 0 && int64(len(cfgRaw)) != manifest.Config.Size {
+			return nil, fmt.Errorf("oci: config %s size %d != descriptor size %d", manifest.Config.Digest, len(cfgRaw), manifest.Config.Size)
 		}
 	}
 	if len(manifest.Layers) == 0 {
@@ -337,6 +352,7 @@ func isGzip(b []byte) bool {
 // maxExtractedBytes bounds cumulative regular-file bytes untarSafe will write,
 // maxBlobBytes bounds a single OCI blob read, and maxLayerCount bounds layers per manifest.
 const (
+	maxIndexBytes     int64 = 4 << 20
 	maxExtractedBytes int64 = 512 << 20
 	maxBlobBytes      int64 = maxExtractedBytes + (64 << 20)
 	maxLayerCount     int   = 128

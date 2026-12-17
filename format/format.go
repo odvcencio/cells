@@ -634,7 +634,19 @@ func Verify(path string, opts VerifyOptions) (*Artifact, error) {
 	// Enforce per-entry size limits and the profile disk budget against the
 	// total uncompressed entry sizes before reading/decompressing any payload.
 	var totalUnpacked uint64
+	seenPaths := make(map[string]struct{}, len(art.Entries))
 	for _, ent := range art.Entries {
+		cleanPath := filepath.ToSlash(filepath.Clean(filepath.FromSlash(ent.Path)))
+		if _, exists := seenPaths[cleanPath]; exists {
+			return nil, fmt.Errorf("format: duplicate entry path %q", cleanPath)
+		}
+		seenPaths[cleanPath] = struct{}{}
+		if ent.Kind == EntrySymlink {
+			resolvedTarget := filepath.Clean(filepath.Join(filepath.Dir(filepath.FromSlash(cleanPath)), filepath.FromSlash(ent.Target)))
+			if filepath.IsAbs(ent.Target) || resolvedTarget == ".." || strings.HasPrefix(resolvedTarget, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("format: symlink %q target %q escapes artifact root", ent.Path, ent.Target)
+			}
+		}
 		if ent.PackedLen > MaxEntryBytes || ent.RawLen > MaxEntryBytes {
 			return nil, fmt.Errorf("format: entry %q exceeds maximum entry size %d bytes", ent.Path, MaxEntryBytes)
 		}

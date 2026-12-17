@@ -5,9 +5,11 @@ package cells
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -71,6 +73,30 @@ func TestLinuxLandlockConfinement(t *testing.T) {
 	stderrLower := strings.ToLower(errBuf.String())
 	if !strings.Contains(stderrLower, "permission denied") && !strings.Contains(stderrLower, "operation not permitted") {
 		t.Fatalf("expected stderr containing %q or %q on blocked outside write, got code=%d stderr=%q", "permission denied", "operation not permitted", exit2.Code, errBuf.String())
+	}
+}
+
+func TestLandlockPathRuleSymlinkPolicy(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	// With a bad ruleset descriptor, reaching add_rule proves the symlink was
+	// opened and followed; O_NOFOLLOW would instead fail at open with ELOOP.
+	err := addLandlockPathRule(-1, link, landlockFSReadDir, landlockFSReadFile, false, false)
+	if !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("RO symlink should follow target and reach add_rule (EBADF), got %v", err)
+	}
+
+	err = addLandlockPathRule(-1, link, landlockFSReadDir, landlockFSReadFile, true, true)
+	if err == nil || !strings.Contains(err.Error(), "refusing symlink RW path") {
+		t.Fatalf("RW symlink should be rejected, got %v", err)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/odvcencio/cells/format"
@@ -330,6 +332,57 @@ func TestOCIHardeningEdgeCases(t *testing.T) {
 	})
 	if err := untarSafe(bytes.NewReader(badLinks), t.TempDir()); err == nil {
 		t.Fatal("expected untarSafe to reject escaping hardlink")
+	}
+}
+
+func TestImportLayoutRejectsTamperedConfigAndOversizedIndex(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "file"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cell := filepath.Join(tmp, "image.cell")
+	if _, err := format.Pack(src, cell, format.PackOptions{Name: "image", Profile: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	layout := filepath.Join(tmp, "layout")
+	if _, err := ExportLayout(cell, layout); err != nil {
+		t.Fatal(err)
+	}
+
+	indexPath := filepath.Join(layout, "index.json")
+	indexBytes, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index ociIndex
+	if err := json.Unmarshal(indexBytes, &index); err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := readBlob(layout, index.Manifests[0].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest ociImageManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(layout, "blobs", "sha256", strings.TrimPrefix(manifest.Config.Digest, "sha256:"))
+	if err := os.WriteFile(configPath, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportLayoutForPlatform(layout, filepath.Join(tmp, "tampered.cell"), runtime.GOOS, runtime.GOARCH); err == nil {
+		t.Fatal("ImportLayoutForPlatform accepted tampered config blob")
+	}
+
+	if err := os.WriteFile(indexPath, bytes.Repeat([]byte("x"), int(maxIndexBytes+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportLayoutForPlatform(layout, filepath.Join(tmp, "oversized.cell"), runtime.GOOS, runtime.GOARCH); err == nil {
+		t.Fatal("ImportLayoutForPlatform accepted oversized index.json")
 	}
 }
 

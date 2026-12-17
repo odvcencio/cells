@@ -200,6 +200,42 @@ func rebuildCellWithMutatedManifestAndEntries(t *testing.T, srcPath, outPath str
 	return outPath
 }
 
+func TestVerifyRejectsDuplicatePathsAndEscapingSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "file"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cell := filepath.Join(tmp, "duplicate.cell")
+	if _, err := Pack(src, cell, PackOptions{Name: "duplicate", Profile: "dev", Whiteouts: []string{"file"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(cell, VerifyOptions{}); err == nil || !strings.Contains(err.Error(), `format: duplicate entry path "file"`) {
+		t.Fatalf("Verify duplicate path error = %v", err)
+	}
+
+	linkSrc := filepath.Join(tmp, "link-src")
+	if err := os.MkdirAll(linkSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("safe", filepath.Join(linkSrc, "link")); err != nil {
+		t.Fatal(err)
+	}
+	linkCell := filepath.Join(tmp, "link.cell")
+	if _, err := Pack(linkSrc, linkCell, PackOptions{Name: "link", Profile: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	crafted := rebuildCellWithMutatedManifestAndEntries(t, linkCell, filepath.Join(tmp, "escape.cell"), func(_ *Manifest, entries []Entry) {
+		entries[0].Target = "../outside"
+	})
+	if _, err := Verify(crafted, VerifyOptions{}); err == nil || !strings.Contains(err.Error(), "escapes artifact root") {
+		t.Fatalf("Verify escaping symlink error = %v", err)
+	}
+}
+
 func TestVerifyEnforcesMaxDiskBytesBudget(t *testing.T) {
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "src")

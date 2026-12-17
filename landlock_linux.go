@@ -101,7 +101,7 @@ func applyLandlock(abi int, roPaths, rwPaths []string) error {
 			continue
 		}
 		seenRO[p] = true
-		if err := addLandlockPathRule(rulesetFD, p, roDir, roFile, false); err != nil {
+		if err := addLandlockPathRule(rulesetFD, p, roDir, roFile, false, false); err != nil {
 			return fmt.Errorf("landlock ro rule %q: %w", p, err)
 		}
 	}
@@ -116,7 +116,7 @@ func applyLandlock(abi int, roPaths, rwPaths []string) error {
 			continue
 		}
 		seenRW[p] = true
-		if err := addLandlockPathRule(rulesetFD, p, handled, fileMask, true); err != nil {
+		if err := addLandlockPathRule(rulesetFD, p, handled, fileMask, true, true); err != nil {
 			return fmt.Errorf("landlock rw rule %q: %w", p, err)
 		}
 	}
@@ -128,8 +128,14 @@ func applyLandlock(abi int, roPaths, rwPaths []string) error {
 	return nil
 }
 
-func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint64, optionalMissing bool) error {
-	if optionalMissing {
+func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint64, optionalMissing bool, forbidSymlinkArg ...bool) error {
+	// Preserve the original call shape for package callers: optional paths were
+	// RW paths and therefore also prohibited symlinks.
+	forbidSymlink := optionalMissing
+	if len(forbidSymlinkArg) > 0 {
+		forbidSymlink = forbidSymlinkArg[0]
+	}
+	if forbidSymlink {
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			if isOptionalPathErr(err) {
@@ -141,7 +147,11 @@ func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint6
 			return fmt.Errorf("refusing symlink RW path %q resolves to %q", path, resolved)
 		}
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	openFlags := syscall.O_RDONLY | syscall.O_CLOEXEC
+	if forbidSymlink {
+		openFlags |= syscall.O_NOFOLLOW
+	}
+	fd, err := syscall.Open(path, openFlags, 0)
 	if err != nil {
 		if optionalMissing && isOptionalPathErr(err) {
 			return nil
