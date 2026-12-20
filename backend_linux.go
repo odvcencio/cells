@@ -51,8 +51,11 @@ type linuxInitConfig struct {
 	RootFS       string               `json:"rootfs,omitempty"`
 	RootWorkDir  string               `json:"root_work_dir,omitempty"`
 	WorkspaceRel string               `json:"workspace_rel,omitempty"`
-	CacheMounts  []resolvedCacheMount `json:"cache_mounts,omitempty"`
-	Argv         []string             `json:"argv"`
+	CacheMounts    []resolvedCacheMount    `json:"cache_mounts,omitempty"`
+	ArtifactMounts []resolvedArtifactMount `json:"artifact_mounts,omitempty"`
+	GatewaySocket  string                  `json:"gateway_socket,omitempty"`
+	Limits         Limits                  `json:"limits,omitempty"`
+	Argv           []string                `json:"argv"`
 	Env          []string             `json:"env"`
 	NoNewPrivs   bool                 `json:"no_new_privs"`
 	LandlockABI  int                  `json:"landlock_abi,omitempty"`
@@ -89,7 +92,9 @@ func (b *linuxNSBackend) Probe(_ context.Context) (Capabilities, error) {
 			caps.PrivateWorkspace = true
 			caps.ProcessIsolation = true
 			caps.NetworkIsolation = true
-			caps.PIDLimit = false
+			caps.MemoryLimit = true
+			caps.CPUQuota = true
+			caps.PIDLimit = true
 			caps.CopyOnWrite = ovOK
 			caps.OverlayFS = ovOK
 			if caps.LandlockABI >= 1 {
@@ -223,32 +228,44 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 			env = setEnvValue(env, "GOCACHE", goCacheDir)
 		}
 	}
+	networkMode := strings.ToLower(strings.TrimSpace(req.Network.Mode))
+	switch networkMode {
+	case "", "none", "host":
+		if len(req.Network.Allowlist) > 0 {
+			return Exit{Code: 1, Reason: "allowlist requires gateway mode"}, fmt.Errorf("cells: network allowlist requires mode \"gateway\" (fail closed)")
+		}
+	case "gateway":
+		if sock := strings.TrimSpace(req.Network.GatewaySocket); sock != "" {
+			if _, serr := os.Stat(sock); serr != nil {
+				return Exit{Code: 1, Reason: "gateway socket unavailable"}, fmt.Errorf("cells: gateway socket %q: %w", sock, serr)
+			}
+			env = setEnvValue(env, "CELLS_GATEWAY_SOCKET", sock)
+		}
+	default:
+		return Exit{Code: 1, Reason: "invalid network mode"}, fmt.Errorf("cells: unsupported network mode %q (fail closed)", req.Network.Mode)
+	}
 	cfg := linuxInitConfig{
-		BaseDir:      req.BaseDir,
-		UpperDir:     req.UpperDir,
-		WorkDir:      workDir,
-		MergedDir:    req.MergedDir,
-		TempDir:      req.TempDir,
-		InstanceDir:  req.InstanceDir,
-		RootFS:       req.RootFS,
-		RootWorkDir:  rootWork,
-		WorkspaceRel: req.WorkspaceRel,
-		CacheMounts:  req.CacheMounts,
-		Argv:         argv,
-		Env:          env,
-		NoNewPrivs:   true,
-		LandlockABI:  landlockABI,
+		BaseDir:        req.BaseDir,
+		UpperDir:       req.UpperDir,
+		WorkDir:        workDir,
+		MergedDir:      req.MergedDir,
+		TempDir:        req.TempDir,
+		InstanceDir:    req.InstanceDir,
+		RootFS:         req.RootFS,
+		RootWorkDir:    rootWork,
+		WorkspaceRel:   req.WorkspaceRel,
+		CacheMounts:    req.CacheMounts,
+		ArtifactMounts: req.ArtifactMounts,
+		GatewaySocket:  strings.TrimSpace(req.Network.GatewaySocket),
+		Limits:         req.Limits,
+		Argv:           argv,
+		Env:            env,
+		NoNewPrivs:     true,
+		LandlockABI:    landlockABI,
 	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		return Exit{Code: 1, Reason: err.Error()}, err
-	}
-
-	networkMode := strings.ToLower(strings.TrimSpace(req.Network.Mode))
-	switch networkMode {
-	case "", "none", "host":
-	default:
-		return Exit{Code: 1, Reason: "invalid network mode"}, fmt.Errorf("cells: unsupported network mode %q (fail closed)", req.Network.Mode)
 	}
 	cloneFlags := uintptr(syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC)
 	if networkMode != "host" {
@@ -437,6 +454,10 @@ func runLinuxCellInit() int {
 	}
 
 	env := setEnvValue(cfg.Env, "PWD", workDir)
+	if err := applyLinuxRlimits(cfg.Limits); err != nil {
+		fmt.Fprintf(os.Stderr, "cells-init: limits: %v\n", err)
+		return 125
+	}
 	if cfg.NoNewPrivs {
 		_, _, _ = syscall.RawSyscall6(syscall.SYS_PRCTL, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0)
 	}
@@ -530,7 +551,43 @@ func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {
 			rwPaths = append(rwPaths, clean)
 		}
 	}
+	for _, am := range cfg.ArtifactMounts {
+		if am.HostPath != "" {
+			roPaths = append(roPaths, am.HostPath)
+		}
+	}
+	if cfg.GatewaySocket != "" {
+		if clean, ok := safeLandlockRWPath(cfg.GatewaySocket); ok {
+			rwPaths = append(rwPaths, clean)
+		}
+	}
 	return roPaths, dedupeLandlockPaths(rwPaths)
+}
+
+func applyLinuxRlimits(limits Limits) error {
+	if limits.MemoryBytes > 0 {
+		v := uint64(limits.MemoryBytes)
+		if err := syscall.Setrlimit(syscall.RLIMIT_AS, &syscall.Rlimit{Cur: v, Max: v}); err != nil {
+			return fmt.Errorf("RLIMIT_AS: %w", err)
+		}
+	}
+	if limits.CPUMillis > 0 {
+		secs := uint64((limits.CPUMillis + 999) / 1000)
+		if secs == 0 {
+			secs = 1
+		}
+		if err := syscall.Setrlimit(syscall.RLIMIT_CPU, &syscall.Rlimit{Cur: secs, Max: secs}); err != nil {
+			return fmt.Errorf("RLIMIT_CPU: %w", err)
+		}
+	}
+	if limits.MaxPIDs > 0 {
+		const rlimitNproc = 6
+		v := uint64(limits.MaxPIDs)
+		if err := syscall.Setrlimit(rlimitNproc, &syscall.Rlimit{Cur: v, Max: v}); err != nil {
+			return fmt.Errorf("RLIMIT_NPROC: %w", err)
+		}
+	}
+	return nil
 }
 
 // safeLandlockRWPath cleans p and reports whether it may be granted RW

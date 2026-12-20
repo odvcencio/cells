@@ -292,8 +292,29 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	if spec.Network.Mode == "" {
 		spec.Network.Mode = "none"
 	}
-	if spec.Network.Mode != "none" && spec.Network.Mode != "host" {
-		return Resolved{}, fmt.Errorf("cells: unsupported network mode %q (want none or host)", spec.Network.Mode)
+	switch spec.Network.Mode {
+	case "none", "host":
+		if len(spec.Network.Allowlist) > 0 {
+			return Resolved{}, fmt.Errorf("cells: network allowlist requires mode \"gateway\" (got %q)", spec.Network.Mode)
+		}
+	case "gateway":
+		if len(spec.Network.Allowlist) == 0 && strings.TrimSpace(spec.Network.GatewaySocket) == "" {
+			return Resolved{}, fmt.Errorf("cells: network mode \"gateway\" requires allowlist or gateway_socket")
+		}
+	default:
+		return Resolved{}, fmt.Errorf("cells: unsupported network mode %q (want none, gateway, or host)", spec.Network.Mode)
+	}
+	for _, am := range spec.Artifacts {
+		if strings.TrimSpace(am.Source) == "" {
+			return Resolved{}, fmt.Errorf("cells: artifact mount %q requires source path", am.Name)
+		}
+		if t := strings.TrimSpace(am.Target); t != "" {
+			for _, seg := range strings.Split(filepath.ToSlash(t), "/") {
+				if seg == ".." {
+					return Resolved{}, fmt.Errorf("cells: artifact mount %q target %q contains path traversal", am.Name, am.Target)
+				}
+			}
+		}
 	}
 	if len(spec.Secrets) > 0 {
 		return Resolved{}, fmt.Errorf("cells: secrets injection is not supported (%d secrets requested)", len(spec.Secrets))
@@ -383,12 +404,15 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	}
 
 	policyBytes, _ := json.Marshal(struct {
-		Tier    Tier
-		Network NetworkPolicy
-		Limits  Limits
-		Caches  []CacheMount
-		Secrets []SecretRef
-	}{spec.MinimumTier, spec.Network, spec.Limits, spec.Caches, spec.Secrets})
+		ImageDigest string
+		RootTree    string
+		Tier        Tier
+		Network     NetworkPolicy
+		Limits      Limits
+		Caches      []CacheMount
+		Artifacts   []ArtifactMount
+		Secrets     []SecretRef
+	}{resolved.ImageDigest, resolved.RootTree, spec.MinimumTier, spec.Network, spec.Limits, spec.Caches, spec.Artifacts, spec.Secrets})
 	resolved.PolicyDigest = sha256String(string(policyBytes))
 	return resolved, nil
 }
@@ -480,34 +504,63 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 		})
 	}
 
+	artifacts := make([]resolvedArtifactMount, 0, len(resolved.Spec.Artifacts))
+	for _, am := range resolved.Spec.Artifacts {
+		src := strings.TrimSpace(am.Source)
+		if !filepath.IsAbs(src) {
+			src = filepath.Join(baseDir, src)
+		}
+		absSrc, aerr := filepath.Abs(src)
+		if aerr != nil {
+			_ = workspace.RemoveTree(slot.RootDir)
+			return nil, fmt.Errorf("cells: resolve artifact %q: %w", am.Name, aerr)
+		}
+		if _, serr := os.Stat(absSrc); serr != nil {
+			_ = workspace.RemoveTree(slot.RootDir)
+			return nil, fmt.Errorf("cells: artifact %q source %q: %w", am.Name, absSrc, serr)
+		}
+		target := strings.TrimSpace(am.Target)
+		if target == "" {
+			target = absSrc
+		}
+		artifacts = append(artifacts, resolvedArtifactMount{
+			Name:     am.Name,
+			HostPath: absSrc,
+			Target:   target,
+			ReadOnly: true,
+		})
+	}
+
 	return &Instance{
-		id:          slot.ID,
-		rt:          r,
-		backend:     backend,
-		caps:        caps,
-		resolved:    resolved,
-		slot:        slot,
-		baseDir:     baseDir,
-		baseTree:    baseTree,
-		usesOverlay: usesOverlay,
-		stamps:      stamps,
-		cacheMounts: mounts,
+		id:             slot.ID,
+		rt:             r,
+		backend:        backend,
+		caps:           caps,
+		resolved:       resolved,
+		slot:           slot,
+		baseDir:        baseDir,
+		baseTree:       baseTree,
+		usesOverlay:    usesOverlay,
+		stamps:         stamps,
+		cacheMounts:    mounts,
+		artifactMounts: artifacts,
 	}, nil
 }
 
 // Instance is a live disposable Cell workspace supporting Exec, Snapshot, Diff, Branch, ApplyPatch, and Destroy.
 type Instance struct {
-	id          string
-	rt          *Runtime
-	backend     Backend
-	caps        Capabilities
-	resolved    Resolved
-	slot        ZygoteSlot
-	baseDir     string
-	baseTree    string
-	usesOverlay bool
-	stamps      map[string]workspace.FileStamp
-	cacheMounts []resolvedCacheMount
+	id             string
+	rt             *Runtime
+	backend        Backend
+	caps           Capabilities
+	resolved       Resolved
+	slot           ZygoteSlot
+	baseDir        string
+	baseTree       string
+	usesOverlay    bool
+	stamps         map[string]workspace.FileStamp
+	cacheMounts    []resolvedCacheMount
+	artifactMounts []resolvedArtifactMount
 
 	mu        sync.Mutex
 	destroyed bool
@@ -783,9 +836,10 @@ func (i *Instance) Exec(ctx context.Context, cmd Command, streams Streams) (Exit
 		UpperDir:     i.slot.UpperDir,
 		MergedDir:    i.slot.MergedDir,
 		TempDir:      i.slot.TempDir,
-		RootFS:       i.resolved.RootFSPath,
-		CacheMounts:  i.cacheMounts,
-		Tier:         i.resolved.Spec.MinimumTier,
+		RootFS:         i.resolved.RootFSPath,
+		CacheMounts:    i.cacheMounts,
+		ArtifactMounts: i.artifactMounts,
+		Tier:           i.resolved.Spec.MinimumTier,
 		Network:      i.resolved.Spec.Network,
 		Limits:       i.resolved.Spec.Limits,
 		Command:      cmd,

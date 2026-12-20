@@ -52,7 +52,9 @@ type VZRunSpec struct {
 	TempDir      string
 	VsockSocket  string
 	VCPUs        int
+	CPUMillis    int64
 	MemoryMiB    int
+	MaxPIDs      int64
 	BootTimeout  time.Duration
 	NetworkMode  string
 	Command      Command
@@ -403,7 +405,9 @@ func (b *darwinVZBackend) Execute(ctx context.Context, req backendExecRequest) (
 		TempDir:      req.TempDir,
 		VsockSocket:  filepath.Join(vzRunDir, "vz-vsock.sock"),
 		VCPUs:        vcpus,
+		CPUMillis:    req.Limits.CPUMillis,
 		MemoryMiB:    memMiB,
+		MaxPIDs:      req.Limits.MaxPIDs,
 		BootTimeout:  cfg.BootTimeout,
 		NetworkMode:  strings.ToLower(strings.TrimSpace(req.Network.Mode)),
 		Command:      req.Command,
@@ -422,7 +426,9 @@ func marshalVZSpecJSON(spec VZRunSpec) ([]byte, error) {
 		TempDir       string         `json:"temp_dir,omitempty"`
 		VsockSocket   string         `json:"vsock_socket,omitempty"`
 		VCPUs         int            `json:"vcpus"`
+		CPUMillis     int64          `json:"cpu_millis,omitempty"`
 		MemoryMiB     int            `json:"memory_mib"`
+		MaxPIDs       int64          `json:"max_pids,omitempty"`
 		BootTimeoutMS int64          `json:"boot_timeout_ms,omitempty"`
 		NetworkMode   string         `json:"network_mode"`
 		Envelope      VZExecEnvelope `json:"envelope"`
@@ -434,7 +440,9 @@ func marshalVZSpecJSON(spec VZRunSpec) ([]byte, error) {
 		TempDir:       spec.TempDir,
 		VsockSocket:   spec.VsockSocket,
 		VCPUs:         spec.VCPUs,
+		CPUMillis:     spec.CPUMillis,
 		MemoryMiB:     spec.MemoryMiB,
+		MaxPIDs:       spec.MaxPIDs,
 		BootTimeoutMS: spec.BootTimeout.Milliseconds(),
 		NetworkMode:   spec.NetworkMode,
 		Envelope: VZExecEnvelope{

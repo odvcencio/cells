@@ -10,10 +10,11 @@ import (
 	"syscall"
 )
 
-// appendBaseChildDeletes appends Delete changes for every non-directory entry
-// under basePath (a directory in base) that has no counterpart in upperDir.
+// appendBaseChildDeletes appends Delete changes for every entry under basePath
+// (a directory in base) that has no counterpart in upperDir.
 // Used for opaque-dir deletions and directory -> file/symlink transitions.
 func appendBaseChildDeletes(baseDir, upperDir, basePath string, changes *[]Change, force bool) {
+	var deletes []Change
 	_ = filepath.WalkDir(basePath, func(bp string, bd fs.DirEntry, berr error) error {
 		if berr != nil || bp == basePath {
 			return berr
@@ -29,16 +30,13 @@ func appendBaseChildDeletes(baseDir, upperDir, basePath string, changes *[]Chang
 			}
 			return nil
 		}
-		if bd.IsDir() {
-			return nil
-		}
 		if !force {
 			if _, uerr := os.Lstat(filepath.Join(upperDir, filepath.FromSlash(brel))); uerr == nil {
 				return nil
 			}
 		}
 		beforeSum, beforeMode, _ := digestForPath(bp)
-		*changes = append(*changes, Change{
+		deletes = append(deletes, Change{
 			Path:       brel,
 			Before:     beforeSum,
 			BeforeMode: beforeMode,
@@ -46,6 +44,9 @@ func appendBaseChildDeletes(baseDir, upperDir, basePath string, changes *[]Chang
 		})
 		return nil
 	})
+	for i := len(deletes) - 1; i >= 0; i-- {
+		*changes = append(*changes, deletes[i])
+	}
 }
 
 // isNotExistOrNotDir reports that a base counterpart does not exist as an

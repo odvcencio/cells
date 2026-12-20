@@ -4,7 +4,9 @@ package cells
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +83,80 @@ func (execVMDriver) Run(ctx context.Context, spec VMRunSpec) (Exit, error) {
 	configureHostProcessGroup(cmd)
 
 	start := time.Now()
-	runErr := cmd.Run()
-	return exitFromRunErr(cmd, runErr, time.Since(start), ctx)
+	if err := cmd.Start(); err != nil {
+		return Exit{Code: 1, Reason: err.Error(), Duration: time.Since(start)}, err
+	}
+	vmDone := make(chan error, 1)
+	go func() { vmDone <- cmd.Wait() }()
+
+	if spec.VsockSocket == "" {
+		_ = cmd.Process.Kill()
+		<-vmDone
+		err := fmt.Errorf("cells: linux-kvm requires vsock socket to run guest command (fail closed)")
+		return Exit{Code: 1, Reason: err.Error(), Duration: time.Since(start)}, err
+	}
+
+	guestExit, guestErr := execOverVsock(ctx, spec, vmDone)
+	if guestErr != nil {
+		_ = cmd.Process.Kill()
+		<-vmDone
+		guestExit.Duration = time.Since(start)
+		return guestExit, guestErr
+	}
+	_ = cmd.Process.Kill()
+	<-vmDone
+	guestExit.Duration = time.Since(start)
+	return guestExit, nil
+}
+
+func execOverVsock(ctx context.Context, spec VMRunSpec, vmDone <-chan error) (Exit, error) {
+	timeout := spec.BootTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var conn net.Conn
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for conn == nil {
+		var derr error
+		conn, derr = (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(dialCtx, "unix", spec.VsockSocket)
+		if derr == nil {
+			break
+		}
+		select {
+		case vmErr := <-vmDone:
+			err := fmt.Errorf("cells: linux-kvm hypervisor exited before guest runner connected: %v", vmErr)
+			return Exit{Code: 1, Reason: err.Error()}, err
+		case <-dialCtx.Done():
+			err := fmt.Errorf("cells: linux-kvm guest runner did not respond on vsock %q: %w", spec.VsockSocket, dialCtx.Err())
+			return Exit{Code: 1, Reason: err.Error()}, err
+		case <-ticker.C:
+		}
+	}
+	defer conn.Close()
+
+	env := struct {
+		Argv      []string `json:"argv,omitempty"`
+		Command   string   `json:"command,omitempty"`
+		Dir       string   `json:"dir,omitempty"`
+		Env       []string `json:"env,omitempty"`
+		TimeoutMS int64    `json:"timeout_ms,omitempty"`
+	}{
+		Argv:      spec.Command.Argv,
+		Command:   spec.Command.Command,
+		Dir:       spec.Command.Dir,
+		Env:       spec.Env,
+		TimeoutMS: spec.Command.Timeout.Milliseconds(),
+	}
+	if err := json.NewEncoder(conn).Encode(env); err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, fmt.Errorf("cells: send guest command over vsock: %w", err)
+	}
+	var res Exit
+	if err := json.NewDecoder(conn).Decode(&res); err != nil {
+		return Exit{Code: 1, Reason: err.Error()}, fmt.Errorf("cells: read guest result over vsock: %w", err)
+	}
+	return res, nil
 }

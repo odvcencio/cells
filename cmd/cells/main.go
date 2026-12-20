@@ -294,7 +294,7 @@ func cmdPack(args []string, stdout io.Writer) error {
 func cmdMaterialize(args []string, stdout io.Writer) error {
 	if len(args) != 2 { return fmt.Errorf("usage: cells materialize <artifact.cell> <dest-dir>") }
 	if err := format.Materialize(args[0], args[1]); err != nil { return err }
-	fmt.Fprintf(stdout, "Materialized: %s\\n", args[1])
+	fmt.Fprintf(stdout, "Materialized: %s\n", args[1])
 	return nil
 }
 
@@ -308,7 +308,7 @@ func cmdStack(args []string, stdout io.Writer) error {
 	}
 	if len(pos) != 2 { return fmt.Errorf("usage: cells stack <base.cell> [--pack DELTA.cellpack]... <dest-dir>") }
 	digest, err := format.Stack(pos[0], packs, pos[1]); if err != nil { return err }
-	fmt.Fprintf(stdout, "Stacked: %s (digest=%s)\\n", pos[1], digest)
+	fmt.Fprintf(stdout, "Stacked: %s (digest=%s)\n", pos[1], digest)
 	return nil
 }
 

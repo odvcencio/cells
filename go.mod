@@ -2,13 +2,13 @@ module github.com/odvcencio/cells
 
 go 1.26.11
 
-require github.com/odvcencio/eusocia v0.5.1
+require github.com/odvcencio/eusocia v0.10.0
 
 require (
 	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
-	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e // indirect
+	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261206233540-b2a69f5a301a // indirect
 	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect

@@ -34,7 +34,10 @@ const (
 	landlockFSMakeSym    uint64 = 1 << 12
 	landlockFSRefer      uint64 = 1 << 13
 	landlockFSTruncate   uint64 = 1 << 14
-	landlockFSIOCTLDev    uint64 = 1 << 15
+	landlockFSIOCTLDev   uint64 = 1 << 15
+
+	landlockNetBindTCP    uint64 = 1 << 0
+	landlockNetConnectTCP uint64 = 1 << 1
 
 	landlockAllABIv1 uint64 = 0x1FFF
 )

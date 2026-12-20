@@ -102,8 +102,17 @@ type Limits struct {
 
 // NetworkPolicy controls outbound connectivity inside a Cell.
 type NetworkPolicy struct {
-	Mode      string   `json:"mode,omitempty"`
-	Allowlist []string `json:"allowlist,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
+	Allowlist     []string `json:"allowlist,omitempty"`
+	GatewaySocket string   `json:"gateway_socket,omitempty"`
+}
+
+// ArtifactMount exposes a host artifact inside a Cell.
+type ArtifactMount struct {
+	Name     string `json:"name"`
+	Source   string `json:"source"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only,omitempty"`
 }
 
 // CacheMount attaches a named build/package cache into a Cell.
@@ -131,7 +140,8 @@ type Spec struct {
 	Network     NetworkPolicy `json:"network,omitempty"`
 	Limits      Limits        `json:"limits,omitempty"`
 	Caches      []CacheMount  `json:"caches,omitempty"`
-	Secrets     []SecretRef   `json:"secrets,omitempty"`
+	Secrets     []SecretRef     `json:"secrets,omitempty"`
+	Artifacts   []ArtifactMount `json:"artifacts,omitempty"`
 }
 
 // Resolved holds a pinned toolchain and policy resolution produced by Resolve.
@@ -209,13 +219,21 @@ type backendExecRequest struct {
 	MergedDir    string
 	TempDir      string
 	RootFS       string
-	CacheMounts  []resolvedCacheMount
+	CacheMounts    []resolvedCacheMount
+	ArtifactMounts []resolvedArtifactMount
 	Tier         Tier
 	Network      NetworkPolicy
 	Limits       Limits
 	Command      Command
 	Streams      Streams
 	WorkspaceRel string
+}
+
+type resolvedArtifactMount struct {
+	Name     string
+	HostPath string
+	Target   string
+	ReadOnly bool
 }
 
 type resolvedCacheMount struct {

@@ -54,8 +54,9 @@ func toCellsSpec(spec eusocia.CellSpec) cells.Spec {
 		Workspace:   spec.Workspace,
 		MinimumTier: cells.Tier(spec.MinimumTier),
 		Network: cells.NetworkPolicy{
-			Mode:      spec.Network.Mode,
-			Allowlist: append([]string(nil), spec.Network.Allowlist...),
+			Mode:          spec.Network.Mode,
+			Allowlist:     append([]string(nil), spec.Network.Allowlist...),
+			GatewaySocket: spec.Network.GatewaySocket,
 		},
 		Limits: cells.Limits{
 			MemoryBytes: spec.Limits.MemoryBytes,
@@ -70,6 +71,14 @@ func toCellsSpec(spec eusocia.CellSpec) cells.Spec {
 			Target:    cm.Target,
 			Namespace: cm.Namespace,
 			Mode:      cells.CacheMode(cm.Mode),
+		})
+	}
+	for _, am := range spec.Artifacts {
+		cs.Artifacts = append(cs.Artifacts, cells.ArtifactMount{
+			Name:     am.Name,
+			Source:   am.Source,
+			Target:   am.Target,
+			ReadOnly: am.ReadOnly,
 		})
 	}
 	for _, sr := range spec.Secrets {
@@ -92,8 +101,9 @@ func toEusociaSpec(spec cells.Spec) eusocia.CellSpec {
 		Workspace:   spec.Workspace,
 		MinimumTier: eusocia.CellTier(spec.MinimumTier),
 		Network: eusocia.CellNetworkPolicy{
-			Mode:      spec.Network.Mode,
-			Allowlist: append([]string(nil), spec.Network.Allowlist...),
+			Mode:          spec.Network.Mode,
+			Allowlist:     append([]string(nil), spec.Network.Allowlist...),
+			GatewaySocket: spec.Network.GatewaySocket,
 		},
 		Limits: eusocia.CellLimits{
 			MemoryBytes: spec.Limits.MemoryBytes,
@@ -108,6 +118,14 @@ func toEusociaSpec(spec cells.Spec) eusocia.CellSpec {
 			Target:    cm.Target,
 			Namespace: cm.Namespace,
 			Mode:      eusocia.CellCacheMode(cm.Mode),
+		})
+	}
+	for _, am := range spec.Artifacts {
+		out.Artifacts = append(out.Artifacts, eusocia.CellArtifactMount{
+			Name:     am.Name,
+			Source:   am.Source,
+			Target:   am.Target,
+			ReadOnly: am.ReadOnly,
 		})
 	}
 	for _, sr := range spec.Secrets {
@@ -224,24 +242,36 @@ func (i *instanceAdapter) Destroy(ctx context.Context) error {
 	return i.inst.Destroy(ctx)
 }
 
+func (i *instanceAdapter) Branch(ctx context.Context) (eusocia.CellInstance, error) {
+	child, err := i.inst.Branch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &instanceAdapter{inst: child}, nil
+}
+
 func toEusCaps(c cells.Capabilities) eusocia.CellCapabilities {
 	return eusocia.CellCapabilities{
-		HostOS:           c.HostOS,
-		ExecutionOS:      c.ExecutionOS,
-		ExecutionArch:    c.ExecutionArch,
-		PrivateWorkspace: c.PrivateWorkspace,
-		CopyOnWrite:      c.CopyOnWrite,
-		ReadOnlyRoot:     c.ReadOnlyRoot,
-		ProcessIsolation: c.ProcessIsolation,
-		NetworkIsolation: c.NetworkIsolation,
-		Seccomp:          c.Seccomp,
-		Landlock:         c.Landlock,
-		MemoryLimit:      c.MemoryLimit,
-		CPUQuota:         c.CPUQuota,
-		PIDLimit:         c.PIDLimit,
-		GuestKernel:      c.GuestKernel,
-		DedicatedGuest:   c.DedicatedGuest,
-		Backend:          c.Backend,
-		MaxTier:          c.MaxTier,
+		HostOS:            c.HostOS,
+		ExecutionOS:       c.ExecutionOS,
+		ExecutionArch:     c.ExecutionArch,
+		PrivateWorkspace:  c.PrivateWorkspace,
+		CopyOnWrite:       c.CopyOnWrite,
+		ReadOnlyRoot:      c.ReadOnlyRoot,
+		ProcessIsolation:  c.ProcessIsolation,
+		NetworkIsolation:  c.NetworkIsolation,
+		Seccomp:           c.Seccomp,
+		Landlock:          c.Landlock,
+		MemoryLimit:       c.MemoryLimit,
+		CPUQuota:          c.CPUQuota,
+		PIDLimit:          c.PIDLimit,
+		GuestKernel:       c.GuestKernel,
+		DedicatedGuest:    c.DedicatedGuest,
+		Backend:           c.Backend,
+		MaxTier:           c.MaxTier,
+		TrustBoundary:     c.TrustBoundary,
+		MultiTenantSafe:   c.MultiTenantSafe,
+		Hypervisor:        c.Hypervisor,
+		UnavailableReason: c.UnavailableReason,
 	}
 }

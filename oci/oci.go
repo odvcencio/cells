@@ -42,6 +42,7 @@ type descriptor struct {
 type ociPlatform struct {
 	Architecture string `json:"architecture"`
 	OS           string `json:"os"`
+	Variant      string `json:"variant,omitempty"`
 }
 
 type ociIndex struct {
@@ -166,11 +167,34 @@ func ImportLayoutForPlatform(layoutDir, outCellPath, targetOS, targetArch string
 	}
 
 	selected := -1
+	var targetVariant string
+	if parts := strings.Split(targetArch, "/"); len(parts) == 2 {
+		targetArch, targetVariant = parts[0], parts[1]
+	}
+	var matching []int
 	for i, desc := range idx.Manifests {
 		if desc.Platform != nil && desc.Platform.OS == targetOS && desc.Platform.Architecture == targetArch {
-			selected = i
-			break
+			if targetVariant != "" {
+				if desc.Platform.Variant == targetVariant {
+					selected = i
+					break
+				}
+				continue
+			}
+			matching = append(matching, i)
 		}
+	}
+	if selected < 0 && len(matching) > 0 {
+		if len(matching) > 1 {
+			variants := make(map[string]bool)
+			for _, mi := range matching {
+				variants[idx.Manifests[mi].Platform.Variant] = true
+			}
+			if len(variants) > 1 {
+				return nil, fmt.Errorf("oci: ambiguous manifests for platform %s/%s (multiple variants)", targetOS, targetArch)
+			}
+		}
+		selected = matching[0]
 	}
 	if selected < 0 {
 		if len(idx.Manifests) == 1 && idx.Manifests[0].Platform == nil {

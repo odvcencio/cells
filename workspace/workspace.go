@@ -140,17 +140,17 @@ func TreeDigest(root string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("workspace: %s is not a directory", root)
 	}
-	var paths []string
+	h := sha256.New()
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if p == root {
-			return nil
-		}
 		rel, rerr := filepath.Rel(root, p)
 		if rerr != nil {
 			return rerr
+		}
+		if rel == "." {
+			return nil
 		}
 		rel = filepath.ToSlash(rel)
 		if shouldIgnoreRel(rel) {
@@ -159,37 +159,30 @@ func TreeDigest(root string) (string, error) {
 			}
 			return nil
 		}
-		paths = append(paths, rel)
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	sort.Strings(paths)
-
-	h := sha256.New()
-	for _, rel := range paths {
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		linfo, lerr := os.Lstat(full)
+		linfo, lerr := os.Lstat(p)
 		if lerr != nil {
-			return "", fmt.Errorf("workspace: lstat %s: %w", rel, lerr)
+			return fmt.Errorf("workspace: lstat %s: %w", rel, lerr)
 		}
 		switch {
 		case linfo.Mode()&os.ModeSymlink != 0:
-			t, rerr := os.Readlink(full)
+			t, rerr := os.Readlink(p)
 			if rerr != nil {
-				return "", fmt.Errorf("workspace: readlink %s: %w", rel, rerr)
+				return fmt.Errorf("workspace: readlink %s: %w", rel, rerr)
 			}
 			fmt.Fprintf(h, "L|%s|%s\n", rel, t)
 		case linfo.IsDir():
 			fmt.Fprintf(h, "D|%s|%o\n", rel, linfo.Mode().Perm())
 		case linfo.Mode().IsRegular():
-			d, herr := FileSHA256(full)
+			d, herr := FileSHA256(p)
 			if herr != nil {
-				return "", fmt.Errorf("workspace: hash %s: %w", rel, herr)
+				return fmt.Errorf("workspace: hash %s: %w", rel, herr)
 			}
 			fmt.Fprintf(h, "F|%s|%o|%s\n", rel, linfo.Mode().Perm(), d)
 		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -586,8 +579,11 @@ func ApplyPatch(targetDir string, patch Patch, sourceDir string) error {
 				return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)
 			}
 			if info.IsDir() {
-				if err := os.RemoveAll(dst); err != nil {
-					return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)
+				if err := os.Remove(dst); err != nil {
+					entries, readErr := os.ReadDir(dst)
+					if readErr != nil || len(entries) == 0 {
+						return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)
+					}
 				}
 			} else if err := os.Remove(dst); err != nil {
 				return fmt.Errorf("workspace: delete %s: %w", cleanRel, err)

@@ -749,6 +749,14 @@ func Stack(basePath string, packPaths []string, destDir string) (string, error) 
 	if cleanDest == string(filepath.Separator) || cleanDest == "." {
 		return "", fmt.Errorf("format: Stack destDir %q is unsafe", destDir)
 	}
+	if absBase, berr := filepath.Abs(basePath); berr == nil {
+		if absDest, derr := filepath.Abs(cleanDest); derr == nil {
+			baseDir := filepath.Dir(absBase)
+			if rel, rerr := filepath.Rel(baseDir, absDest); rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && absDest == absBase {
+				return "", fmt.Errorf("format: Stack destDir %q collides with base artifact %q", destDir, basePath)
+			}
+		}
+	}
 	baseArt, err := Verify(basePath, VerifyOptions{})
 	if err != nil {
 		return "", err
