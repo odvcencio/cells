@@ -117,16 +117,30 @@ func (r *Runtime) ensureInit() error {
 		r.workDir = absWD
 
 		if strings.TrimSpace(r.stateDir) == "" {
-			r.stateDir = filepath.Join(r.workDir, ".cells", "state")
+			if envDir := strings.TrimSpace(os.Getenv("CELLS_STATE_DIR")); envDir != "" {
+				r.stateDir = envDir
+			} else {
+				r.stateDir, _ = defaultRuntimeDirs(r.workDir)
+			}
 		}
 		if strings.TrimSpace(r.cacheDir) == "" {
-			r.cacheDir = filepath.Join(r.workDir, ".cells", "cache")
+			if envDir := strings.TrimSpace(os.Getenv("CELLS_CACHE_DIR")); envDir != "" {
+				r.cacheDir = envDir
+			} else {
+				_, r.cacheDir = defaultRuntimeDirs(r.workDir)
+			}
 		}
 		for _, dir := range []string{r.stateDir, r.cacheDir, filepath.Join(r.cacheDir, "rootfs"), filepath.Join(r.cacheDir, "mounts")} {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				r.initErr = fmt.Errorf("cells: create dir %s: %w", dir, err)
 				return
 			}
+		}
+		if resolved, err := filepath.EvalSymlinks(r.stateDir); err == nil {
+			r.stateDir = resolved
+		}
+		if resolved, err := filepath.EvalSymlinks(r.cacheDir); err == nil {
+			r.cacheDir = resolved
 		}
 
 		r.allBack = availablePlatformBackends(r.vmConfig, r.vzConfig)
@@ -397,7 +411,7 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 	}
 
 	wsRoot := r.resolveWorkspacePath(spec.Workspace)
-	if wsRoot != "" {
+	if wsRoot != "" && !spec.SkipTreeDigest {
 		if rootTree, derr := workspace.TreeDigest(wsRoot); derr == nil {
 			resolved.RootTree = rootTree
 		}
@@ -457,7 +471,7 @@ func (r *Runtime) Instantiate(ctx context.Context, resolved Resolved, workspaceT
 	if baseTree == "" {
 		baseTree = resolved.RootTree
 	}
-	if baseTree == "" {
+	if baseTree == "" && !resolved.Spec.SkipTreeDigest {
 		if td, derr := workspace.TreeDigest(baseDir); derr == nil {
 			baseTree = td
 		}
@@ -996,6 +1010,48 @@ func materializeAtomic(targetDir string, fn func(stage string) error) error {
 		return err
 	}
 	return nil
+}
+
+func defaultRuntimeDirs(workDir string) (stateDir, cacheDir string) {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	wsKey := strings.TrimPrefix(sha256String(workDir), "sha256:")[:16]
+	stateDir = filepath.Join(base, "cells", "state", wsKey)
+	cacheDir = filepath.Join(base, "cells", "cache", wsKey)
+	if isPathWithin(stateDir, workDir) {
+		stateDir = filepath.Join(os.TempDir(), "cells-state-"+wsKey)
+	}
+	if isPathWithin(cacheDir, workDir) {
+		cacheDir = filepath.Join(os.TempDir(), "cells-cache-"+wsKey)
+	}
+	return stateDir, cacheDir
+}
+
+func isPathWithin(candidate, root string) bool {
+	if candidate == "" || root == "" {
+		return false
+	}
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return false
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(absCand)); err == nil {
+		absCand = filepath.Join(resolved, filepath.Base(absCand))
+	}
+	rel, err := filepath.Rel(absRoot, absCand)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func sha256String(s string) string {

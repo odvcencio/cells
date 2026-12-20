@@ -4,6 +4,7 @@ package cells
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/odvcencio/cells/workspace"
 )
@@ -53,8 +55,13 @@ type linuxInitConfig struct {
 	WorkspaceRel string               `json:"workspace_rel,omitempty"`
 	CacheMounts    []resolvedCacheMount    `json:"cache_mounts,omitempty"`
 	ArtifactMounts []resolvedArtifactMount `json:"artifact_mounts,omitempty"`
-	GatewaySocket  string                  `json:"gateway_socket,omitempty"`
-	Limits         Limits                  `json:"limits,omitempty"`
+	GatewaySocket    string                  `json:"gateway_socket,omitempty"`
+	NetworkIsolate   bool                    `json:"network_isolate,omitempty"`
+	GoModCacheLower  string                  `json:"gomod_cache_lower,omitempty"`
+	GoModCacheUpper  string                  `json:"gomod_cache_upper,omitempty"`
+	GoModCacheWork   string                  `json:"gomod_cache_work,omitempty"`
+	GoModCacheMerged string                  `json:"gomod_cache_merged,omitempty"`
+	Limits           Limits                  `json:"limits,omitempty"`
 	Argv           []string                `json:"argv"`
 	Env          []string             `json:"env"`
 	NoNewPrivs   bool                 `json:"no_new_privs"`
@@ -217,6 +224,7 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		return Exit{Code: 1, Reason: "requested tier exceeds backend max tier"}, fmt.Errorf("cells: TierHardened-or-above requested but backend max tier is %d (fail closed)", caps.MaxTier)
 	}
 	var landlockABI int
+	var gomodLower, gomodUpper, gomodWork, gomodMerged string
 	if req.Tier >= TierHardened {
 		if caps.LandlockABI < 1 {
 			return Exit{Code: 1, Reason: "landlock unavailable for TierHardened"}, fmt.Errorf("cells: TierHardened requested but Landlock ABI %d unavailable (fail closed)", caps.LandlockABI)
@@ -226,6 +234,17 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 			goCacheDir := filepath.Join(req.TempDir, "gocache")
 			_ = os.MkdirAll(goCacheDir, 0o755)
 			env = setEnvValue(env, "GOCACHE", goCacheDir)
+		}
+		if req.RootFS == "" && !hasCacheMountName(req.CacheMounts, "gomodcache") && req.InstanceDir != "" {
+			if lower := resolveHostGoModCache(env); lower != "" {
+				u := filepath.Join(req.InstanceDir, "gomod-upper")
+				w := filepath.Join(req.InstanceDir, fmt.Sprintf("gomod-work-%d", b.workSeq.Add(1)))
+				m := filepath.Join(req.InstanceDir, "gomod-merged")
+				if os.MkdirAll(u, 0o755) == nil && os.MkdirAll(w, 0o755) == nil && os.MkdirAll(m, 0o755) == nil {
+					defer workspace.RemoveTree(w)
+					gomodLower, gomodUpper, gomodWork, gomodMerged = lower, u, w, m
+				}
+			}
 		}
 	}
 	networkMode := strings.ToLower(strings.TrimSpace(req.Network.Mode))
@@ -256,8 +275,13 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		WorkspaceRel:   req.WorkspaceRel,
 		CacheMounts:    req.CacheMounts,
 		ArtifactMounts: req.ArtifactMounts,
-		GatewaySocket:  strings.TrimSpace(req.Network.GatewaySocket),
-		Limits:         req.Limits,
+		GatewaySocket:    strings.TrimSpace(req.Network.GatewaySocket),
+		NetworkIsolate:   networkMode != "host",
+		GoModCacheLower:  gomodLower,
+		GoModCacheUpper:  gomodUpper,
+		GoModCacheWork:   gomodWork,
+		GoModCacheMerged: gomodMerged,
+		Limits:           req.Limits,
 		Argv:           argv,
 		Env:            env,
 		NoNewPrivs:     true,
@@ -320,6 +344,12 @@ func runLinuxCellInit() int {
 	_ = os.Unsetenv(envInitConfig)
 
 	_ = syscall.Sethostname([]byte("cell"))
+	if cfg.NetworkIsolate {
+		if err := bringUpLoopback(); err != nil {
+			fmt.Fprintf(os.Stderr, "cells-init: loopback up: %v\n", err)
+			return 125
+		}
+	}
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		fmt.Fprintf(os.Stderr, "cells-init: make mounts private: %v\n", err)
 		return 125
@@ -448,6 +478,14 @@ func runLinuxCellInit() int {
 		}
 	}
 
+	if cfg.RootFS == "" && cfg.GoModCacheLower != "" && cfg.GoModCacheMerged != "" {
+		if err := mountOverlay(cfg.GoModCacheLower, cfg.GoModCacheUpper, cfg.GoModCacheWork, cfg.GoModCacheMerged); err == nil {
+			cfg.Env = setEnvValue(cfg.Env, "GOMODCACHE", cfg.GoModCacheMerged)
+		} else {
+			cfg.GoModCacheMerged = ""
+		}
+	}
+
 	if err := os.Chdir(workDir); err != nil {
 		fmt.Fprintf(os.Stderr, "cells-init: chdir %s: %v\n", workDir, err)
 		return 125
@@ -537,6 +575,11 @@ func linuxLandlockPaths(cfg linuxInitConfig) (roPaths, rwPaths []string) {
 	}
 	if cfg.TempDir != "" {
 		if clean, ok := safeLandlockRWPath(cfg.TempDir); ok {
+			rwPaths = append(rwPaths, clean)
+		}
+	}
+	if cfg.GoModCacheMerged != "" {
+		if clean, ok := safeLandlockRWPath(cfg.GoModCacheMerged); ok {
 			rwPaths = append(rwPaths, clean)
 		}
 	}
@@ -662,6 +705,55 @@ func hasCacheMountName(mounts []resolvedCacheMount, name string) bool {
 		}
 	}
 	return false
+}
+
+func bringUpLoopback() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+
+	// struct ifreq: ifr_name[16] followed by ifr_flags (int16) at offset 16.
+	var ifr [40]byte
+	copy(ifr[:], "lo")
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		return errno
+	}
+	flags := binary.NativeEndian.Uint16(ifr[16:18]) | syscall.IFF_UP | syscall.IFF_RUNNING
+	binary.NativeEndian.PutUint16(ifr[16:18], flags)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func resolveHostGoModCache(env []string) string {
+	dir := strings.TrimSpace(envLookup(env, "GOMODCACHE"))
+	if dir == "" {
+		if gopath := strings.TrimSpace(envLookup(env, "GOPATH")); gopath != "" {
+			if first := filepath.SplitList(gopath); len(first) > 0 && strings.TrimSpace(first[0]) != "" {
+				dir = filepath.Join(strings.TrimSpace(first[0]), "pkg", "mod")
+			}
+		}
+	}
+	if dir == "" {
+		if home := strings.TrimSpace(envLookup(env, "HOME")); home != "" {
+			dir = filepath.Join(home, "go", "pkg", "mod")
+		}
+	}
+	if dir == "" {
+		return ""
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(resolved)
 }
 
 func mountOverlay(lower, upper, work, merged string) error {

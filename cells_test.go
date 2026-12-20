@@ -550,3 +550,92 @@ func TestRuntimeTier2RoutingAndHonestFailClosed(t *testing.T) {
 		t.Fatalf("TierWorkspace unexpectedly routed to linux-kvm: %+v", localRes)
 	}
 }
+
+func TestDefaultStateAndCacheOutsideWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	cacheBase := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheBase)
+	t.Setenv("CELLS_STATE_DIR", "")
+	t.Setenv("CELLS_CACHE_DIR", "")
+
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := New(WithWorkDir(ws))
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	defer rt.Close()
+
+	if _, err := os.Stat(filepath.Join(ws, ".cells")); !os.IsNotExist(err) {
+		t.Fatalf("expected no %s/.cells directory, stat err=%v", ws, err)
+	}
+
+	res, err := rt.Resolve(context.Background(), Spec{MinimumTier: TierWorkspace, Network: NetworkPolicy{Mode: "none"}})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	inst, err := rt.Instantiate(context.Background(), res, "")
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Destroy(context.Background())
+
+	var outBuf, errBuf bytes.Buffer
+	exit, err := inst.Exec(context.Background(), Command{
+		Command: `printf 'TMP=%s\n' "$TMPDIR"; find . -name '.cells'`,
+	}, Streams{Stdout: &outBuf, Stderr: &errBuf})
+	if err != nil || exit.Code != 0 {
+		t.Fatalf("Exec failed: code=%d err=%v stderr=%s", exit.Code, err, errBuf.String())
+	}
+	out := outBuf.String()
+	if strings.Contains(out, ".cells") && strings.Contains(out, ws) {
+		t.Fatalf("TMPDIR or workspace leaked .cells inside %s: %q", ws, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.HasPrefix(line, "TMP=") {
+			tmpVal := strings.TrimPrefix(line, "TMP=")
+			if isPathWithin(tmpVal, ws) {
+				t.Fatalf("TMPDIR %q is inside workspace %q", tmpVal, ws)
+			}
+		} else if strings.Contains(line, ".cells") {
+			t.Fatalf("find . inside cell saw .cells entry: %q", line)
+		}
+	}
+}
+
+func TestSkipTreeDigestSkipsHash(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := New(WithWorkDir(ws), WithStateDir(filepath.Join(t.TempDir(), "state")), WithCacheDir(filepath.Join(t.TempDir(), "cache")))
+	if err != nil {
+		t.Fatalf("New runtime: %v", err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Resolve(context.Background(), Spec{
+		MinimumTier:    TierWorkspace,
+		Network:        NetworkPolicy{Mode: "none"},
+		SkipTreeDigest: true,
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if res.RootTree != "" {
+		t.Fatalf("expected empty RootTree when SkipTreeDigest=true, got %q", res.RootTree)
+	}
+	inst, err := rt.Instantiate(context.Background(), res, "")
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	defer inst.Destroy(context.Background())
+
+	var outBuf, errBuf bytes.Buffer
+	exit, err := inst.Exec(context.Background(), Command{Command: "cat a.txt"}, Streams{Stdout: &outBuf, Stderr: &errBuf})
+	if err != nil || exit.Code != 0 || outBuf.String() != "payload" {
+		t.Fatalf("Exec failed: code=%d err=%v out=%q err=%q", exit.Code, err, outBuf.String(), errBuf.String())
+	}
+}

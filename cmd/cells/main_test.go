@@ -96,6 +96,14 @@ func TestCLITrailingValueFlags(t *testing.T) {
 		{"pack abi", []string{"pack", "--abi"}, "requires a value"},
 		{"verify base", []string{"verify", "--base"}, "requires a value"},
 		{"run dir", []string{"run", "--dir"}, "requires a value"},
+		{"run state-dir", []string{"run", "--state-dir"}, "requires a value"},
+		{"run cache-dir", []string{"run", "--cache-dir"}, "requires a value"},
+		{"doctor state-dir", []string{"doctor", "--state-dir"}, "requires a value"},
+		{"doctor cache-dir", []string{"doctor", "--cache-dir"}, "requires a value"},
+		{"backends state-dir", []string{"backends", "--state-dir"}, "requires a value"},
+		{"backends cache-dir", []string{"backends", "--cache-dir"}, "requires a value"},
+		{"bench state-dir", []string{"bench", "--state-dir"}, "requires a value"},
+		{"bench cache-dir", []string{"bench", "--cache-dir"}, "requires a value"},
 		{"run backend", []string{"run", "--backend"}, "requires a value"},
 		{"run image", []string{"run", "--image"}, "requires a value"},
 		{"run network", []string{"run", "--network"}, "requires a value"},
@@ -301,5 +309,20 @@ func TestCLIPackBaseABIWhiteoutMaterializeAndStack(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(stackDir, "new.txt")); err != nil || string(got) != "new" {
 		t.Fatalf("stacked new.txt = %q, err=%v", string(got), err)
+	}
+}
+
+func TestCLIRunCreatesNoDotCellsInWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	cacheBase := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheBase)
+	t.Setenv("CELLS_STATE_DIR", "")
+	t.Setenv("CELLS_CACHE_DIR", "")
+	var out, errB bytes.Buffer
+	if code := run([]string{"run", "--dir", ws, "--", "echo ok"}, &out, &errB); code != 0 {
+		t.Fatalf("run failed: code=%d stderr=%s", code, errB.String())
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".cells")); !os.IsNotExist(err) {
+		t.Fatalf("run created .cells inside workspace %q (stat err=%v)", ws, err)
 	}
 }

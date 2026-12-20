@@ -132,16 +132,17 @@ type SecretRef struct {
 
 // Spec describes a requested Cell execution environment.
 type Spec struct {
-	Image       string        `json:"image,omitempty"`
-	Toolchain   string        `json:"toolchain,omitempty"`
-	Platform    string        `json:"platform,omitempty"`
-	Workspace   string        `json:"workspace,omitempty"`
-	MinimumTier Tier          `json:"minimum_tier"`
-	Network     NetworkPolicy `json:"network,omitempty"`
-	Limits      Limits        `json:"limits,omitempty"`
-	Caches      []CacheMount  `json:"caches,omitempty"`
-	Secrets     []SecretRef     `json:"secrets,omitempty"`
-	Artifacts   []ArtifactMount `json:"artifacts,omitempty"`
+	Image          string          `json:"image,omitempty"`
+	Toolchain      string          `json:"toolchain,omitempty"`
+	Platform       string          `json:"platform,omitempty"`
+	Workspace      string          `json:"workspace,omitempty"`
+	MinimumTier    Tier            `json:"minimum_tier"`
+	Network        NetworkPolicy   `json:"network,omitempty"`
+	Limits         Limits          `json:"limits,omitempty"`
+	Caches         []CacheMount    `json:"caches,omitempty"`
+	Secrets        []SecretRef     `json:"secrets,omitempty"`
+	Artifacts      []ArtifactMount `json:"artifacts,omitempty"`
+	SkipTreeDigest bool            `json:"skip_tree_digest,omitempty"`
 }
 
 // Resolved holds a pinned toolchain and policy resolution produced by Resolve.

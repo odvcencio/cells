@@ -96,8 +96,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: cells <command> [options]
 
 Commands:
-  doctor [--dir DIR] [--backend NAME] [--json]
-  backends [--dir DIR] [--json]
+  doctor [--dir DIR] [--state-dir DIR] [--cache-dir DIR] [--backend NAME] [--json]
+  backends [--dir DIR] [--state-dir DIR] [--cache-dir DIR] [--json]
   pack [--name NAME] [--kind cell|cellpack] [--profile edge|dev|ci] [--goos OS] [--goarch ARCH] [--abi ABI] [--base-abi HASH] [--whiteout PATH] [--compress] [--hugepage] [--allow-over-budget] <src-dir> <out.cell>
   materialize <artifact.cell> <dest-dir>
   stack <base.cell> [--pack DELTA.cellpack]... <dest-dir>
@@ -105,13 +105,13 @@ Commands:
   verify [--base BASE.cell] [--json] <artifact.cell>
   oci export <in.cell> <layout-dir>
   oci import <layout-dir> <out.cell>
-  run [--dir DIR] [--backend NAME] [--image CELL] [--tier 0|1|2] [--multi-tenant] [--network none|host] [--json] -- <command...>
-  bench [--dir DIR] [--backend NAME] [--tier 0|1|2] [--iterations N] [--parallel N] [--compare] [--json]
+  run [--dir DIR] [--state-dir DIR] [--cache-dir DIR] [--backend NAME] [--image CELL] [--tier 0|1|2] [--multi-tenant] [--network none|host] [--json] -- <command...>
+  bench [--dir DIR] [--state-dir DIR] [--cache-dir DIR] [--backend NAME] [--tier 0|1|2] [--iterations N] [--parallel N] [--compare] [--json]
 `)
 }
 
 func cmdDoctor(args []string, stdout io.Writer) error {
-	var dir, backend string
+	var dir, stateDir, cacheDir, backend string
 	asJSON := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -123,6 +123,18 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 				return err
 			}
 			dir = v
+		case "--state-dir":
+			v, err := nextArg(args, &i, "--state-dir")
+			if err != nil {
+				return err
+			}
+			stateDir = v
+		case "--cache-dir":
+			v, err := nextArg(args, &i, "--cache-dir")
+			if err != nil {
+				return err
+			}
+			cacheDir = v
 		case "--backend":
 			v, err := nextArg(args, &i, "--backend")
 			if err != nil {
@@ -136,6 +148,12 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 	var opts []cells.Option
 	if dir != "" {
 		opts = append(opts, cells.WithWorkDir(dir))
+	}
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
 	}
 	if backend != "" {
 		opts = append(opts, cells.WithBackend(backend))
@@ -167,7 +185,7 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 }
 
 func cmdBackends(args []string, stdout io.Writer) error {
-	var dir string
+	var dir, stateDir, cacheDir string
 	asJSON := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -179,6 +197,18 @@ func cmdBackends(args []string, stdout io.Writer) error {
 				return err
 			}
 			dir = v
+		case "--state-dir":
+			v, err := nextArg(args, &i, "--state-dir")
+			if err != nil {
+				return err
+			}
+			stateDir = v
+		case "--cache-dir":
+			v, err := nextArg(args, &i, "--cache-dir")
+			if err != nil {
+				return err
+			}
+			cacheDir = v
 		default:
 			return fmt.Errorf("unexpected flag %q", args[i])
 		}
@@ -186,6 +216,12 @@ func cmdBackends(args []string, stdout io.Writer) error {
 	var opts []cells.Option
 	if dir != "" {
 		opts = append(opts, cells.WithWorkDir(dir))
+	}
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
 	}
 	rt, err := cells.New(opts...)
 	if err != nil {
@@ -416,7 +452,7 @@ func cmdOCI(args []string, stdout io.Writer) error {
 }
 
 func cmdRun(args []string, stdout, stderr io.Writer) error {
-	var dir, backend, image string
+	var dir, stateDir, cacheDir, backend, image string
 	tier := cells.TierWorkspace
 	tierExplicit := false
 	multiTenant := false
@@ -435,6 +471,18 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 				return err
 			}
 			dir = v
+		case "--state-dir":
+			v, err := nextArg(args, &i, "--state-dir")
+			if err != nil {
+				return err
+			}
+			stateDir = v
+		case "--cache-dir":
+			v, err := nextArg(args, &i, "--cache-dir")
+			if err != nil {
+				return err
+			}
+			cacheDir = v
 		case "--backend":
 			v, err := nextArg(args, &i, "--backend")
 			if err != nil {
@@ -502,6 +550,12 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	}
 	var opts []cells.Option
 	opts = append(opts, cells.WithWorkDir(absDir))
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
+	}
 	if backend != "" {
 		opts = append(opts, cells.WithBackend(backend))
 	}
@@ -512,10 +566,11 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	defer rt.Close()
 
 	res, err := rt.Resolve(context.Background(), cells.Spec{
-		Image:       image,
-		Workspace:   absDir,
-		MinimumTier: tier,
-		Network:     cells.NetworkPolicy{Mode: network},
+		Image:          image,
+		Workspace:      absDir,
+		MinimumTier:    tier,
+		Network:        cells.NetworkPolicy{Mode: network},
+		SkipTreeDigest: !asJSON,
 	})
 	if err != nil {
 		return err
@@ -538,8 +593,10 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		stdoutW, stderrW = &outBuf, &errBuf
 	}
 	exit, execErr := inst.Exec(context.Background(), c, cells.Streams{Stdout: stdoutW, Stderr: stderrW})
-	patch, diffErr := inst.Diff(context.Background(), "")
+	var patch cells.Patch
+	var diffErr error
 	if asJSON {
+		patch, diffErr = inst.Diff(context.Background(), "")
 		if err := writeJSON(stdout, struct {
 			Exit   cells.Exit  `json:"exit"`
 			Patch  cells.Patch `json:"patch"`
@@ -562,7 +619,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdBench(args []string, stdout io.Writer) error {
-	var dir, backend string
+	var dir, stateDir, cacheDir, backend string
 	tier := cells.TierHardened
 	tierExplicit := false
 	iters := 5
@@ -577,6 +634,18 @@ func cmdBench(args []string, stdout io.Writer) error {
 				return err
 			}
 			dir = v
+		case "--state-dir":
+			v, err := nextArg(args, &i, "--state-dir")
+			if err != nil {
+				return err
+			}
+			stateDir = v
+		case "--cache-dir":
+			v, err := nextArg(args, &i, "--cache-dir")
+			if err != nil {
+				return err
+			}
+			cacheDir = v
 		case "--backend":
 			v, err := nextArg(args, &i, "--backend")
 			if err != nil {
@@ -626,14 +695,14 @@ func cmdBench(args []string, stdout io.Writer) error {
 		dir = "."
 	}
 	if !tierExplicit {
-		if capsProbe, err := probeCapsForDir(dir, backend); err == nil && uint8(tier) > capsProbe.MaxTier {
+		if capsProbe, err := probeCapsForDir(dir, stateDir, cacheDir, backend); err == nil && uint8(tier) > capsProbe.MaxTier {
 			tier = cells.Tier(capsProbe.MaxTier)
 		}
 	}
 	if compare {
-		return cmdBenchCompare(dir, backend, iters, parallelN, asJSON, stdout)
+		return cmdBenchCompare(dir, stateDir, cacheDir, backend, iters, parallelN, asJSON, stdout)
 	}
-	rep, err := runSingleBackendBench(dir, backend, tier, iters, parallelN)
+	rep, err := runSingleBackendBench(dir, stateDir, cacheDir, backend, tier, iters, parallelN)
 	if err != nil {
 		return err
 	}
@@ -656,8 +725,14 @@ type benchBackendReport struct {
 	ParallelWallMS float64 `json:"parallel_wall_ms"`
 }
 
-func probeCapsForDir(dir, backend string) (cells.Capabilities, error) {
+func probeCapsForDir(dir, stateDir, cacheDir, backend string) (cells.Capabilities, error) {
 	opts := []cells.Option{cells.WithWorkDir(dir)}
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
+	}
 	if backend != "" {
 		opts = append(opts, cells.WithBackend(backend))
 	}
@@ -669,9 +744,15 @@ func probeCapsForDir(dir, backend string) (cells.Capabilities, error) {
 	return rt.Probe(context.Background())
 }
 
-func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallelN int) (benchBackendReport, error) {
+func runSingleBackendBench(dir, stateDir, cacheDir, backend string, tier cells.Tier, iters, parallelN int) (benchBackendReport, error) {
 	var opts []cells.Option
 	opts = append(opts, cells.WithWorkDir(dir), cells.WithZygoteWarmup(iters+parallelN))
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
+	}
 	if backend != "" {
 		opts = append(opts, cells.WithBackend(backend))
 	}
@@ -774,7 +855,7 @@ func runSingleBackendBench(dir, backend string, tier cells.Tier, iters, parallel
 	}, nil
 }
 
-func cmdBenchCompare(dir, forcedBackend string, iters, parallelN int, asJSON bool, stdout io.Writer) error {
+func cmdBenchCompare(dir, stateDir, cacheDir, forcedBackend string, iters, parallelN int, asJSON bool, stdout io.Writer) error {
 	benchWS, err := os.MkdirTemp("", "cells-bench-ws-*")
 	if err != nil {
 		return err
@@ -784,7 +865,14 @@ func cmdBenchCompare(dir, forcedBackend string, iters, parallelN int, asJSON boo
 		_ = os.WriteFile(filepath.Join(benchWS, fmt.Sprintf("f%d.txt", i)), []byte("cells-compare-sample\n"), 0o644)
 	}
 
-	rt, err := cells.New(cells.WithWorkDir(dir))
+	opts := []cells.Option{cells.WithWorkDir(dir)}
+	if stateDir != "" {
+		opts = append(opts, cells.WithStateDir(stateDir))
+	}
+	if cacheDir != "" {
+		opts = append(opts, cells.WithCacheDir(cacheDir))
+	}
+	rt, err := cells.New(opts...)
 	if err != nil {
 		return err
 	}
@@ -799,7 +887,7 @@ func cmdBenchCompare(dir, forcedBackend string, iters, parallelN int, asJSON boo
 		if forcedBackend != "" && !strings.EqualFold(c.Backend, forcedBackend) {
 			continue
 		}
-		rep, rerr := runSingleBackendBench(benchWS, c.Backend, cells.Tier(c.MaxTier), iters, parallelN)
+		rep, rerr := runSingleBackendBench(benchWS, stateDir, cacheDir, c.Backend, cells.Tier(c.MaxTier), iters, parallelN)
 		if rerr != nil {
 			continue
 		}
