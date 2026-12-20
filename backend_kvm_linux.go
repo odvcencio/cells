@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -66,6 +67,12 @@ func (execVMDriver) Run(ctx context.Context, spec VMRunSpec) (Exit, error) {
 	case "cloud-hypervisor":
 		var err error
 		args, err = BuildCloudHypervisorArgs(spec)
+		if err != nil {
+			return Exit{Code: 1, Reason: err.Error()}, err
+		}
+	case "qemu":
+		var err error
+		args, err = BuildQEMUArgs(spec)
 		if err != nil {
 			return Exit{Code: 1, Reason: err.Error()}, err
 		}
@@ -138,25 +145,33 @@ func execOverVsock(ctx context.Context, spec VMRunSpec, vmDone <-chan error) (Ex
 	}
 	defer conn.Close()
 
-	env := struct {
-		Argv      []string `json:"argv,omitempty"`
-		Command   string   `json:"command,omitempty"`
-		Dir       string   `json:"dir,omitempty"`
-		Env       []string `json:"env,omitempty"`
-		TimeoutMS int64    `json:"timeout_ms,omitempty"`
-	}{
-		Argv:      spec.Command.Argv,
-		Command:   spec.Command.Command,
-		Dir:       spec.Command.Dir,
-		Env:       spec.Env,
-		TimeoutMS: spec.Command.Timeout.Milliseconds(),
+	env := VMExecEnvelope{
+		Argv:         spec.Command.Argv,
+		Command:      spec.Command.Command,
+		Dir:          spec.Command.Dir,
+		Env:          spec.Env,
+		TimeoutMS:    spec.Command.Timeout.Milliseconds(),
+		WorkspaceTag: "workspace",
+		NetworkMode:  spec.NetworkMode,
 	}
 	if err := json.NewEncoder(conn).Encode(env); err != nil {
 		return Exit{Code: 1, Reason: err.Error()}, fmt.Errorf("cells: send guest command over vsock: %w", err)
 	}
-	var res Exit
+	var res VMExecResult
 	if err := json.NewDecoder(conn).Decode(&res); err != nil {
 		return Exit{Code: 1, Reason: err.Error()}, fmt.Errorf("cells: read guest result over vsock: %w", err)
 	}
-	return res, nil
+	if spec.Streams.Stdout != nil && res.Stdout != "" {
+		_, _ = io.WriteString(spec.Streams.Stdout, res.Stdout)
+	}
+	if spec.Streams.Stderr != nil && res.Stderr != "" {
+		_, _ = io.WriteString(spec.Streams.Stderr, res.Stderr)
+	}
+	return Exit{
+		Code:       res.ExitCode,
+		Signal:     res.Signal,
+		Reason:     res.Reason,
+		Duration:   time.Duration(res.DurationMS) * time.Millisecond,
+		PeakMemory: res.PeakMemory,
+	}, nil
 }

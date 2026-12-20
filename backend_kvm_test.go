@@ -83,6 +83,78 @@ func TestBuildHypervisorConfigsOmitNetworkWhenNone(t *testing.T) {
 	}
 }
 
+func TestBuildQEMUArgsNetworkAndWorkspace(t *testing.T) {
+	spec := VMRunSpec{
+		KernelPath:   "/boot/vmlinux",
+		RootFSPath:   "/images/rootfs.ext4",
+		VsockSocket:  "/tmp/rpc.sock",
+		WorkspaceDir: "/tmp/ws",
+		VCPUs:        2,
+		MemoryMiB:    1024,
+		NetworkMode:  "none",
+	}
+	args, err := BuildQEMUArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildQEMUArgs(none): %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-enable-kvm",
+		"-nic none",
+		"virtserialport,chardev=cells_rpc,name=cells.rpc",
+		"virtio-9p-pci,fsdev=ws,mount_tag=workspace",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("QEMU args missing %q: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "-netdev user") {
+		t.Fatalf("network=none must omit user netdev: %s", joined)
+	}
+
+	spec.NetworkMode = "gateway"
+	gwArgs, err := BuildQEMUArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildQEMUArgs(gateway): %v", err)
+	}
+	if !strings.Contains(strings.Join(gwArgs, " "), "-nic none") {
+		t.Fatalf("network=gateway must keep -nic none: %v", gwArgs)
+	}
+
+	spec.NetworkMode = "host"
+	hostArgs, err := BuildQEMUArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildQEMUArgs(host): %v", err)
+	}
+	if !strings.Contains(strings.Join(hostArgs, " "), "-netdev user,id=net0") {
+		t.Fatalf("network=host must attach user netdev: %v", hostArgs)
+	}
+}
+
+func TestLinuxKVMBackendAutoDetectsQEMU(t *testing.T) {
+	statOK := func(string) error { return nil }
+	b := NewKVMBackendForTest(
+		VMConfig{Hypervisor: "auto", KernelPath: "/boot/vmlinux", RootFSPath: "/img/rootfs.ext4"},
+		"linux",
+		func() bool { return true },
+		func(name string) (string, error) {
+			if strings.HasPrefix(name, "qemu-system-") {
+				return "/usr/bin/" + name, nil
+			}
+			return "", os.ErrNotExist
+		},
+		statOK,
+		nil,
+	)
+	caps, err := b.Probe(context.Background())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if caps.Hypervisor != "qemu" || !caps.MultiTenantSafe || caps.MaxTier != uint8(TierDedicatedVM) {
+		t.Fatalf("unexpected QEMU caps: %+v", caps)
+	}
+}
+
 func TestLinuxKVMBackendProbeAndFailClosed(t *testing.T) {
 	tmp := t.TempDir()
 	kernel := filepath.Join(tmp, "vmlinux")

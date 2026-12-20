@@ -134,7 +134,7 @@ func BuildFirecrackerConfig(spec VMRunSpec) (map[string]any, error) {
 		memMiB = defaultVMMemoryMiB
 	}
 	netMode := strings.ToLower(strings.TrimSpace(spec.NetworkMode))
-	if netMode != "" && netMode != "none" && netMode != "host" {
+	if netMode != "" && netMode != "none" && netMode != "gateway" && netMode != "host" {
 		return nil, fmt.Errorf("cells: firecracker unsupported network mode %q", spec.NetworkMode)
 	}
 
@@ -184,7 +184,7 @@ func BuildCloudHypervisorArgs(spec VMRunSpec) ([]string, error) {
 		memMiB = defaultVMMemoryMiB
 	}
 	netMode := strings.ToLower(strings.TrimSpace(spec.NetworkMode))
-	if netMode != "" && netMode != "none" && netMode != "host" {
+	if netMode != "" && netMode != "none" && netMode != "gateway" && netMode != "host" {
 		return nil, fmt.Errorf("cells: cloud-hypervisor unsupported network mode %q", spec.NetworkMode)
 	}
 
@@ -203,6 +203,68 @@ func BuildCloudHypervisorArgs(spec VMRunSpec) ([]string, error) {
 	}
 	if netMode == "host" {
 		args = append(args, "--net", "tap=")
+	}
+	return args, nil
+}
+
+func qemuBinaryForArch() string {
+	if runtime.GOARCH == "arm64" {
+		return "qemu-system-aarch64"
+	}
+	return "qemu-system-x86_64"
+}
+
+// BuildQEMUArgs constructs QEMU/KVM CLI arguments for a hardware-isolated guest.
+// Network interfaces are omitted (-nic none) unless spec.NetworkMode == "host".
+func BuildQEMUArgs(spec VMRunSpec) ([]string, error) {
+	if strings.TrimSpace(spec.KernelPath) == "" {
+		return nil, fmt.Errorf("cells: qemu kernel_path is required")
+	}
+	if strings.TrimSpace(spec.RootFSPath) == "" {
+		return nil, fmt.Errorf("cells: qemu rootfs_path is required")
+	}
+	vcpus := spec.VCPUs
+	if vcpus <= 0 {
+		vcpus = defaultVMVCPUs
+	}
+	memMiB := spec.MemoryMiB
+	if memMiB <= 0 {
+		memMiB = defaultVMMemoryMiB
+	}
+	netMode := strings.ToLower(strings.TrimSpace(spec.NetworkMode))
+	if netMode != "" && netMode != "none" && netMode != "gateway" && netMode != "host" {
+		return nil, fmt.Errorf("cells: qemu unsupported network mode %q", spec.NetworkMode)
+	}
+
+	args := []string{
+		"-enable-kvm",
+		"-cpu", "host",
+		"-m", strconv.Itoa(memMiB),
+		"-smp", strconv.Itoa(vcpus),
+		"-nographic",
+		"-no-reboot",
+		"-nodefaults",
+		"-kernel", spec.KernelPath,
+		"-append", "console=ttyS0 root=/dev/vda ro panic=1",
+		"-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,readonly=on", spec.RootFSPath),
+	}
+	if strings.TrimSpace(spec.VsockSocket) != "" {
+		args = append(args,
+			"-device", "virtio-serial-pci",
+			"-chardev", fmt.Sprintf("socket,id=cells_rpc,path=%s,server=on,wait=off", spec.VsockSocket),
+			"-device", "virtserialport,chardev=cells_rpc,name=cells.rpc",
+		)
+	}
+	if strings.TrimSpace(spec.WorkspaceDir) != "" {
+		args = append(args,
+			"-fsdev", fmt.Sprintf("local,id=ws,path=%s,security_model=none", spec.WorkspaceDir),
+			"-device", "virtio-9p-pci,fsdev=ws,mount_tag=workspace",
+		)
+	}
+	if netMode == "host" {
+		args = append(args, "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0")
+	} else {
+		args = append(args, "-nic", "none")
 	}
 	return args, nil
 }
@@ -305,26 +367,37 @@ func (b *linuxKVMBackend) resolveHypervisorBinary(cfg VMConfig) (string, string,
 		}
 		hv := cfg.Hypervisor
 		if hv == "" || hv == "auto" {
-			if strings.Contains(strings.ToLower(filepath.Base(cfg.BinaryPath)), "firecracker") {
+			base := strings.ToLower(filepath.Base(cfg.BinaryPath))
+			switch {
+			case strings.Contains(base, "firecracker"):
 				hv = "firecracker"
-			} else {
+			case strings.Contains(base, "qemu"):
+				hv = "qemu"
+			default:
 				hv = "cloud-hypervisor"
 			}
 		}
 		return hv, cfg.BinaryPath, nil
 	}
 
-	candidates := []string{"cloud-hypervisor", "firecracker"}
+	qemuBin := qemuBinaryForArch()
+	candidates := []string{"cloud-hypervisor", "firecracker", qemuBin}
 	switch cfg.Hypervisor {
 	case "", "auto":
 	case "firecracker", "cloud-hypervisor":
 		candidates = []string{cfg.Hypervisor}
+	case "qemu":
+		candidates = []string{qemuBin}
 	default:
-		return "", "", fmt.Errorf("unsupported hypervisor %q (want auto, cloud-hypervisor, or firecracker)", cfg.Hypervisor)
+		return "", "", fmt.Errorf("unsupported hypervisor %q (want auto, cloud-hypervisor, firecracker, or qemu)", cfg.Hypervisor)
 	}
 	for _, name := range candidates {
 		if bin, err := lookPath(name); err == nil && bin != "" {
-			return name, bin, nil
+			hv := name
+			if strings.HasPrefix(name, "qemu-system-") {
+				hv = "qemu"
+			}
+			return hv, bin, nil
 		}
 	}
 	return "", "", fmt.Errorf("no hypervisor binary (%s) found in PATH", strings.Join(candidates, ", "))
