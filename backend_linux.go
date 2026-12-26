@@ -19,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/odvcencio/cells/dataplane"
 	"github.com/odvcencio/cells/workspace"
 )
 
@@ -73,6 +74,43 @@ type linuxNSBackend struct {
 	caps      Capabilities
 	probeErr  error
 	workSeq   atomic.Uint64
+
+	zyMu   sync.Mutex
+	zy     *dataplane.Zygote
+	closed bool
+}
+
+func (b *linuxNSBackend) Close() error {
+	b.zyMu.Lock()
+	b.closed = true
+	zy := b.zy
+	b.zy = nil
+	b.zyMu.Unlock()
+	if zy != nil {
+		return zy.Close()
+	}
+	return nil
+}
+
+func (b *linuxNSBackend) acquireZygote(zygoteBin string) (*dataplane.Zygote, error) {
+	b.zyMu.Lock()
+	defer b.zyMu.Unlock()
+	if b.closed {
+		return nil, fmt.Errorf("cells: linux-ns backend is closed")
+	}
+	if b.zy != nil && b.zy.Alive() {
+		return b.zy, nil
+	}
+	if b.zy != nil {
+		_ = b.zy.Close()
+		b.zy = nil
+	}
+	z, err := dataplane.StartZygote(zygoteBin)
+	if err != nil {
+		return nil, err
+	}
+	b.zy = z
+	return z, nil
 }
 
 func (b *linuxNSBackend) Name() string { return "linux-ns" }
@@ -286,6 +324,9 @@ func (b *linuxNSBackend) Execute(ctx context.Context, req backendExecRequest) (E
 		Env:            env,
 		NoNewPrivs:     true,
 		LandlockABI:    landlockABI,
+	}
+	if exit, handled, derr := b.tryExecuteDataplane(ctx, cfg, req.Streams); handled {
+		return exit, derr
 	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
@@ -756,12 +797,142 @@ func resolveHostGoModCache(env []string) string {
 	return filepath.Clean(resolved)
 }
 
+func (b *linuxNSBackend) tryExecuteDataplane(ctx context.Context, cfg linuxInitConfig, streams Streams) (Exit, bool, error) {
+	// RootFS cache bind-mounts use Go's ensurePathInsideRootFS mount loop; fall back cleanly.
+	if cfg.RootFS != "" && len(cfg.CacheMounts) > 0 {
+		return Exit{}, false, nil
+	}
+	bins, ok := dataplane.EnsureBinaries()
+	if !ok {
+		return Exit{}, false, nil
+	}
+
+	var extraRO, extraRW []string
+	if cfg.RootFS == "" {
+		for _, cm := range cfg.CacheMounts {
+			if cm.Mode == CacheReadOnly {
+				if cm.HostDir != "" {
+					extraRO = append(extraRO, cm.HostDir)
+				}
+				continue
+			}
+			if clean, ok := safeLandlockRWPath(cm.HostDir); ok {
+				extraRW = append(extraRW, clean)
+			}
+		}
+		for _, am := range cfg.ArtifactMounts {
+			if am.HostPath != "" {
+				extraRO = append(extraRO, am.HostPath)
+			}
+		}
+		if cfg.GatewaySocket != "" {
+			if clean, ok := safeLandlockRWPath(cfg.GatewaySocket); ok {
+				extraRW = append(extraRW, clean)
+			}
+		}
+	}
+
+	dpReq := dataplane.ExecRequest{
+		NetworkIsolate:   cfg.NetworkIsolate,
+		NoNewPrivs:       cfg.NoNewPrivs,
+		LandlockABI:      cfg.LandlockABI,
+		LimitMemoryBytes: cfg.Limits.MemoryBytes,
+		LimitCPUMillis:   cfg.Limits.CPUMillis,
+		LimitMaxPIDs:     cfg.Limits.MaxPIDs,
+		BaseDir:          cfg.BaseDir,
+		UpperDir:         cfg.UpperDir,
+		WorkDir:          cfg.WorkDir,
+		MergedDir:        cfg.MergedDir,
+		TempDir:          cfg.TempDir,
+		InstanceDir:      cfg.InstanceDir,
+		RootFS:           cfg.RootFS,
+		RootWorkDir:      cfg.RootWorkDir,
+		WorkspaceRel:     cfg.WorkspaceRel,
+		GoModCacheLower:  cfg.GoModCacheLower,
+		GoModCacheUpper:  cfg.GoModCacheUpper,
+		GoModCacheWork:   cfg.GoModCacheWork,
+		GoModCacheMerged: cfg.GoModCacheMerged,
+		Argv:             cfg.Argv,
+		Env:              cfg.Env,
+		ExtraRO:          extraRO,
+		ExtraRW:          extraRW,
+	}
+
+	start := time.Now()
+	var (
+		resp dataplane.ExecResponse
+		err  error
+	)
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("CELLS_DATAPLANE_MODE")), "shim") {
+		resp, err = dataplane.RunShim(ctx, bins.Shim, dpReq, streams.Stdin, streams.Stdout, streams.Stderr)
+	} else {
+		zy, zerr := b.acquireZygote(bins.Zygote)
+		if zerr != nil {
+			return Exit{}, false, nil
+		}
+		resp, err = zy.Exec(ctx, dpReq, streams.Stdin, streams.Stdout, streams.Stderr)
+	}
+	if errors.Is(err, dataplane.ErrUnsupportedFallback) {
+		return Exit{}, false, nil
+	}
+	dur := time.Since(start)
+
+	if err != nil {
+		if ctx.Err() != nil {
+			out := Exit{
+				Code:       resp.ExitCode,
+				Duration:   dur,
+				CPUTime:    resp.CPUTime,
+				PeakMemory: resp.PeakRSSBytes,
+				Reason:     ctx.Err().Error(),
+			}
+			if out.Code == 0 {
+				out.Code = -1
+			}
+			if resp.TermSignal != 0 {
+				out.Signal = syscall.Signal(resp.TermSignal).String()
+			}
+			return out, true, ctx.Err()
+		}
+		// Transport failure before execution: fall back seamlessly to Go self-reexec.
+		return Exit{}, false, nil
+	}
+
+	out := Exit{
+		Code:       resp.ExitCode,
+		Duration:   dur,
+		CPUTime:    resp.CPUTime,
+		PeakMemory: resp.PeakRSSBytes,
+	}
+	if resp.TermSignal != 0 {
+		out.Signal = syscall.Signal(resp.TermSignal).String()
+	}
+	if out.Code != 0 {
+		out.Reason = fmt.Sprintf("exit status %d", out.Code)
+	}
+	return out, true, nil
+}
+
+func escapeOverlayPath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p) + 4)
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\\' || c == ':' || c == ',' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func mountOverlay(lower, upper, work, merged string) error {
-	opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	lo, up, wk := escapeOverlayPath(lower), escapeOverlayPath(upper), escapeOverlayPath(work)
+	opts := fmt.Sprintf("userxattr,lowerdir=%s,upperdir=%s,workdir=%s", lo, up, wk)
 	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err == nil {
 		return nil
 	}
-	optsNoXattr := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work)
+	optsNoXattr := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lo, up, wk)
 	return syscall.Mount("overlay", merged, "overlay", 0, optsNoXattr)
 }
 

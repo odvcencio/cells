@@ -51,6 +51,15 @@ cells run --dir ./repo --multi-tenant -- "go test ./..."
 cells bench --dir ./repo --iterations 5
 ```
 
+## What's New in `v0.5.0`
+
+All new packages stay `CGO_ENABLED=0` across `linux`, `darwin`, and `windows`, embed pure C23 sources compiled on demand when `ftlc` is present (resolved via `$FTLC`, `PATH`, `~/.ftlc/bin/ftlc`, or `~/.local/bin/ftlc`), and fall back cleanly when `ftlc` is absent or `CELLS_DATAPLANE_OFF=1`.
+
+- **`dataplane/` — Zero-Alloc C23 `ftlc` Data Plane**: Optional Linux x86-64 accelerator embedding `cells-zygote`, `cells-shim`, `cells-cellmount`, and `cells-guest-init` (`dataplane/c23/`), verified with `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --facts` (`0 / 66` heap-allocating functions, `59.9 KiB` combined static ELFs vs `13.55 MiB` Go self-reexec binaries). `linux-ns` and `ZygotePool` automatically route spawns over an ephemeral `PR_SET_PDEATHSIG(SIGKILL)`-bound `AF_UNIX` `SOCK_SEQPACKET` zygote with 3-fd `SCM_RIGHTS` stdio and `CELL_FLAG_CANCEL_REQ` cancellation (`6.34 ms` Tier-1 spawn `p50`, `716 cells/s` 8-way parallel burst, `1.22 MiB` child RSS + `36 KiB` zygote RSS; `58.6 µs` zero-copy 32 MiB `CELLBIN\x01` `mmap` attach with `0 B` unpacked disk writes).
+- **`cap9p/` — Plan 9 `9P2000.L` Synthetic Capability Server & Zero-Copy `CELLBIN\x01` `mmap` VFS**: `CGO_ENABLED=0` Go `9P2000.L` wire client plus zero-alloc C23 `cap9p` / `cellbin_mmap` daemons serving `/ctl`, `/clock` (freeze/advance), `/env`, `/net/allowlist` (egress policy matching `gateway.go`), and `/pkg/*` (vectored zero-copy `writev` directly from page-aligned `CELLBIN\x01` `mmap` pages, `36.35 KiB` server state, bidirectional wire parity with `format.Verify`).
+- **`seccomp/` — 52-Instruction cBPF Syscall Capability Filter**: Pure-Go and C23 `seccomp(SECCOMP_SET_MODE_FILTER | TSYNC)` builder with 52/52 exact instruction-level bytecode parity, blocking 20 dangerous, post-pivot, and raw-network syscalls (`EPERM`/`ENOSYS`) in a confined child while allowing `AF_UNIX`, `getpid`, and `clock_gettime` (`0 / 52` heap allocations).
+- **`overlayfs` Colon-Path Lowerdir Fix**: Fixes `runtime.go` rootfs cache directory naming (`sha256-<hex>` instead of `sha256:<hex>`) and adds `escapeOverlayPath` (`\:`, `\,`, `\\`) in both Go and C23 `mount_overlay` so sealed `.cell` `pivot_root` mounts and workspaces containing `:` work reliably (`runtime_rootfs_colon_test.go`).
+
 ## Eusocia Integration
 
 `github.com/odvcencio/cells/eusociacell` implements `eusocia.CellRuntime` (`github.com/odvcencio/eusocia`) so `.eus` pipelines and Buckley swarms execute `cell` nodes directly on the host without Docker or external container daemons.

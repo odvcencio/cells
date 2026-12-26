@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/odvcencio/cells/dataplane"
 	"github.com/odvcencio/cells/workspace"
 )
 
@@ -75,8 +76,12 @@ func (p *ZygotePool) Acquire() (ZygoteSlot, error) {
 	return slot, nil
 }
 
-// Warmup pre-populates up to maxWarm staging slots on disk.
+// Warmup pre-populates up to maxWarm staging slots on disk and warms the native
+// C23 data-plane binaries when available on the host.
 func (p *ZygotePool) Warmup(n int) error {
+	if n > 0 {
+		_, _ = dataplane.EnsureBinaries()
+	}
 	if n > p.maxWarm {
 		n = p.maxWarm
 	}
@@ -95,6 +100,12 @@ func (p *ZygotePool) Warmup(n int) error {
 		p.mu.Unlock()
 	}
 	return nil
+}
+
+// DataplaneActive reports whether the freestanding C23 `ftlc` data plane is
+// active for rapid namespace instantiation on this host.
+func (p *ZygotePool) DataplaneActive() bool {
+	return dataplane.Supported()
 }
 
 // Close removes all unused pre-warmed slots.

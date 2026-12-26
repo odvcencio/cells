@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -173,7 +174,7 @@ func (r *Runtime) ensureInit() error {
 	return r.initErr
 }
 
-// Close releases pre-warmed unused staging directories.
+// Close releases pre-warmed unused staging directories and any ephemeral backend helpers.
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
@@ -181,11 +182,22 @@ func (r *Runtime) Close() error {
 	r.closeMu.Lock()
 	r.closed = true
 	zygote := r.zygote
+	backs := r.allBack
 	r.closeMu.Unlock()
-	if zygote == nil {
-		return nil
+	var firstErr error
+	if zygote != nil {
+		if err := zygote.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return zygote.Close()
+	for _, b := range backs {
+		if c, ok := b.(io.Closer); ok {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // Probe returns the active backend's verified host Capabilities.
@@ -358,7 +370,7 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 			return Resolved{}, fmt.Errorf("cells: import oci image %q: %w", img, ierr)
 		}
 		resolved.ImageDigest = art.Header.MerkleRootHex()
-		rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
+		rootfsDir := filepath.Join(r.cacheDir, "rootfs", rootfsCacheDirName(resolved.ImageDigest))
 		if _, serr := os.Stat(rootfsDir); os.IsNotExist(serr) {
 			if merr := materializeAtomic(rootfsDir, func(stage string) error {
 				return format.Materialize(outCell, stage)
@@ -385,7 +397,7 @@ func (r *Runtime) Resolve(ctx context.Context, spec Spec) (Resolved, error) {
 		}
 		if len(parts) == 1 {
 			resolved.ImageDigest = art.Header.MerkleRootHex()
-			rootfsDir := filepath.Join(r.cacheDir, "rootfs", resolved.ImageDigest[:24])
+			rootfsDir := filepath.Join(r.cacheDir, "rootfs", rootfsCacheDirName(resolved.ImageDigest))
 			r.resolveMu.Lock()
 			if _, serr := os.Stat(rootfsDir); os.IsNotExist(serr) {
 				if merr := materializeAtomic(rootfsDir, func(stage string) error {
@@ -1057,6 +1069,16 @@ func isPathWithin(candidate, root string) bool {
 func sha256String(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// rootfsCacheDirName derives a colon-free directory name from a MerkleRootHex
+// digest ("sha256:<hex>") so Linux overlayfs lowerdir= options never split on ':'.
+func rootfsCacheDirName(digest string) string {
+	hexPart := strings.TrimPrefix(strings.TrimSpace(digest), "sha256:")
+	if len(hexPart) > 24 {
+		hexPart = hexPart[:24]
+	}
+	return "sha256-" + safeSeg(hexPart)
 }
 
 func safeSeg(s string) string {
