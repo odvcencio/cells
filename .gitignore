@@ -1,4 +1,5 @@
 .cells/
+dist/
 *.cell
 *.cellpack
 *.tmp

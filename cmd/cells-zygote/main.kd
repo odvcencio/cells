@@ -28,6 +28,11 @@ const (
     ERR_AGAIN: i32 = 11
     ERR_INVAL: i32 = 22
     ERR_NOSYS: i32 = 38
+
+    POLLIN: u16 = 1
+    POLLERR: u16 = 8
+    POLLHUP: u16 = 16
+    POLLNVAL: u16 = 32
 )
 
 struct ZygoteSlot {
@@ -43,8 +48,13 @@ var g_resp_buf: [64]u8
 var g_req: wire.CellExecReq
 var g_resp: wire.CellExecResp
 var g_argv: [32]str
+var g_envp: [32]str
 var g_slots: [64]ZygoteSlot
 var g_active_count: usize
+var g_poll_fds: [1]i32
+var g_poll_ev: [1]u16
+var g_poll_out: [1]u16
+var g_stdin_eof: bool
 
 // Returns bytes read, or 0 on clean EOF at frame boundary.
 func readFrameOrEOF(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
@@ -112,9 +122,13 @@ func allowPathRW(rules: i32, path: str, handled: usize) uses /proc:exec {
 
 func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
     let net_isolate = (req.flags & wire.CELL_FLAG_NETWORK_ISOLATE) != 0u32
-    let sr = proc.cell_spaces(net_isolate)
-    if sr.err != 0 {
-        return (wire.STEP_SETGROUPS, sr.err)
+    let skip_userns = (req.flags & wire.CELL_FLAG_SKIP_USERNS) != 0u32
+    if !skip_userns {
+        let allow_host_net = !net_isolate
+        let sr = proc.cell_spaces(allow_host_net)
+        if sr.err != 0 {
+            return (wire.STEP_SETGROUPS, sr.err)
+        }
     }
 
     let base_dir = wire.ReqStr(req, req.base_dir_off)
@@ -163,8 +177,18 @@ func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
         allowPathRO(rules, "/etc")
         allowPathRO(rules, "/proc")
         allowPathRO(rules, "/dev")
+        allowPathRW(rules, "/dev/null", handled)
+        allowPathRO(rules, g_argv[0])
         allowPathRW(rules, merged_dir, handled)
         allowPathRW(rules, wire.ReqStr(req, req.temp_dir_off), handled)
+        let ro_count = if (req.extra_ro_count as usize) < 8 { req.extra_ro_count as usize } else { 8 }
+        for i in 0..ro_count {
+            allowPathRO(rules, wire.ReqStr(req, req.extra_ro_off[i]))
+        }
+        let rw_count = if (req.extra_rw_count as usize) < 8 { req.extra_rw_count as usize } else { 8 }
+        for i in 0..rw_count {
+            allowPathRW(rules, wire.ReqStr(req, req.extra_rw_off[i]), handled)
+        }
         let cr = proc.cell_confine(rules)
         if cr.err != 0 {
             return (wire.STEP_LANDLOCK, cr.err)
@@ -244,22 +268,66 @@ func handleCancel(req_id: u64) uses /fs:rw, /clock:ro, /proc:exec, /proc/fork:ct
     let _ = sendResp(req_id, 125, 0, wire.STEP_OK, ERR_NOENT, 0u64)
 }
 
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+@budget(threads = 1)
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /net:rw {
     if os.argc() >= 2 && os.argv(1) == "--check" {
         println("CELLS_ZYGOTE_OK")
         return 0
     }
 
     g_active_count = 0
-    while true {
+    g_stdin_eof = false
+    g_poll_fds[0] = 0i32
+    g_poll_ev[0] = POLLIN
+    g_poll_out[0] = 0u16
+    var idle_spins: usize = 0
+
+    while !g_stdin_eof || g_active_count > 0 {
+        let before = g_active_count
         reapCompleted()
+        if g_active_count != before {
+            idle_spins = 0
+        }
+        if g_stdin_eof {
+            if g_active_count == 0 {
+                break
+            }
+            clock.sleep_ms(1)
+            continue
+        }
+
+        var poll_ms: u32 = 50u32
+        if g_active_count > 0 {
+            if idle_spins < 200 {
+                poll_ms = 0u32
+                idle_spins += 1
+            } else {
+                poll_ms = 1u32
+            }
+        }
+        g_poll_out[0] = 0u16
+        let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], poll_ms)
+        if pr.err != 0 || pr.val == 0 {
+            continue
+        }
+        let rev = g_poll_out[0]
+        if (rev & POLLIN) == 0u16 {
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0u16 {
+                g_stdin_eof = true
+            }
+            continue
+        }
+        idle_spins = 0
+
         let nres = readFrameOrEOF(0, g_req_buf[..])
         if nres.err != 0 {
             eprintln("cells-zygote: read failed (errno {})", nres.err)
-            break
+            g_stdin_eof = true
+            continue
         }
         if nres.val == 0 {
-            break
+            g_stdin_eof = true
+            continue
         }
 
         let dr = wire.DecodeReq(g_req_buf[..], &mut g_req)
@@ -285,6 +353,19 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             let _ = sendResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
             continue
         }
+        let envc = g_req.envc as usize
+        if envc > wire.CELL_MAX_ENVS {
+            let _ = sendResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
+            continue
+        }
+        for i in 0..envc {
+            g_envp[i] = wire.ReqStr(&g_req, g_req.envp_off[i])
+        }
+        let cwd = wire.ReqStr(&g_req, g_req.merged_dir_off)
+        var out_path: str = ""
+        if (g_req.flags & wire.CELL_FLAG_STDOUT_FILE) != 0u32 {
+            out_path = wire.ReqStr(&g_req, g_req.workspace_rel_off)
+        }
 
         var slot_opt = findFreeSlot()
         while slot_opt.is_none() {
@@ -307,8 +388,29 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             if step != wire.STEP_OK {
                 return 200 + (step & 31)
             }
-            let _ = proc.exec(g_argv[0], g_argv[1..argc])
-            return 200 + (wire.STEP_EXECVE & 31)
+            var eff_out: str = "/dev/null"
+            if out_path.len > 0 { eff_out = out_path }
+            let sp = proc.start(g_argv[0], g_argv[1..argc], g_envp[0..envc], cwd, "/dev/null", eff_out, eff_out)
+            if sp.err != 0 || sp.val <= 0 {
+                return 200 + (wire.STEP_EXECVE & 31)
+            }
+            let gpid = sp.val
+            var gcode: i32 = 125
+            var gspin: usize = 0
+            while true {
+                let gw = proc.wait_nb(gpid, &mut gcode)
+                if gw.err != 0 {
+                    return 200 + (wire.STEP_EXECVE & 31)
+                }
+                if gw.val {
+                    return gcode
+                }
+                if gspin < 2000 {
+                    gspin += 1
+                } else {
+                    clock.sleep_ms(1)
+                }
+            }
         }
 
         g_slots[slot_idx] = ZygoteSlot.{
@@ -318,12 +420,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             start_ns: t0,
         }
         g_active_count += 1
-        while g_slots[slot_idx].active {
-            reapCompleted()
-            if g_slots[slot_idx].active {
-                clock.sleep_ms(1)
-            }
-        }
+        continue
     }
 
     while g_active_count > 0 {

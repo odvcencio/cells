@@ -1,6 +1,7 @@
 pkg tests
 
 import cells.runtime
+import cells.wire
 
 func runCmd(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -> i32 uses /proc:exec {
     *out_len = 0
@@ -137,4 +138,251 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
             assert(runCmd(bins[i], chk_args[..], out[..], &mut n) == 0, "dataplane --check must exit 0")
         }
     }
+}
+
+func readExactPipe(fd: i32, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.read_fd(fd, dst[got..dst.len])
+        if r.err != 0 || r.val == 0 { return false }
+        got += r.val
+    }
+    return true
+}
+
+func writeExactPipe(fd: i32, src: []u8) -> bool uses /fs:rw {
+    var sent: usize = 0
+    while sent < src.len {
+        let w = fs.write_fd(fd, src[sent..src.len])
+        if w.err != 0 || w.val == 0 { return false }
+        sent += w.val
+    }
+    return true
+}
+
+func readSmallFile(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0 }
+    defer fs.close(fd)
+    return fs.pread(fd, 0u64, dst) ?? 0usize
+}
+
+test "cells_shim_and_warm_zygote_cellreq1_live" {
+    let shim = "dist/cells-shim"
+    let zygote = "dist/cells-zygote"
+    if !fs.exists(shim) || !fs.exists(zygote) {
+        return
+    }
+    let tmp_dir = "/tmp/cells_dp_test"
+    let out_path = "/tmp/cells_dp_test/out.txt"
+    let _ = fs.mkdir_all(tmp_dir)
+    fs.unlink(out_path)
+
+    // 1. cells-shim one-shot with envp, cwd, Landlock, seccomp, stdout file.
+    var req: wire.CellExecReq
+    wire.ReqInit(&mut req, 100u64)
+    req.flags = wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_STDOUT_FILE
+    req.landlock_abi = -1
+    req.merged_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+    req.temp_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+    req.workspace_rel_off = wire.ReqIntern(&mut req, out_path)
+    req.argc = 3u16
+    req.argv_off[0] = wire.ReqIntern(&mut req, "/bin/sh")
+    req.argv_off[1] = wire.ReqIntern(&mut req, "-c")
+    req.argv_off[2] = wire.ReqIntern(&mut req, "echo SHIM_ENV=$TEST_K && pwd")
+    req.envc = 1u16
+    req.envp_off[0] = wire.ReqIntern(&mut req, "TEST_K=ok123")
+
+    var rbuf: [3840]u8
+    var resp_buf: [64]u8
+    var resp_len: usize = 0
+    wire.EncodeReq(&req, rbuf[..])?
+    var empty_args: [0]str
+    let src = proc.run(shim, empty_args[..], rbuf[..], resp_buf[..], &mut resp_len, 15000)?
+    assert(src == 0, "cells-shim must exit 0")
+    assert(resp_len == wire.CELL_RESP_SIZE, "cells-shim must return exact 64-byte CELLRSP1")
+    let sresp = wire.DecodeResp(resp_buf[0..resp_len])?
+    assert(sresp.req_id == 100u64 && sresp.exit_code == 0 && sresp.init_step == 0, "cells-shim child must succeed")
+    var fbuf: [4096]u8
+    let fn_len = readSmallFile(out_path, fbuf[..])
+    let sout = fbuf[0..fn_len].as_str()
+    assert(str.contains(sout, "SHIM_ENV=ok123"), "cells-shim must pass envp")
+    assert(str.contains(sout, tmp_dir), "cells-shim must set cwd")
+
+    // 2. Persistent warm cells-zygote handling 5 sequential CELLREQ1 frames on one pipe.
+    var z_in: i32 = -1
+    var z_out: i32 = -1
+    var empty_env: [0]str
+    let zpid = proc.start_pipes(zygote, empty_args[..], empty_env[..], "", &mut z_in, &mut z_out)?
+    for i in 0..5 {
+        fs.unlink(out_path)
+        wire.ReqInit(&mut req, (200 + i) as u64)
+        var flags = wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_STDOUT_FILE
+        if i == 2 {
+            flags = flags | wire.CELL_FLAG_NETWORK_ISOLATE
+        }
+        req.flags = flags
+        req.landlock_abi = -1
+        req.merged_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+        req.temp_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+        req.workspace_rel_off = wire.ReqIntern(&mut req, out_path)
+        req.argc = 3u16
+        req.argv_off[0] = wire.ReqIntern(&mut req, "/bin/sh")
+        req.argv_off[1] = wire.ReqIntern(&mut req, "-c")
+        if i == 4 {
+            req.argv_off[2] = wire.ReqIntern(&mut req, "echo NONZERO && exit 7")
+        } else {
+            req.argv_off[2] = wire.ReqIntern(&mut req, "echo ZYGOTE=$TEST_K && pwd")
+        }
+        req.envc = 1u16
+        req.envp_off[0] = wire.ReqIntern(&mut req, "TEST_K=warm")
+        wire.EncodeReq(&req, rbuf[..])?
+        assert(writeExactPipe(z_in, rbuf[..]), "write CELLREQ1 to zygote")
+        assert(readExactPipe(z_out, resp_buf[..]), "read CELLRSP1 from zygote")
+        let zresp = wire.DecodeResp(resp_buf[..])?
+        assert(zresp.req_id == ((200 + i) as u64), "zygote req_id must match")
+        assert(zresp.init_step == 0, "zygote init_step must be 0")
+        let zn = readSmallFile(out_path, fbuf[..])
+        let zout = fbuf[0..zn].as_str()
+        if i == 4 {
+            assert(zresp.exit_code == 7, "zygote must propagate non-zero exit code 7")
+            assert(str.contains(zout, "NONZERO"), "zygote must capture stdout on non-zero exit")
+        } else {
+            assert(zresp.exit_code == 0, "zygote exit code must be 0")
+            assert(str.contains(zout, "ZYGOTE=warm"), "zygote must pass envp")
+            assert(str.contains(zout, tmp_dir), "zygote must set cwd")
+        }
+    }
+    fs.close(z_in)
+    fs.close(z_out)
+    var zcode: i32 = 0
+    for _ in 0..100 {
+        let wr = proc.wait_nb(zpid, &mut zcode)
+        if wr.err != 0 || wr.val { break }
+        clock.sleep_ms(5)
+    }
+    let _ = proc.kill(zpid, 9)
+    fs.unlink(out_path)
+    let _ = fs.rmdir(tmp_dir)
+}
+
+test "cells_zygote_concurrent_multiplex_and_cancel" {
+    let zygote = "dist/cells-zygote"
+    if !fs.exists(zygote) {
+        return
+    }
+    let tmp_dir = "/tmp/cells_conc_test"
+    let _ = fs.mkdir_all(tmp_dir)
+
+    var out_paths: [4]str = [
+        "/tmp/cells_conc_test/out_0.txt",
+        "/tmp/cells_conc_test/out_1.txt",
+        "/tmp/cells_conc_test/out_2.txt",
+        "/tmp/cells_conc_test/out_3.txt",
+    ]
+    var cmds: [4]str = [
+        "sleep 0.25 && echo CONC_0",
+        "sleep 0.25 && echo CONC_1",
+        "sleep 0.25 && echo CONC_2",
+        "sleep 0.25 && echo CONC_3",
+    ]
+    var expects: [4]str = [
+        "CONC_0",
+        "CONC_1",
+        "CONC_2",
+        "CONC_3",
+    ]
+    for k in 0..4 {
+        fs.unlink(out_paths[k])
+    }
+
+    var empty_args: [0]str
+    var empty_env: [0]str
+    var z_in: i32 = -1
+    var z_out: i32 = -1
+    let zpid = proc.start_pipes(zygote, empty_args[..], empty_env[..], "", &mut z_in, &mut z_out)?
+
+    var req: wire.CellExecReq
+    var rbuf: [3840]u8
+    var resp_buf: [64]u8
+    var fbuf: [4096]u8
+
+    // 1. Burst-submit 4 parallel 250ms requests before reading any response.
+    let t0 = clock.mono_ns()
+    for k in 0..4 {
+        wire.ReqInit(&mut req, (301 + k) as u64)
+        req.flags = wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_STDOUT_FILE
+        req.landlock_abi = -1
+        req.merged_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+        req.temp_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+        req.workspace_rel_off = wire.ReqIntern(&mut req, out_paths[k])
+        req.argc = 3u16
+        req.argv_off[0] = wire.ReqIntern(&mut req, "/bin/sh")
+        req.argv_off[1] = wire.ReqIntern(&mut req, "-c")
+        req.argv_off[2] = wire.ReqIntern(&mut req, cmds[k])
+        wire.EncodeReq(&req, rbuf[..])?
+        assert(writeExactPipe(z_in, rbuf[..]), "burst write CELLREQ1 to zygote")
+    }
+
+    var seen: [4]bool
+    for _ in 0..4 {
+        assert(readExactPipe(z_out, resp_buf[..]), "read multiplexed CELLRSP1 from zygote")
+        let zresp = wire.DecodeResp(resp_buf[..])?
+        assert(zresp.req_id >= 301u64 && zresp.req_id <= 304u64, "multiplexed req_id in range 301..304")
+        let idx = (zresp.req_id - 301u64) as usize
+        assert(!seen[idx], "duplicate req_id response from zygote")
+        seen[idx] = true
+        assert(zresp.init_step == 0 && zresp.exit_code == 0, "multiplexed zygote child must exit 0")
+    }
+    let elapsed_ms = (clock.mono_ns() - t0) / 1000000u64
+    for k in 0..4 {
+        assert(seen[k], "all 4 multiplexed responses must arrive")
+        let fn_len = readSmallFile(out_paths[k], fbuf[..])
+        assert(str.contains(fbuf[0..fn_len].as_str(), expects[k]), "multiplexed stdout must match request")
+    }
+    assert(elapsed_ms < 750u64, "4 parallel 250ms zygote jobs must complete in < 750ms")
+
+    // 2. Live mid-flight cancellation while request 401 is sleeping.
+    let cancel_out = "/tmp/cells_conc_test/out_cancel.txt"
+    fs.unlink(cancel_out)
+    wire.ReqInit(&mut req, 401u64)
+    req.flags = wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_STDOUT_FILE
+    req.landlock_abi = -1
+    req.merged_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+    req.temp_dir_off = wire.ReqIntern(&mut req, tmp_dir)
+    req.workspace_rel_off = wire.ReqIntern(&mut req, cancel_out)
+    req.argc = 3u16
+    req.argv_off[0] = wire.ReqIntern(&mut req, "/bin/sh")
+    req.argv_off[1] = wire.ReqIntern(&mut req, "-c")
+    req.argv_off[2] = wire.ReqIntern(&mut req, "sleep 5")
+    wire.EncodeReq(&req, rbuf[..])?
+    assert(writeExactPipe(z_in, rbuf[..]), "submit long sleep request 401")
+
+    clock.sleep_ms(30)
+    let tc0 = clock.mono_ns()
+    wire.ReqInit(&mut req, 401u64)
+    req.flags = wire.CELL_FLAG_CANCEL_REQ
+    wire.EncodeReq(&req, rbuf[..])?
+    assert(writeExactPipe(z_in, rbuf[..]), "submit cancel for request 401")
+
+    assert(readExactPipe(z_out, resp_buf[..]), "read cancel response from zygote")
+    let cresp = wire.DecodeResp(resp_buf[..])?
+    let cancel_ms = (clock.mono_ns() - tc0) / 1000000u64
+    assert(cresp.req_id == 401u64 && cresp.exit_code == 137 && cresp.term_signal == 9, "cancel must return 137/SIGKILL")
+    assert(cancel_ms < 500u64, "live cancel must complete in < 500ms")
+
+    fs.close(z_in)
+    fs.close(z_out)
+    var zcode: i32 = 0
+    for _ in 0..100 {
+        let wr = proc.wait_nb(zpid, &mut zcode)
+        if wr.err != 0 || wr.val { break }
+        clock.sleep_ms(5)
+    }
+    let _ = proc.kill(zpid, 9)
+    for k in 0..4 {
+        fs.unlink(out_paths[k])
+    }
+    fs.unlink(cancel_out)
+    let _ = fs.rmdir(tmp_dir)
 }
