@@ -34,6 +34,9 @@ var g_req: CrpcExecReq
 var g_exit: wire.CrpcExecExit
 var g_argv: [32]str
 var g_envp: [32]str
+var g_io_in_fd: i32 = 0i32
+var g_io_out_fd: i32 = 1i32
+var g_dev_path_buf: [256]u8
 
 func getU16LE(src: []u8, off: usize) -> u16 {
     return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
@@ -157,9 +160,9 @@ func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
         seq: seq,
     }
     wire.EncodeCrpcHdr(&hdr, g_hdr_buf[..])?
-    writeExactFd(1, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    writeExactFd(g_io_out_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
     if payload.len > 0 {
-        writeExactFd(1, payload)?
+        writeExactFd(g_io_out_fd, payload)?
     }
 }
 
@@ -173,7 +176,7 @@ func sendEmptyFrame(frame_type: u8, seq: u32) -> !void uses /fs:rw {
         seq: seq,
     }
     wire.EncodeCrpcHdr(&hdr, g_hdr_buf[..])?
-    writeExactFd(1, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    writeExactFd(g_io_out_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
 }
 
 func sendExitFrame(seq: u32, exit_code: i32, term_signal: i32, duration_ns: u64) -> !void uses /fs:rw {
@@ -284,6 +287,58 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
 
+    var once = false
+    var dev_path: str = ""
+    var i: usize = 1
+    while i < os.argc() {
+        let arg = os.argv(i)
+        if arg == "--once" {
+            once = true
+        } else if arg == "--device" && i + 1 < os.argc() {
+            i += 1
+            dev_path = os.argv(i)
+        }
+        i += 1
+    }
+
+    // Auto-detect virtio-serial control port when running as PID-1 /init inside a microVM.
+    if dev_path.len == 0 && os.argc() >= 1 && os.argv(0) == "/init" {
+        if fs.exists("/bin/busybox") && !fs.exists("/dev/vport0p1") {
+            var m_out: [256]u8
+            var m_len: usize = 0
+            let m_dev: [4]str = ["mount", "-t", "devtmpfs", "devtmpfs"]
+            let m_dev_full: [5]str = ["mount", "-t", "devtmpfs", "devtmpfs", "/dev"]
+            let m_proc: [5]str = ["mount", "-t", "proc", "proc", "/proc"]
+            let m_tmp: [5]str = ["mount", "-t", "tmpfs", "tmpfs", "/tmp"]
+            let _ = proc.run("/bin/busybox", m_dev_full[..], b"", m_out[..], &mut m_len, 2000)
+            let _ = proc.run("/bin/busybox", m_proc[..], b"", m_out[..], &mut m_len, 2000)
+            let _ = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
+            let _ = m_dev
+        }
+        dev_path = "/dev/vport0p1"
+    }
+    if dev_path.len > 0 {
+        var vfd: i32 = -1i32
+        var tries: usize = 0
+        while tries < 200 {
+            if fs.exists(dev_path) {
+                let op = fs.open_rw(dev_path)
+                if op.err == 0 && op.val >= 0 {
+                    vfd = op.val
+                    break
+                }
+            }
+            clock.sleep_ms(10)
+            tries += 1
+        }
+        if vfd < 0 {
+            eprintln("cells-guest-init: failed opening device {}", dev_path)
+            return 1
+        }
+        g_io_in_fd = vfd
+        g_io_out_fd = vfd
+    }
+
     // Push-ready handshake on startup.
     let hr = sendEmptyFrame(wire.CRPC_HELLO_READY, 0u32)
     if hr.err != 0 {
@@ -291,15 +346,8 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 1
     }
 
-    var once = false
-    for i in 1..os.argc() {
-        if os.argv(i) == "--once" {
-            once = true
-        }
-    }
-
     while true {
-        let nr = readExactFd(0, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+        let nr = readExactFd(g_io_in_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
         if nr.err != 0 {
             eprintln("cells-guest-init: header read failed (errno {})", nr.err)
             return 1
@@ -324,7 +372,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             return 1
         }
 
-        let pr = readExactFd(0, g_req_buf[0..plen])
+        let pr = readExactFd(g_io_in_fd, g_req_buf[0..plen])
         if pr.err != 0 || pr.val != plen {
             eprintln("cells-guest-init: payload read failed (errno {})", pr.err)
             return 1

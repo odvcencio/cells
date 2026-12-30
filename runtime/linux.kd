@@ -109,7 +109,7 @@ func waitChildWithTimeout(pid: i32, timeout_ms: i64) -> !i32 uses /proc:exec, /c
 // proc.cell_spaces(allow_network) keeps the host network ONLY when allow_network
 // is true. Therefore we pass (spec.net_mode == NET_HOST), ensuring NET_NONE and
 // NET_GATEWAY both run inside an isolated network namespace.
-func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunResult uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunResult uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /env:ro {
     *stdout_len = 0
     let _unused_buf_len = stdout_buf.len
     guard spec.bin.len > 0 && ValidTier(spec.tier) && ValidTier(spec.min_tier) && ValidNetMode(spec.net_mode) else {
