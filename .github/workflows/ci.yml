@@ -25,9 +25,15 @@ jobs:
         working-directory: .ci-kuda
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.20.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-seed.tgz
-          tar xzf /tmp/kuda-seed.tgz -C /tmp kuda-selfhost-linux-amd64/bin/kuda
-          /tmp/kuda-selfhost-linux-amd64/bin/kuda build --bundle kudac/standalone/native.libs -o /tmp/kuda-ci kudac/standalone
+          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-seed.tgz
+          curl -fsSL --retry 3 https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz.sha256 -o /tmp/kuda-seed.tgz.sha256
+          expected="$(awk '{print $1}' /tmp/kuda-seed.tgz.sha256)"
+          echo "$expected  /tmp/kuda-seed.tgz" | sha256sum -c -
+          mkdir -p /tmp/kuda-seed
+          tar xzf /tmp/kuda-seed.tgz -C /tmp/kuda-seed
+          SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
+          test -n "$SEED"
+          "$SEED" build --bundle kudac/standalone/native.libs -o /tmp/kuda-ci kudac/standalone
       - name: Build, audit --facts, and test cells
         env:
           KUDA_BIN: /tmp/kuda-ci
