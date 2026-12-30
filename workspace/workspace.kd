@@ -16,7 +16,7 @@ const (
     MAX_PATH: usize = 512
     MAX_REL: usize = 256
     MAX_DEPTH: usize = 16
-    MAX_LIST_BUF: usize = 16384
+    MAX_LIST_BUF: usize = 32768
     MAX_IO_BUF: usize = 16384
     MAX_DIGEST_ENTRIES: usize = 256
 

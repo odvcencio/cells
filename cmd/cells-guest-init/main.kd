@@ -306,14 +306,27 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         if fs.exists("/bin/busybox") && !fs.exists("/dev/vport0p1") {
             var m_out: [256]u8
             var m_len: usize = 0
-            let m_dev: [4]str = ["mount", "-t", "devtmpfs", "devtmpfs"]
             let m_dev_full: [5]str = ["mount", "-t", "devtmpfs", "devtmpfs", "/dev"]
             let m_proc: [5]str = ["mount", "-t", "proc", "proc", "/proc"]
             let m_tmp: [5]str = ["mount", "-t", "tmpfs", "tmpfs", "/tmp"]
             let _ = proc.run("/bin/busybox", m_dev_full[..], b"", m_out[..], &mut m_len, 2000)
             let _ = proc.run("/bin/busybox", m_proc[..], b"", m_out[..], &mut m_len, 2000)
             let _ = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
-            let _ = m_dev
+
+            // Best-effort virtio-9p mounts for host workspace and Kuda toolchain/module cache.
+            let m_ws: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", "workspace", "/workspace"]
+            let m_tc: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "toolchain", "/toolchain"]
+            let m_km: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "kudamod", "/kuda-cache"]
+            let _ = proc.run("/bin/busybox", m_ws[..], b"", m_out[..], &mut m_len, 2000)
+            let _ = proc.run("/bin/busybox", m_tc[..], b"", m_out[..], &mut m_len, 2000)
+            let r_km = proc.run("/bin/busybox", m_km[..], b"", m_out[..], &mut m_len, 2000)
+
+            let mk_cache: [3]str = ["mkdir", "-p", "/tmp/home/.cache/kuda/build"]
+            let _ = proc.run("/bin/busybox", mk_cache[..], b"", m_out[..], &mut m_len, 2000)
+            if r_km.err == 0 && r_km.val == 0 && !fs.exists("/tmp/home/.cache/kuda/mod") {
+                let ln_km: [4]str = ["ln", "-s", "/kuda-cache", "/tmp/home/.cache/kuda/mod"]
+                let _ = proc.run("/bin/busybox", ln_km[..], b"", m_out[..], &mut m_len, 2000)
+            }
         }
         dev_path = "/dev/vport0p1"
     }

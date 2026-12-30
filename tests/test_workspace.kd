@@ -201,3 +201,42 @@ test "workspace_diff_apply_patch_and_security_rejections" {
     assert(r_sym.err != 0, "ApplyPatch must reject symlink parent escape")
     assert(!fs.exists(format(pbuf[..], "{outside}/pwn.txt").unwrap_or("")), "escape target must not be created")
 }
+
+test "workspace_diff_overlay_upper_sparse" {
+    var rbuf_s: [256]u8
+    let root = makeWsTempDir(rbuf_s[..], "sparse")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+    }
+
+    var b_base: [512]u8
+    var b_upper: [512]u8
+    var pbuf: [512]u8
+    let base = format(b_base[..], "{root}/base").unwrap_or("")
+    let upper = format(b_upper[..], "{root}/upper").unwrap_or("")
+    assert(fs.mkdir_all(base).err == 0)
+    assert(fs.mkdir_all(upper).err == 0)
+
+    // Base has untouched.txt and edit.txt; sparse upper ONLY has edit.txt (modified) and added.txt (new).
+    assert(fs.write_file(format(pbuf[..], "{base}/untouched.txt").unwrap_or(""), b"keep").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/edit.txt").unwrap_or(""), b"old").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{upper}/edit.txt").unwrap_or(""), b"new").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{upper}/added.txt").unwrap_or(""), b"fresh").err == 0)
+
+    var changes: [16]workspace.Change
+    let dn = workspace.DiffOverlayUpper(base, upper, changes[..])
+    assert(dn.err == 0, "DiffOverlayUpper must succeed")
+    assert(dn.val == 2, "DiffOverlayUpper must report only edit.txt and added.txt")
+
+    var saw_mod = false
+    var saw_add = false
+    var saw_del = false
+    for i in 0..dn.val {
+        let ch = &changes[i]
+        let p = ch.path[0..ch.path_len].as_str()
+        if p == "edit.txt" && ch.kind == workspace.CHANGE_MOD { saw_mod = true }
+        if p == "added.txt" && ch.kind == workspace.CHANGE_ADD { saw_add = true }
+        if ch.kind == workspace.CHANGE_DEL { saw_del = true }
+    }
+    assert(saw_mod && saw_add && !saw_del, "sparse overlay must never mark untouched base files deleted")
+}
