@@ -1,4 +1,4 @@
-# AGENTS.md — Contributing to Cells (`v0.6.0`, pure Kuda)
+# AGENTS.md — Contributing to Cells (`v0.6.0`, pure Kuda `0.21.0`)
 
 Work incrementally: understand, implement, verify, report. Check `git status` before and after every change.
 

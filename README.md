@@ -2,7 +2,7 @@
 
 **Cells** is a 100% pure-Kuda, zero-daemon, zero-allocation micro-runtime and sealed artifact toolchain for autonomous code editing and sandboxed verification.
 
-Version `0.6.0` unifies the control plane, sealed binary format, seccomp-BPF builder, CoW workspace diff/patch engine, `9P2000.L` capability server, egress allowlist gateway, OCI layout verifier, and all four dataplane binaries into pure Kuda (`edition = "2026"`).
+Version `0.6.0` unifies the control plane, sealed binary format, seccomp-BPF builder, CoW workspace diff/patch engine, `9P2000.L` capability server, egress allowlist gateway, OCI layout verifier, and all four dataplane binaries into pure Kuda (`0.21.0`, `edition = "2026"`).
 
 ## Honest Support Matrix (`cells doctor` / `cells backends`)
 
