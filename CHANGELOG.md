@@ -2,6 +2,13 @@
 
 All notable changes to Cells are documented in this file.
 
+## [0.7.1] - 2026-12-30
+
+### Changed
+
+- Aligned `kuda.toml`, CLI `cells version`, docs, and tests to `0.7.1` (preventing `KD5014` version mismatch for downstream Kuda consumers).
+- Includes live Tier-2 QEMU/KVM microVM runner (`runtime/vm_runner.kd`), pure-Kuda SVR4 `newc` CPIO initramfs builder, zero-alloc PID-1 `cells-guest-init` (`24,722` B, `allocs=0`) over `/dev/vport0p1`, and 64-slot concurrent `net.poll` `cells-zygote` (`37,266` B, `allocs=0`).
+
 ## [0.6.0] - 2026-12-30
 
 ### Changed

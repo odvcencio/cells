@@ -124,7 +124,7 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_ver: [1]str = ["version"]
     assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
-    assert(str.contains(out[0..n].as_str(), "0.6.0"), "cells version must report 0.6.0")
+    assert(str.contains(out[0..n].as_str(), "0.7.1"), "cells version must report 0.7.1")
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
