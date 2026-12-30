@@ -1,0 +1,140 @@
+pkg tests
+
+import cells.runtime
+
+func runCmd(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -> i32 uses /proc:exec {
+    *out_len = 0
+    let res = proc.run(bin, args, b"", out, out_len, 15000)
+    if res.err != 0 {
+        return -1
+    }
+    return res.val
+}
+
+test "runtime_capabilities_honesty_and_tier_enforcement" {
+    let caps = runtime.DetectCapabilities()
+    assert(!caps.multi_tenant_safe, "multi_tenant_safe must be honestly false until verified live guest runner exists")
+    assert(caps.max_tier < runtime.TIER_DEDICATED_VM, "max_tier must stay < 2 without verified live guest runner")
+    assert(caps.unavailable_reason.len > 0, "unavailable_reason must explain why Tier-2 is unavailable")
+
+    // Tier-2 requirement must fail closed with EOPNOTSUPP.
+    let t2 = runtime.CheckTierRequirement(&caps, runtime.TIER_DEDICATED_VM)
+    assert(t2.err != 0, "CheckTierRequirement(TIER_DEDICATED_VM) must fail closed")
+
+    // Tier-0 requirement must always succeed.
+    let t0 = runtime.CheckTierRequirement(&caps, runtime.TIER_WORKSPACE)
+    assert(t0.err == 0, "CheckTierRequirement(TIER_WORKSPACE) must succeed")
+
+    // Invalid tier must fail closed.
+    let tbad = runtime.CheckTierRequirement(&caps, 99u8)
+    assert(tbad.err == runtime.ERR_INVAL, "invalid tier must fail with ERR_INVAL")
+
+    // CapabilitiesJSON encodes valid JSON containing multi_tenant_safe:false.
+    var jbuf: [2048]u8
+    let jn = runtime.CapabilitiesJSON(&caps, jbuf[..])
+    assert(jn > 0, "CapabilitiesJSON must encode non-empty JSON")
+    assert(str.contains(jbuf[0..jn].as_str(), "\"multi_tenant_safe\":false"), "JSON must report multi_tenant_safe:false")
+}
+
+test "runtime_gateway_allow_deny_and_loopback_rejection" {
+    var rules: [2]runtime.GatewayRule
+    rules[0] = runtime.GatewayRule.{
+        host: "api.example.com",
+        path_prefix: "/v1",
+        method: "GET",
+        max_bytes: 4096u64,
+    }
+    rules[1] = runtime.GatewayRule.{
+        host: "127.0.0.1",
+        path_prefix: "/internal",
+        method: "*",
+        max_bytes: 0u64,
+    }
+
+    // Matching allowed public request.
+    assert(runtime.MatchRule(rules[..], "api.example.com", "/v1/items", "GET") == 0, "allowed GET must match rule 0")
+    // Wrong method denied.
+    assert(runtime.MatchRule(rules[..], "api.example.com", "/v1/items", "DELETE") == -1, "wrong method must be denied")
+    // Wrong path prefix denied (must match on segment boundary).
+    assert(runtime.MatchRule(rules[..], "api.example.com", "/v10/items", "GET") == -1, "prefix boundary must be enforced")
+    // Wrong host denied.
+    assert(runtime.MatchRule(rules[..], "evil.example.com", "/v1/items", "GET") == -1, "disallowed host must be denied")
+    // Loopback / private / metadata IPs rejected even if present in rules.
+    assert(runtime.MatchRule(rules[..], "127.0.0.1", "/internal/x", "GET") == -1, "loopback must be rejected")
+    assert(runtime.MatchRule(rules[..], "localhost", "/v1/x", "GET") == -1, "localhost must be rejected")
+    assert(runtime.MatchRule(rules[..], "169.254.169.254", "/latest/meta-data", "GET") == -1, "link-local metadata must be rejected")
+    assert(runtime.MatchRule(rules[..], "10.0.0.5", "/v1/x", "GET") == -1, "RFC1918 10/8 must be rejected")
+    // Path traversal denied.
+    assert(runtime.MatchRule(rules[..], "api.example.com", "/v1/../secret", "GET") == -1, "path traversal must be denied")
+    // Empty rules fail closed.
+    var empty: [0]runtime.GatewayRule
+    assert(runtime.MatchRule(empty[..], "api.example.com", "/v1/items", "GET") == -1, "empty rules must fail closed")
+    // Request size check.
+    assert(runtime.CheckRequestSize(&rules[0], 4096u64), "exact max_bytes allowed")
+    assert(!runtime.CheckRequestSize(&rules[0], 4097u64), "over max_bytes rejected")
+}
+
+test "runtime_oci_digest_and_whiteout_validation" {
+    let good = b"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert(runtime.ValidateDigestHex(good).is_some(), "valid sha256 digest must pass")
+    // Reject uppercase, wrong prefix, wrong length.
+    let upper = b"sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert(runtime.ValidateDigestHex(upper).is_none(), "uppercase hex digest must fail")
+    assert(runtime.ValidateDigestHex(b"sha512:abc").is_none(), "non-sha256 digest must fail")
+    assert(runtime.ValidateDigestHex(b"sha256:short").is_none(), "short digest must fail")
+
+    // Whiteout & traversal checks.
+    assert(runtime.ValidateWhiteout(b"dir/file.txt"), "normal relative path valid")
+    assert(runtime.ValidateWhiteout(b"dir/.wh.oldfile"), "valid whiteout marker")
+    assert(runtime.ValidateWhiteout(b"dir/.wh..wh..opq"), "opaque dir marker valid")
+    assert(!runtime.ValidateWhiteout(b"../escape"), "traversal rejected")
+    assert(!runtime.ValidateWhiteout(b"/etc/passwd"), "absolute path rejected")
+    assert(!runtime.ValidateWhiteout(b"dir/.wh..."), "invalid .wh. target rejected")
+    assert(!runtime.ValidateWhiteout(b"dir/.wh."), "empty .wh. target rejected")
+    assert(!runtime.ValidateWhiteout(b"dir/.wh..wh.bad"), "nested .wh. control rejected")
+}
+
+test "runtime_cli_live_smoke_and_dataplane_checks" {
+    let cli = "dist/cells"
+    if !fs.exists(cli) {
+        return
+    }
+    var out: [16384]u8
+    var n: usize = 0
+
+    let a_ver: [1]str = ["version"]
+    assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
+    assert(str.contains(out[0..n].as_str(), "0.6.0"), "cells version must report 0.6.0")
+
+    let a_doc: [2]str = ["doctor", "--json"]
+    assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
+    assert(str.contains(out[0..n].as_str(), "\"multi_tenant_safe\":false"), "doctor must report multi_tenant_safe:false")
+
+    let a_bk: [2]str = ["backends", "--json"]
+    assert(runCmd(cli, a_bk[..], out[..], &mut n) == 0, "cells backends --json must succeed")
+
+    let a_t0_full: [5]str = ["run", "--tier=0", "--", "/bin/echo", "hi"]
+    assert(runCmd(cli, a_t0_full[..], out[..], &mut n) == 0, "cells run --tier=0 must succeed")
+    assert(str.contains(out[0..n].as_str(), "hi"), "cells run --tier=0 must print hi")
+
+    let a_t1: [5]str = ["run", "--tier=1", "--", "/bin/echo", "hi"]
+    assert(runCmd(cli, a_t1[..], out[..], &mut n) == 0, "cells run --tier=1 must succeed")
+    assert(str.contains(out[0..n].as_str(), "hi"), "cells run --tier=1 must print hi")
+
+    let a_t2: [4]str = ["run", "--min-tier=2", "--", "/bin/true"]
+    assert(runCmd(cli, a_t2[..], out[..], &mut n) != 0, "cells run --min-tier=2 must fail closed non-zero")
+
+    // --check smoke verification on all 4 dataplane binaries.
+    let bins: [4]str = [
+        "dist/cells-shim",
+        "dist/cells-zygote",
+        "dist/cells-guest-init",
+        "dist/cells-cellmount",
+    ]
+    let chk_args: [1]str = ["--check"]
+    for i in 0..4 {
+        if fs.exists(bins[i]) {
+            assert(runCmd(bins[i], chk_args[..], out[..], &mut n) == 0, "dataplane --check must exit 0")
+        }
+    }
+}

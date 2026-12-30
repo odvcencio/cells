@@ -1,0 +1,319 @@
+// workspace.patch — safe patch applier rejecting path traversal, absolute
+// paths, NUL bytes, backslashes, and symlink parent escapes before mutation.
+pkg workspace
+
+// validatePatchRel validates a relative path strictly: non-empty, <= 256 bytes,
+// no NUL, no '\', no leading or trailing '/', no empty segment, no '.' or '..'.
+func validatePatchRel(rel: []u8) -> bool {
+    if rel.len == 0 || rel.len > MAX_REL {
+        return false
+    }
+    if rel[0] == BYTE_SLASH || rel[rel.len - 1] == BYTE_SLASH {
+        return false
+    }
+    var i: usize = 0
+    while i < rel.len {
+        let b = rel[i]
+        if b == BYTE_NUL || b == BYTE_BACKSLASH {
+            return false
+        }
+        let sstart = i
+        while i < rel.len && rel[i] != BYTE_SLASH {
+            let c = rel[i]
+            if c == BYTE_NUL || c == BYTE_BACKSLASH {
+                return false
+            }
+            i += 1
+        }
+        let segLen = i - sstart
+        if segLen == 0 {
+            return false
+        }
+        if segLen == 1 && rel[sstart] == BYTE_DOT {
+            return false
+        }
+        if segLen == 2 && rel[sstart] == BYTE_DOT && rel[sstart + 1] == BYTE_DOT {
+            return false
+        }
+        if i < rel.len && rel[i] == BYTE_SLASH {
+            i += 1
+        }
+    }
+    return true
+}
+
+// checkNoSymlinkParents verifies that no existing parent directory component of
+// root/rel is a symlink, refusing traversal/escape outside root.
+func checkNoSymlinkParents(root: []u8, rel: []u8) -> !void uses /fs:ro {
+    var cur: [MAX_PATH]u8
+    guard root.len <= cur.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..root.len {
+        cur[i] = root[i]
+    }
+    var end = root.len
+    var i: usize = 0
+    while i < rel.len {
+        let sstart = i
+        while i < rel.len && rel[i] != BYTE_SLASH {
+            i += 1
+        }
+        // Only check strict parent components (not the final leaf entry).
+        if i >= rel.len {
+            break
+        }
+        end = appendSeg(cur, end, rel[sstart..i])?
+        if isSymlinkPath(cur[0..end].as_str()) {
+            fail ERR_EACCES
+        }
+        i += 1
+    }
+}
+
+func ensureSafeParents(root: []u8, rel: []u8) -> !void uses /fs:rw {
+    var cur: [MAX_PATH]u8
+    guard root.len <= cur.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..root.len {
+        cur[i] = root[i]
+    }
+    var end = root.len
+    var i: usize = 0
+    while i < rel.len {
+        let sstart = i
+        while i < rel.len && rel[i] != BYTE_SLASH {
+            i += 1
+        }
+        if i >= rel.len {
+            break
+        }
+        end = appendSeg(cur, end, rel[sstart..i])?
+        let pstr = cur[0..end].as_str()
+        if isSymlinkPath(pstr) {
+            fail ERR_EACCES
+        }
+        let mr = lstatMode(pstr)
+        if mr.err == ERR_NOENT {
+            fs.mkdir_all(pstr)?
+        } else if mr.err != 0 {
+            fail mr.err
+        } else if (mr.val & MODE_TYPE_MASK) != MODE_DIR {
+            fail ERR_NOTDIR
+        }
+        i += 1
+    }
+}
+
+func atomicCopyFromSource(src: str, dst: str, mode: u32) -> !void uses /fs:rw {
+    let sm = lstatMode(src)?
+    guard (sm & MODE_TYPE_MASK) == MODE_REG else {
+        fail ERR_INVAL
+    }
+    // Stage into a sibling temp path via O_CREAT|O_EXCL so we never write
+    // through an existing symlink at the staging path or destination.
+    var tmpBuf: [MAX_PATH]u8
+    let dstBytes = dst.bytes()
+    let suffix = b".kuda-tmp"
+    guard dstBytes.len + suffix.len <= tmpBuf.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..dstBytes.len {
+        tmpBuf[i] = dstBytes[i]
+    }
+    for i in 0..suffix.len {
+        tmpBuf[dstBytes.len + i] = suffix[i]
+    }
+    let tmp = tmpBuf[0..dstBytes.len + suffix.len].as_str()
+    let _clean = fs.unlink_checked(tmp)
+
+    let inFd = fs.open_ro(src)?
+    defer fs.close(inFd)
+    let outFd = fs.open_excl(tmp, 0o600)?
+    var ioBuf: [MAX_IO_BUF]u8
+    var off: u64 = 0u64
+    while true {
+        let nr = fs.pread(inFd, off, ioBuf)
+        if nr.err != 0 {
+            fs.close(outFd)
+            let _ul = fs.unlink_checked(tmp)
+            fail nr.err
+        }
+        if nr.val == 0 {
+            break
+        }
+        let wr = fs.pwrite(outFd, off, ioBuf[0..nr.val])
+        if wr.err != 0 {
+            fs.close(outFd)
+            let _ul = fs.unlink_checked(tmp)
+            fail wr.err
+        }
+        off += wr.val as u64
+    }
+    fs.close(outFd)
+
+    var perm = (mode as usize) & MODE_PERM_MASK
+    if perm == 0 {
+        perm = 0o644
+    }
+    let _ch = fs.chmod(tmp, perm)
+
+    let mv = fs.rename(tmp, dst)
+    if mv.err != 0 {
+        let _ul = fs.unlink_checked(tmp)
+        fail mv.err
+    }
+}
+
+// ApplyPatch applies changes from source_dir into target_dir.
+// Strictly validates all relative paths and refuses symlink parent escapes
+// before mutating target_dir. Returns the number of applied changes.
+func ApplyPatch(target_dir: str, source_dir: str, changes: []Change) -> !usize uses /fs:rw {
+    var targetBuf: [MAX_PATH]u8
+    var sourceBuf: [MAX_PATH]u8
+    let targetLen = copyTrimmedPath(target_dir, targetBuf)?
+    let targetSlice = targetBuf[0..targetLen]
+    let tmode = lstatMode(targetSlice.as_str())?
+    guard (tmode & MODE_TYPE_MASK) == MODE_DIR else {
+        fail ERR_NOTDIR
+    }
+
+    var sourceLen: usize = 0
+    if source_dir.len > 0 {
+        sourceLen = copyTrimmedPath(source_dir, sourceBuf)?
+    }
+    let sourceSlice = sourceBuf[0..sourceLen]
+
+    // Pre-validate every change path and kind before creating/unlinking anything.
+    for i in 0..changes.len {
+        let ch = &changes[i]
+        guard ch.path_len <= 256 && ch.target_len <= 256 else {
+            fail ERR_INVAL
+        }
+        guard ch.kind == CHANGE_ADD || ch.kind == CHANGE_MOD || ch.kind == CHANGE_DEL else {
+            fail ERR_INVAL
+        }
+        let rel = ch.path[0..ch.path_len]
+        guard validatePatchRel(rel) else {
+            fail ERR_INVAL
+        }
+        checkNoSymlinkParents(targetSlice, rel)?
+        if ch.kind != CHANGE_DEL && sourceLen > 0 {
+            checkNoSymlinkParents(sourceSlice, rel)?
+        }
+    }
+
+    var dstBuf: [MAX_PATH]u8
+    var srcBuf: [MAX_PATH]u8
+    var linkBuf: [MAX_PATH]u8
+    var applied: usize = 0
+
+    // Pass 1: apply deletions first so dir<->file and dir<->symlink transitions
+    // replace cleanly regardless of input ordering.
+    for i in 0..changes.len {
+        let ch = &changes[i]
+        if ch.kind != CHANGE_DEL {
+            continue
+        }
+        let rel = ch.path[0..ch.path_len]
+        let dstLen = joinPath(targetSlice, rel, dstBuf)?
+        let dstStr = dstBuf[0..dstLen].as_str()
+
+        checkNoSymlinkParents(targetSlice, rel)?
+        if isSymlinkPath(dstStr) {
+            let rm = fs.unlink_checked(dstStr)
+            if rm.err != 0 && rm.err != ERR_NOENT {
+                fail rm.err
+            }
+        } else {
+            let dm = lstatMode(dstStr)
+            if dm.err == ERR_NOENT || dm.err == ERR_NOTDIR {
+                applied += 1
+                continue
+            }
+            if dm.err != 0 {
+                fail dm.err
+            }
+            if (dm.val & MODE_TYPE_MASK) == MODE_DIR {
+                fs.rmdir(dstStr)?
+            } else {
+                fs.unlink_checked(dstStr)?
+            }
+        }
+        applied += 1
+    }
+
+    // Pass 2: apply additions and modifications.
+    for i in 0..changes.len {
+        let ch = &changes[i]
+        if ch.kind == CHANGE_DEL {
+            continue
+        }
+        let rel = ch.path[0..ch.path_len]
+        let dstLen = joinPath(targetSlice, rel, dstBuf)?
+        let dstStr = dstBuf[0..dstLen].as_str()
+
+        ensureSafeParents(targetSlice, rel)?
+
+        if ch.is_symlink {
+            var target = ch.target[0..ch.target_len]
+            if target.len == 0 && sourceLen > 0 {
+                let srcLen = joinPath(sourceSlice, rel, srcBuf)?
+                let lr = fs.readlink(srcBuf[0..srcLen].as_str(), linkBuf)?
+                guard lr < linkBuf.len else {
+                    fail ERR_NAMETOOLONG
+                }
+                target = linkBuf[0..lr]
+            }
+            if isSymlinkPath(dstStr) {
+                fs.unlink_checked(dstStr)?
+            } else {
+                let dm = lstatMode(dstStr)
+                if dm.err == 0 {
+                    if (dm.val & MODE_TYPE_MASK) == MODE_DIR {
+                        RemoveTree(dstStr)?
+                    } else {
+                        fs.unlink_checked(dstStr)?
+                    }
+                }
+            }
+            fs.symlink(target.as_str(), dstStr)?
+            applied += 1
+            continue
+        }
+
+        guard sourceLen > 0 else {
+            fail ERR_INVAL
+        }
+        let srcLen = joinPath(sourceSlice, rel, srcBuf)?
+        let srcStr = srcBuf[0..srcLen].as_str()
+        checkNoSymlinkParents(sourceSlice, rel)?
+
+        // Never follow a symlink at dst; fail closed if dst is a symlink.
+        if isSymlinkPath(dstStr) {
+            fail ERR_EACCES
+        }
+        let dm = lstatMode(dstStr)
+        if dm.err == 0 && (dm.val & MODE_TYPE_MASK) == MODE_DIR {
+            RemoveTree(dstStr)?
+        }
+        atomicCopyFromSource(srcStr, dstStr, ch.mode)?
+        applied += 1
+    }
+    return applied
+}
+
+test "validatePatchRel rejects unsafe paths" {
+    assert(validatePatchRel(b"a/b/c.txt"))
+    assert(validatePatchRel(b"file.kd"))
+    assert(!validatePatchRel(b""))
+    assert(!validatePatchRel(b"/abs/path"))
+    assert(!validatePatchRel(b"trailing/"))
+    assert(!validatePatchRel(b"../escape"))
+    assert(!validatePatchRel(b"a/../b"))
+    assert(!validatePatchRel(b"a/./b"))
+    assert(!validatePatchRel(b"a//b"))
+    assert(!validatePatchRel(b"a\\b"))
+    assert(!validatePatchRel(b"a\x00b"))
+}

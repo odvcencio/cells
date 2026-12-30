@@ -1,0 +1,652 @@
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.6.0 (pure-Kuda).
+pkg main
+
+import (
+    cells.format
+    cells.runtime
+    cells.workspace
+)
+
+const (
+    OUT_BUF_CAP: usize = 16384
+    STDOUT_BUF_CAP: usize = 65536
+    MAX_CHANGES: usize = 256
+    MAX_ARGS: usize = 32
+)
+
+var g_out: [16384]u8
+var g_stdout: [65536]u8
+var g_changes: [256]workspace.Change
+
+func parseU64(text: str) -> ?u64 {
+    guard text.len > 0 else { return none }
+    let bs = text.bytes()
+    var val: u64 = 0
+    for i in 0..bs.len {
+        let b = bs[i]
+        guard b >= 48 && b <= 57 else { return none }
+        let digit = (b - 48) as u64
+        guard val <= (18446744073709551615 - digit) / 10 else { return none }
+        val = val * 10 + digit
+    }
+    return some(val)
+}
+
+func parseTier(text: str) -> ?u8 {
+    if text == "0" || text == "workspace" { return some(runtime.TIER_WORKSPACE) }
+    if text == "1" || text == "hardened" { return some(runtime.TIER_HARDENED) }
+    if text == "2" || text == "vm" || text == "dedicated-vm" { return some(runtime.TIER_DEDICATED_VM) }
+    return none
+}
+
+func parseNetMode(text: str) -> ?i32 {
+    if text == "none" { return some(runtime.NET_NONE) }
+    if text == "gateway" { return some(runtime.NET_GATEWAY) }
+    if text == "host" { return some(runtime.NET_HOST) }
+    return none
+}
+
+func validKind(kind: str) -> bool {
+    return kind == "cell" || kind == "cellpack"
+}
+
+func validProfile(profile: str) -> bool {
+    return profile == "edge" || profile == "dev" || profile == "ci"
+}
+
+func printUsage() uses /io/stdout:wo {
+    println("""
+        Usage: cells <command> [options]
+
+        Commands:
+          version
+          doctor [--json]
+          backends [--json]
+          run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
+              [--workspace <dir>] [--rootfs <dir>] [--memory <bytes>]
+              [--cpu <ms>] [--pids <n>] [--no-seccomp] -- <cmd> [args...]
+          pack [--name <n>] [--kind cell|cellpack] [--profile edge|dev|ci]
+               [--compress] [--hugepage] <src-dir> <out.cell>
+          verify [--base <base.cell>] <artifact.cell>
+          inspect [--json] <artifact.cell>
+          unpack <artifact.cell> <dest-dir>
+          diff <base-dir> <upper-dir>
+          apply <target-dir> <base-dir> <upper-dir>
+          oci-import <layout-dir> <out.cell>
+        """)
+}
+
+func cmdDoctor(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec {
+    var as_json = false
+    for i in start..argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else {
+            eprintln("cells doctor: unknown flag {}", arg)
+            return 2
+        }
+    }
+    let caps = runtime.DetectCapabilities()
+    if as_json {
+        let n = runtime.CapabilitiesJSON(&caps, g_out[..])
+        if n == 0 {
+            eprintln("cells doctor: failed encoding JSON")
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    println("Backend: {} ({}/{})", caps.backend, caps.execution_os, caps.execution_arch)
+    println("MaxTier: {}", caps.max_tier)
+    println("TrustBoundary: {}", caps.trust_boundary)
+    println("MultiTenantSafe: {}", caps.multi_tenant_safe)
+    println("CopyOnWrite: {}", caps.copy_on_write)
+    println("ProcessIsolation: {}", caps.process_isolation)
+    println("NetworkIsolation: {}", caps.network_isolation)
+    println("OverlayFS: {}", caps.overlayfs)
+    println("LandlockABI: {}", caps.landlock_abi)
+    println("SeccompBPF: {}", caps.seccomp)
+    println("KVM: {}", caps.kvm)
+    println("VirtualizationFramework: {}", caps.virtualization_framework)
+    if caps.unavailable_reason.len > 0 {
+        println("UnavailableReason: {}", caps.unavailable_reason)
+    }
+    return 0
+}
+
+func cmdBackends(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var as_json = false
+    for i in start..argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else {
+            eprintln("cells backends: unknown flag {}", arg)
+            return 2
+        }
+    }
+    if as_json {
+        println("""
+            [
+              {"backend":"linux-ns","platform":"linux","max_tier":1,"trust_boundary":"shared-kernel","multi_tenant_safe":false},
+              {"backend":"linux-kvm","platform":"linux","max_tier":2,"trust_boundary":"hardware-vm","multi_tenant_safe":true,"status":"experimental-unavailable"},
+              {"backend":"darwin-sandbox","platform":"darwin","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false},
+              {"backend":"darwin-vz","platform":"darwin","max_tier":2,"trust_boundary":"hardware-vm","multi_tenant_safe":true,"status":"experimental-unavailable"},
+              {"backend":"windows-job","platform":"windows","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false},
+              {"backend":"host-cow","platform":"any","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false}
+            ]
+            """)
+        return 0
+    }
+    println("BACKEND          PLATFORM  MAX_TIER  TRUST_BOUNDARY  MULTI_TENANT_SAFE  STATUS")
+    println("linux-ns         linux     1         shared-kernel   false              ready-if-ns-ok")
+    println("linux-kvm        linux     2         hardware-vm     true               experimental-unavailable")
+    println("darwin-sandbox   darwin    0         workspace       false              seatbelt-tier0")
+    println("darwin-vz        darwin    2         hardware-vm     true               experimental-unavailable")
+    println("windows-job      windows   0         workspace       false              job-object-tier0")
+    println("host-cow         any       0         workspace       false              portable-fallback")
+    return 0
+}
+
+func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+    var tier = runtime.TIER_HARDENED
+    var min_tier = runtime.TIER_WORKSPACE
+    var net_mode = runtime.NET_NONE
+    var workspace_dir = "."
+    var rootfs_dir = ""
+    var limits = runtime.DefaultLimits()
+    var seccomp_enabled = true
+    var cmd_args: [32]str
+    var cmd_argc: usize = 0
+
+    var i = start
+    var found_sep = false
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--" {
+            found_sep = true
+            i += 1
+            break
+        }
+        if str.starts_with(arg, "--tier=") {
+            let v = str.slice(arg, 7, arg.len)
+            let p = parseTier(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --tier value: {}", v)
+                return 2
+            }
+            tier = p.unwrap_or(runtime.TIER_HARDENED)
+        } else if arg == "--tier" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --tier requires a value")
+                return 2
+            }
+            let v = os.argv(i)
+            let p = parseTier(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --tier value: {}", v)
+                return 2
+            }
+            tier = p.unwrap_or(runtime.TIER_HARDENED)
+        } else if str.starts_with(arg, "--min-tier=") {
+            let v = str.slice(arg, 11, arg.len)
+            let p = parseTier(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --min-tier value: {}", v)
+                return 2
+            }
+            min_tier = p.unwrap_or(runtime.TIER_WORKSPACE)
+        } else if arg == "--min-tier" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --min-tier requires a value")
+                return 2
+            }
+            let v = os.argv(i)
+            let p = parseTier(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --min-tier value: {}", v)
+                return 2
+            }
+            min_tier = p.unwrap_or(runtime.TIER_WORKSPACE)
+        } else if str.starts_with(arg, "--network=") {
+            let v = str.slice(arg, 10, arg.len)
+            let p = parseNetMode(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --network value: {}", v)
+                return 2
+            }
+            net_mode = p.unwrap_or(runtime.NET_NONE)
+        } else if arg == "--network" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --network requires a value")
+                return 2
+            }
+            let v = os.argv(i)
+            let p = parseNetMode(v)
+            guard p.is_some() else {
+                eprintln("cells run: invalid --network value: {}", v)
+                return 2
+            }
+            net_mode = p.unwrap_or(runtime.NET_NONE)
+        } else if arg == "--workspace" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --workspace requires a value")
+                return 2
+            }
+            workspace_dir = os.argv(i)
+        } else if arg == "--rootfs" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --rootfs requires a value")
+                return 2
+            }
+            rootfs_dir = os.argv(i)
+        } else if arg == "--memory" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --memory requires a value")
+                return 2
+            }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --memory value: {}", os.argv(i))
+                return 2
+            }
+            limits.memory_bytes = v.unwrap_or(0) as i64
+        } else if arg == "--cpu" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --cpu requires a value")
+                return 2
+            }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --cpu value: {}", os.argv(i))
+                return 2
+            }
+            limits.cpu_millis = v.unwrap_or(0) as i64
+        } else if arg == "--pids" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --pids requires a value")
+                return 2
+            }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --pids value: {}", os.argv(i))
+                return 2
+            }
+            limits.max_pids = v.unwrap_or(0) as i64
+        } else if arg == "--no-seccomp" {
+            seccomp_enabled = false
+        } else {
+            eprintln("cells run: unknown flag {} (use '--' before command)", arg)
+            return 2
+        }
+        i += 1
+    }
+
+    guard found_sep && i < argc else {
+        eprintln("cells run: missing '-- <cmd> [args...]'")
+        return 2
+    }
+
+    let bin = os.argv(i)
+    i += 1
+    while i < argc {
+        guard cmd_argc < MAX_ARGS else {
+            eprintln("cells run: too many command arguments (max 32)")
+            return 2
+        }
+        cmd_args[cmd_argc] = os.argv(i)
+        cmd_argc += 1
+        i += 1
+    }
+
+    let caps = runtime.DetectCapabilities()
+    let tr = runtime.CheckTierRequirement(&caps, min_tier)
+    if tr.err != 0 {
+        eprintln(
+            "cells run: refused — min-tier {} unavailable on {} (max_tier={}, errno={})",
+            min_tier,
+            caps.backend,
+            caps.max_tier,
+            tr.err,
+        )
+        return 125
+    }
+
+    var empty_env: [0]str
+    let spec = runtime.RunSpec.{
+        tier: runtime.EffectiveTier(tier, min_tier),
+        min_tier: min_tier,
+        net_mode: net_mode,
+        workspace_dir: workspace_dir,
+        rootfs_dir: rootfs_dir,
+        bin: bin,
+        args: cmd_args[0..cmd_argc],
+        env: empty_env[..],
+        limits: limits,
+        seccomp_enabled: seccomp_enabled,
+    }
+    var stdout_len: usize = 0
+    let rr = runtime.Run(&spec, g_stdout[..], &mut stdout_len)
+    if stdout_len > 0 {
+        let _ = fs.write_fd(1, g_stdout[0..stdout_len])
+    }
+    if rr.err != 0 {
+        eprintln("cells run: failed (errno {})", rr.err)
+        return 125
+    }
+    return rr.val.exit_code
+}
+
+func cmdPack(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    var name = ""
+    var kind = "cell"
+    var profile = "dev"
+    var compress = false
+    var hugepage = false
+    var src_dir = ""
+    var out_path = ""
+    var pos: usize = 0
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--name" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells pack: --name requires a value")
+                return 2
+            }
+            name = os.argv(i)
+        } else if arg == "--kind" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells pack: --kind requires a value")
+                return 2
+            }
+            let v = os.argv(i)
+            guard validKind(v) else {
+                eprintln("cells pack: invalid --kind {} (want cell|cellpack)", v)
+                return 2
+            }
+            kind = v
+        } else if arg == "--profile" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells pack: --profile requires a value")
+                return 2
+            }
+            let v = os.argv(i)
+            guard validProfile(v) else {
+                eprintln("cells pack: invalid --profile {} (want edge|dev|ci)", v)
+                return 2
+            }
+            profile = v
+        } else if arg == "--compress" {
+            compress = true
+        } else if arg == "--hugepage" {
+            hugepage = true
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells pack: unknown flag {}", arg)
+            return 2
+        } else if pos == 0 {
+            src_dir = arg
+            pos += 1
+        } else if pos == 1 {
+            out_path = arg
+            pos += 1
+        } else {
+            eprintln("cells pack: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard pos == 2 else {
+        eprintln("cells pack: usage: pack [flags] <src-dir> <out.cell>")
+        return 2
+    }
+    var empty_wh: [0]str
+    let is_delta = kind == "cellpack"
+    let pr = format.PackDir(src_dir, out_path, name, kind, profile, compress, hugepage, is_delta, b"", empty_wh[..])
+    if pr.err != 0 {
+        eprintln("cells pack: failed (errno {})", pr.err)
+        return 1
+    }
+    println("packed {} -> {} ({} entries, {} bytes)", src_dir, out_path, pr.val.entry_count, pr.val.payload_length)
+    return 0
+}
+
+func cmdVerify(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro {
+    var base_path = ""
+    var artifact = ""
+    var pos: usize = 0
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--base" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells verify: --base requires a value")
+                return 2
+            }
+            base_path = os.argv(i)
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells verify: unknown flag {}", arg)
+            return 2
+        } else if pos == 0 {
+            artifact = arg
+            pos += 1
+        } else {
+            eprintln("cells verify: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard pos == 1 else {
+        eprintln("cells verify: usage: verify [--base <base.cell>] <artifact.cell>")
+        return 2
+    }
+    let vr = format.VerifyFile(artifact, base_path)
+    if vr.err != 0 {
+        eprintln("cells verify: failed for {} (errno {})", artifact, vr.err)
+        return 1
+    }
+    println("verified {} ({} entries, {} bytes)", artifact, vr.val.entry_count, vr.val.unpacked_bytes)
+    return 0
+}
+
+func cmdInspect(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro {
+    var as_json = false
+    var artifact = ""
+    var pos: usize = 0
+    for i in start..argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells inspect: unknown flag {}", arg)
+            return 2
+        } else if pos == 0 {
+            artifact = arg
+            pos += 1
+        } else {
+            eprintln("cells inspect: unexpected argument {}", arg)
+            return 2
+        }
+    }
+    guard pos == 1 else {
+        eprintln("cells inspect: usage: inspect [--json] <artifact.cell>")
+        return 2
+    }
+    let ir = format.InspectFile(artifact, as_json, g_out[..])
+    if ir.err != 0 {
+        eprintln("cells inspect: failed for {} (errno {})", artifact, ir.err)
+        return 1
+    }
+    if as_json {
+        println("{}", str.from_bytes(g_out[0..ir.val]))
+    } else {
+        print("{}", str.from_bytes(g_out[0..ir.val]))
+    }
+    return 0
+}
+
+func cmdUnpack(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    guard argc - start == 2 else {
+        eprintln("cells unpack: usage: unpack <artifact.cell> <dest-dir>")
+        return 2
+    }
+    let artifact = os.argv(start)
+    let dest_dir = os.argv(start + 1)
+    let ur = format.UnpackFile(artifact, dest_dir)
+    if ur.err != 0 {
+        eprintln("cells unpack: failed for {} (errno {})", artifact, ur.err)
+        return 1
+    }
+    println("unpacked {} -> {}", artifact, dest_dir)
+    return 0
+}
+
+func cmdDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro {
+    guard argc - start == 2 else {
+        eprintln("cells diff: usage: diff <base-dir> <upper-dir>")
+        return 2
+    }
+    let base_dir = os.argv(start)
+    let upper_dir = os.argv(start + 1)
+    let dr = workspace.DiffDirs(base_dir, upper_dir, g_changes[..])
+    if dr.err != 0 {
+        eprintln("cells diff: failed (errno {})", dr.err)
+        return 1
+    }
+    let n = dr.val
+    var added: u64 = 0
+    var modified: u64 = 0
+    var deleted: u64 = 0
+    for i in 0..n {
+        let ch = &g_changes[i]
+        let p = str.from_bytes(ch.path[0..ch.path_len])
+        if ch.kind == workspace.CHANGE_ADD {
+            added += 1
+            println("A {}", p)
+        } else if ch.kind == workspace.CHANGE_MOD {
+            modified += 1
+            println("M {}", p)
+        } else {
+            deleted += 1
+            println("D {}", p)
+        }
+    }
+    println("added={} modified={} deleted={}", added, modified, deleted)
+    return 0
+}
+
+func cmdApply(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    guard argc - start == 3 else {
+        eprintln("cells apply: usage: apply <target-dir> <base-dir> <upper-dir>")
+        return 2
+    }
+    let target_dir = os.argv(start)
+    let base_dir = os.argv(start + 1)
+    let upper_dir = os.argv(start + 2)
+    let dr = workspace.DiffDirs(base_dir, upper_dir, g_changes[..])
+    if dr.err != 0 {
+        eprintln("cells apply: diff failed (errno {})", dr.err)
+        return 1
+    }
+    let ar = workspace.ApplyPatch(target_dir, upper_dir, g_changes[0..dr.val])
+    if ar.err != 0 {
+        eprintln("cells apply: patch failed (errno {})", ar.err)
+        return 1
+    }
+    println("applied {} change(s) to {}", ar.val, target_dir)
+    return 0
+}
+
+func cmdOCIImport(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+    guard argc - start == 2 else {
+        eprintln("cells oci-import: usage: oci-import <layout-dir> <out.cell>")
+        return 2
+    }
+    let layout_dir = os.argv(start)
+    let out_path = os.argv(start + 1)
+    var summary: runtime.OCILayoutSummary
+    let lr = runtime.ReadOCILayout(layout_dir, &mut summary)
+    if lr.err != 0 {
+        eprintln("cells oci-import: layout verification failed (errno {})", lr.err)
+        return 1
+    }
+    var empty_wh: [0]str
+    let pr = format.PackDir(layout_dir, out_path, "", "cell", "dev", false, false, false, b"", empty_wh[..])
+    if pr.err != 0 {
+        eprintln("cells oci-import: pack failed (errno {})", pr.err)
+        return 1
+    }
+    println(
+        "imported OCI layout {} -> {} (manifests={}, layers={}, verified={})",
+        layout_dir,
+        out_path,
+        summary.manifest_count,
+        summary.layer_count,
+        summary.digest_verified,
+    )
+    return 0
+}
+
+@budget(threads = 1)
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+    let argc = os.argc()
+    if argc < 2 {
+        printUsage()
+        return 0
+    }
+    let cmd = os.argv(1)
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        printUsage()
+        return 0
+    }
+    if cmd == "version" {
+        println("cells 0.6.0 (pure-Kuda)")
+        return 0
+    }
+    if cmd == "doctor" {
+        return cmdDoctor(argc, 2)
+    }
+    if cmd == "backends" {
+        return cmdBackends(argc, 2)
+    }
+    if cmd == "run" {
+        return cmdRun(argc, 2)
+    }
+    if cmd == "pack" {
+        return cmdPack(argc, 2)
+    }
+    if cmd == "verify" {
+        return cmdVerify(argc, 2)
+    }
+    if cmd == "inspect" {
+        return cmdInspect(argc, 2)
+    }
+    if cmd == "unpack" {
+        return cmdUnpack(argc, 2)
+    }
+    if cmd == "diff" {
+        return cmdDiff(argc, 2)
+    }
+    if cmd == "apply" {
+        return cmdApply(argc, 2)
+    }
+    if cmd == "oci-import" {
+        return cmdOCIImport(argc, 2)
+    }
+    eprintln("cells: unknown command {}", cmd)
+    eprintln("cells: run 'cells --help' for usage")
+    return 2
+}

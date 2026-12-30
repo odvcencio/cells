@@ -1,0 +1,238 @@
+pkg tests
+
+import (
+    cells.format
+    std.fs as stdfs
+)
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    var v: u64 = 0u64
+    for i in 0..8 {
+        v |= (src[off + i] as u64) << ((i * 8) as u64)
+    }
+    return v
+}
+
+func makeTempDir(mut buf: []mut u8, tag: str) -> str uses /fs:rw {
+    let pid = os.pid()
+    let s = format(buf, "/tmp/cells-test-fmt-{tag}-{pid}")
+    let path = s.unwrap_or("/tmp/cells-test-fmt")
+    let _ = stdfs.RemoveAll(path)
+    let _ = fs.mkdir_all(path)
+    return path
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func copyFileBytes(src: str, dst: str) -> !void uses /fs:rw {
+    let sfd = fs.open_ro(src)?
+    defer fs.close(sfd)
+    let dfd = fs.open_new(dst)?
+    defer fs.close(dfd)
+    var buf: [16384]u8
+    var off: u64 = 0u64
+    while true {
+        let n = fs.pread(sfd, off, buf[..])?
+        if n == 0 {
+            break
+        }
+        let _ = fs.pwrite(dfd, off, buf[0..n])?
+        off += n as u64
+    }
+}
+
+test "format_cellbin_header_offsets_and_roundtrip" {
+    assert(format.HEADER_SIZE == 4096, "HEADER_SIZE must be 4096 bytes")
+    assert(format.HEADER_RAW_SIZE == 152, "HEADER_RAW_SIZE must be 152 bytes")
+    assert(bytesEq(format.MagicBytes(), b"CELLBIN\x01"), "magic must be CELLBIN\\x01")
+
+    var h: format.CellHeader
+    h.version = format.FORMAT_VERSION
+    h.flags = format.FLAG_HUGEPAGE_ALIGNED
+    h.alignment = format.HUGEPAGE_SIZE
+    h.manifest_offset = 4096u64
+    h.manifest_length = 256u64
+    h.entry_toc_offset = 4352u64
+    h.entry_toc_size = 1024u64
+    h.entry_count = 7u64
+    h.payload_offset = format.HUGEPAGE_SIZE
+    h.payload_length = 8192u64
+    h.unpacked_bytes = 8192u64
+    for i in 0..32 {
+        h.merkle_root[i] = (i + 1) as u8
+        h.base_abi_hash[i] = (0xa0 + i) as u8
+    }
+
+    var page: [4096]u8
+    let enc = format.EncodeHeader(&h, page[..])
+    assert(enc.err == 0, "EncodeHeader must succeed")
+
+    // Wire ABI matching v0.5.0 encodeHeader/decodeHeader and cellbin_vfs:
+    //   [40..48) = entry_toc_offset
+    //   [48..56) = entry_toc_size
+    assert(getU64LE(page[..], 40) == 4352u64, "offset 40 must hold entry_toc_offset (v0.5.0 wire ABI)")
+    assert(getU64LE(page[..], 48) == 1024u64, "offset 48 must hold entry_toc_size (v0.5.0 wire ABI)")
+    assert(getU64LE(page[..], 56) == 7u64, "offset 56 must hold entry_count")
+    assert(getU64LE(page[..], 64) == format.HUGEPAGE_SIZE, "offset 64 must hold payload_offset")
+
+    let dec_r = format.DecodeHeader(page[..])
+    assert(dec_r.err == 0, "DecodeHeader must succeed")
+    let dec = dec_r.val
+    assert(dec.version == 1u32, "version round-trip")
+    assert(dec.flags == format.FLAG_HUGEPAGE_ALIGNED, "flags round-trip")
+    assert(dec.alignment == format.HUGEPAGE_SIZE, "alignment round-trip")
+    assert(dec.manifest_offset == 4096u64 && dec.manifest_length == 256u64, "manifest bounds round-trip")
+    assert(dec.entry_toc_offset == 4352u64 && dec.entry_toc_size == 1024u64, "TOC bounds round-trip")
+    assert(dec.entry_count == 7u64, "entry_count round-trip")
+    assert(dec.payload_offset == format.HUGEPAGE_SIZE && dec.payload_length == 8192u64, "payload bounds round-trip")
+    assert(bytesEq(dec.merkle_root[..], h.merkle_root[..]), "merkle_root round-trip")
+    assert(bytesEq(dec.base_abi_hash[..], h.base_abi_hash[..]), "base_abi_hash round-trip")
+
+    // Corrupt magic fails closed.
+    page[0] = 0u8
+    let bad_magic = format.DecodeHeader(page[..])
+    assert(bad_magic.err != 0, "corrupt magic must fail")
+    // Corrupt version fails closed.
+    page[0] = 67u8
+    page[8] = 99u8
+    let bad_ver = format.DecodeHeader(page[..])
+    assert(bad_ver.err != 0, "unsupported version must fail")
+}
+
+test "format_abi_vs_content_hash_and_profiles" {
+    var abi_linux: [32]u8
+    var abi_arm: [32]u8
+    assert(format.ComputeBaseABIHash("linux", "amd64", "linux-musl-static/v1", abi_linux[..]).err == 0)
+    assert(format.ComputeBaseABIHash("linux", "arm64", "linux-musl-static/v1", abi_arm[..]).err == 0)
+    assert(!bytesEq(abi_linux[..], abi_arm[..]), "different arch must produce different BaseABIHash")
+
+    var entries: [1]format.EntryMeta
+    entries[0] = format.EntryMeta.{
+        kind: format.ENTRY_FILE,
+        mode: 0o644u32,
+        raw_len: 5u64,
+        path: "hello.txt",
+        target: "",
+        sha256: "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    }
+    var merkle: [32]u8
+    var content: [32]u8
+    assert(format.ComputeMerkleRoot(entries[..], merkle[..]).err == 0)
+    assert(format.ComputeBaseContentHash(entries[..], content[..]).err == 0)
+    assert(!bytesEq(content[..], abi_linux[..]), "BaseContentHash must differ from BaseABIHash")
+    assert(!bytesEq(content[..], merkle[..]), "BaseContentHash must be domain-separated from MerkleRoot")
+
+    let p_edge = format.BuiltinProfile("edge")
+    let p_dev = format.BuiltinProfile("dev")
+    let p_ci = format.BuiltinProfile("ci")
+    let p_bad = format.BuiltinProfile("nonexistent")
+    assert(p_edge.err == 0 && p_edge.val.max_pids == 256, "edge profile")
+    assert(p_dev.err == 0 && p_dev.val.max_pids == 1024, "dev profile")
+    assert(p_ci.err == 0 && p_ci.val.max_pids == 4096, "ci profile")
+    assert(p_bad.err != 0, "unknown profile must fail closed")
+}
+
+test "format_pack_verify_inspect_unpack_tamper_delta_hugepage" {
+    var rbuf_dir: [256]u8
+    let root = makeTempDir(rbuf_dir[..], "roundtrip")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+    }
+
+    var b_src: [512]u8
+    var b_bin: [512]u8
+    var b_fa: [512]u8
+    var b_fb: [512]u8
+    var b_cell: [512]u8
+    var b_out: [512]u8
+    var b_ga: [512]u8
+    var b_tmp: [512]u8
+    var b_dok: [512]u8
+    var b_dbad: [512]u8
+    var b_hp: [512]u8
+
+    let src_dir = format(b_src[..], "{root}/src").unwrap_or("")
+    assert(fs.mkdir_all(src_dir).err == 0)
+    let bin_dir = format(b_bin[..], "{src_dir}/bin").unwrap_or("")
+    assert(fs.mkdir_all(bin_dir).err == 0)
+    let file_a = format(b_fa[..], "{src_dir}/hello.txt").unwrap_or("")
+    assert(fs.write_file(file_a, b"hello kuda cells v0.6.0\n").err == 0)
+    let file_b = format(b_fb[..], "{bin_dir}/run-tool").unwrap_or("")
+    assert(fs.write_file(file_b, b"echo ok\n").err == 0)
+    let _ = fs.chmod(file_b, 0o755)
+
+    var abi_base: [32]u8
+    var abi_other: [32]u8
+    assert(format.ComputeBaseABIHash("linux", "amd64", "linux-musl-static/v1", abi_base[..]).err == 0)
+    assert(format.ComputeBaseABIHash("linux", "arm64", "linux-musl-static/v1", abi_other[..]).err == 0)
+
+    let cell_path = format(b_cell[..], "{root}/base.cell").unwrap_or("")
+    var empty_wh: [0]str
+    let packed = format.PackDir(src_dir, cell_path, "test-base", "cell", "dev", true, false, false, abi_base[..], empty_wh[..])
+    assert(packed.err == 0, "PackDir must succeed")
+    let hdr = packed.val
+    assert((hdr.payload_offset % (format.HEADER_SIZE as u64)) == 0u64, "payload_offset must be 4KiB page-aligned")
+
+    // VerifyFile succeeds on unmodified artifact.
+    let ver = format.VerifyFile(cell_path, "")
+    assert(ver.err == 0, "VerifyFile must succeed on clean artifact")
+
+    // InspectFile produces JSON output.
+    var insp_buf: [2048]u8
+    let insp_n = format.InspectFile(cell_path, true, insp_buf[..])
+    assert(insp_n.err == 0 && insp_n.val > 10, "InspectFile JSON must succeed")
+    assert(str.contains(insp_buf[0..insp_n.val].as_str(), "\"payload_offset\""), "InspectFile JSON includes payload_offset")
+
+    // UnpackFile extracts cleanly with matching contents.
+    let out_dir = format(b_out[..], "{root}/out").unwrap_or("")
+    assert(format.UnpackFile(cell_path, out_dir).err == 0, "UnpackFile must succeed")
+    let got_a = format(b_ga[..], "{out_dir}/hello.txt").unwrap_or("")
+    var rbuf: [128]u8
+    let rfd = fs.open_ro(got_a)
+    assert(rfd.err == 0, "unpacked hello.txt must exist")
+    let rn = fs.read_fd(rfd.val, rbuf[..]).unwrap_or(0)
+    fs.close(rfd.val)
+    assert(bytesEq(rbuf[0..rn], b"hello kuda cells v0.6.0\n"), "unpacked content must match")
+
+    // Tamper detection: flipping 1 payload byte fails VerifyFile.
+    let tamper_path = format(b_tmp[..], "{root}/tamper.cell").unwrap_or("")
+    assert(copyFileBytes(cell_path, tamper_path).err == 0)
+    let tfd = fs.open_rw(tamper_path).unwrap_or(-1)
+    assert(tfd >= 0)
+    var one: [1]u8
+    assert(fs.pread(tfd, hdr.payload_offset, one[..]).err == 0)
+    one[0] = one[0] ^ 0x01u8
+    assert(fs.pwrite(tfd, hdr.payload_offset, one[..]).err == 0)
+    fs.close(tfd)
+    let bad_ver = format.VerifyFile(tamper_path, "")
+    assert(bad_ver.err != 0, "flipping 1 payload byte must fail VerifyFile")
+
+    // Delta base_abi_hash mismatch fails closed.
+    let delta_ok_path = format(b_dok[..], "{root}/delta-ok.cellpack").unwrap_or("")
+    let delta_bad_path = format(b_dbad[..], "{root}/delta-bad.cellpack").unwrap_or("")
+    let dok = format.PackDir(src_dir, delta_ok_path, "delta-ok", "cellpack", "dev", false, false, true, abi_base[..], empty_wh[..])
+    assert(dok.err == 0 && (dok.val.flags & format.FLAG_CELLPACK_DELTA) != 0u32, "delta flag must be set")
+    assert(format.VerifyFile(delta_ok_path, cell_path).err == 0, "matching delta ABI hash must pass")
+    let dbad = format.PackDir(src_dir, delta_bad_path, "delta-bad", "cellpack", "dev", false, false, true, abi_other[..], empty_wh[..])
+    assert(dbad.err == 0)
+    assert(format.VerifyFile(delta_bad_path, cell_path).err != 0, "mismatched delta base_abi_hash must fail closed")
+
+    // Hugepage alignment flag sets 2 MiB alignment and aligned payload_offset.
+    let hp_path = format(b_hp[..], "{root}/huge.cell").unwrap_or("")
+    let hp = format.PackDir(src_dir, hp_path, "huge", "cell", "dev", false, true, false, abi_base[..], empty_wh[..])
+    assert(hp.err == 0, "hugepage PackDir must succeed")
+    assert((hp.val.flags & format.FLAG_HUGEPAGE_ALIGNED) != 0u32, "FLAG_HUGEPAGE_ALIGNED must be set")
+    assert(hp.val.alignment == format.HUGEPAGE_SIZE, "alignment must be 2 MiB")
+    assert((hp.val.payload_offset % format.HUGEPAGE_SIZE) == 0u64, "payload_offset must be 2 MiB aligned")
+    assert(format.VerifyFile(hp_path, "").err == 0, "hugepage artifact must verify")
+}

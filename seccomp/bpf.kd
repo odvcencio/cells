@@ -1,0 +1,368 @@
+// pkg seccomp — zero-allocation Classic/cBPF seccomp(SECCOMP_SET_MODE_FILTER)
+// syscall capability filter builder matching Cells TierHardened and NetworkPolicy.
+pkg seccomp
+
+const (
+    NET_NONE: i32 = 0
+    NET_GATEWAY: i32 = 1
+    NET_HOST: i32 = 2
+    BPF_MAX_INSNS: usize = 128
+
+    // Linux UAPI cBPF instruction encodings.
+    BPF_LD: u16 = 0x00
+    BPF_ALU: u16 = 0x04
+    BPF_JMP: u16 = 0x05
+    BPF_RET: u16 = 0x06
+    BPF_W: u16 = 0x00
+    BPF_ABS: u16 = 0x20
+    BPF_AND: u16 = 0x50
+    BPF_JEQ: u16 = 0x10
+    BPF_JGE: u16 = 0x30
+    BPF_K: u16 = 0x00
+
+    // Linux UAPI audit architectures & seccomp constants.
+    AUDIT_ARCH_X86_64: u32 = 0xc000003e
+    AUDIT_ARCH_AARCH64: u32 = 0xc00000b7
+    X32_SYSCALL_BIT: u32 = 0x40000000
+
+    SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000
+    SECCOMP_RET_ERRNO: u32 = 0x00050000
+    SECCOMP_RET_ALLOW: u32 = 0x7fff0000
+    SECCOMP_RET_DATA: u32 = 0x0000ffff
+
+    // struct seccomp_data field offsets.
+    SECCOMP_OFF_NR: u32 = 0
+    SECCOMP_OFF_ARCH: u32 = 4
+    SECCOMP_OFF_ARG0: u32 = 16
+    SECCOMP_OFF_ARG1: u32 = 24
+
+    // Linux errno & socket constants.
+    LINUX_EPERM: u32 = 1
+    LINUX_ENOSYS: u32 = 38
+    LINUX_AF_UNIX: u32 = 1
+    LINUX_AF_PACKET: u32 = 17
+    LINUX_AF_ALG: u32 = 38
+    LINUX_AF_XDP: u32 = 44
+    LINUX_SOCK_RAW: u32 = 3
+
+    // Local error codes.
+    ERR_E2BIG: i32 = 7
+    ERR_INVAL: i32 = 22
+    ERR_RANGE: i32 = 34
+
+    // Internal two-pass jump labels.
+    LBL_NEXT: u8 = 0
+    LBL_ALLOW: u8 = 1
+    LBL_DENY_EPERM: u8 = 2
+    LBL_DENY_ENOSYS: u8 = 3
+    LBL_KILL_ARCH: u8 = 4
+    LBL_CHECK_SOCK: u8 = 5
+)
+
+struct BpfBuilder {
+    code: [128]u16,
+    jt_lbl: [128]u8,
+    jf_lbl: [128]u8,
+    k: [128]u32,
+    is_jmp: [128]bool,
+    label_pc: [6]u32,
+    len: usize,
+}
+
+// PackFilter encodes a Linux UAPI struct sock_filter into one little-endian u64:
+// u16 code (bits 0..15), u8 jt (16..23), u8 jf (24..31), u32 k (32..63).
+func PackFilter(code: u16, jt: u8, jf: u8, k: u32) -> u64 {
+    return (code as u64) | ((jt as u64) << 16) | ((jf as u64) << 24) | ((k as u64) << 32)
+}
+
+func emitStmt(b: &mut BpfBuilder, code: u16, k: u32) -> !void {
+    guard b.len < BPF_MAX_INSNS else {
+        fail ERR_E2BIG
+    }
+    let idx = b.len
+    b.code[idx] = code
+    b.jt_lbl[idx] = LBL_NEXT
+    b.jf_lbl[idx] = LBL_NEXT
+    b.k[idx] = k
+    b.is_jmp[idx] = false
+    b.len = idx + 1
+}
+
+func emitJmp(b: &mut BpfBuilder, code: u16, k: u32, jt: u8, jf: u8) -> !void {
+    guard b.len < BPF_MAX_INSNS else {
+        fail ERR_E2BIG
+    }
+    let idx = b.len
+    b.code[idx] = code
+    b.jt_lbl[idx] = jt
+    b.jf_lbl[idx] = jf
+    b.k[idx] = k
+    b.is_jmp[idx] = true
+    b.len = idx + 1
+}
+
+func resolveFilter(b: &BpfBuilder, mut out: []mut u64) -> !usize {
+    guard out.len >= b.len else {
+        fail ERR_RANGE
+    }
+    for pc in 0..b.len {
+        var jt: u8 = 0
+        var jf: u8 = 0
+        if b.is_jmp[pc] {
+            let jt_lbl = b.jt_lbl[pc]
+            if jt_lbl != LBL_NEXT {
+                let target = b.label_pc[jt_lbl as usize] as usize
+                guard target >= pc + 1 && (target - (pc + 1)) <= 255 else {
+                    fail ERR_RANGE
+                }
+                jt = (target - (pc + 1)) as u8
+            }
+            let jf_lbl = b.jf_lbl[pc]
+            if jf_lbl != LBL_NEXT {
+                let target = b.label_pc[jf_lbl as usize] as usize
+                guard target >= pc + 1 && (target - (pc + 1)) <= 255 else {
+                    fail ERR_RANGE
+                }
+                jf = (target - (pc + 1)) as u8
+            }
+        }
+        out[pc] = PackFilter(b.code[pc], jt, jf, b.k[pc])
+    }
+    return b.len
+}
+
+func validNetMode(net_mode: i32) -> bool {
+    return net_mode == NET_NONE || net_mode == NET_GATEWAY || net_mode == NET_HOST
+}
+
+func emitSocketAndTerminals(b: &mut BpfBuilder, net_mode: i32) -> !void {
+    // Default path for non-blocked syscalls: ALLOW.
+    b.label_pc[LBL_ALLOW as usize] = b.len as u32
+    emitStmt(b, BPF_RET | BPF_K, SECCOMP_RET_ALLOW)?
+
+    // SYS_socket(domain, type, protocol) capability block.
+    b.label_pc[LBL_CHECK_SOCK as usize] = b.len as u32
+    // Always block SOCK_RAW (mask off SOCK_CLOEXEC / SOCK_NONBLOCK in args[1]).
+    emitStmt(b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARG1)?
+    emitStmt(b, BPF_ALU | BPF_AND | BPF_K, 0x0f)?
+    emitJmp(b, BPF_JMP | BPF_JEQ | BPF_K, LINUX_SOCK_RAW, LBL_DENY_EPERM, LBL_NEXT)?
+
+    // Inspect socket domain (args[0]).
+    emitStmt(b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARG0)?
+    if net_mode == NET_NONE || net_mode == NET_GATEWAY {
+        // Only AF_UNIX permitted (Plan 9 cap9p / EgressGateway Unix socket).
+        emitJmp(b, BPF_JMP | BPF_JEQ | BPF_K, LINUX_AF_UNIX, LBL_NEXT, LBL_DENY_EPERM)?
+    } else {
+        // NET_HOST: deny AF_PACKET (17), AF_ALG (38), AF_XDP (44).
+        emitJmp(b, BPF_JMP | BPF_JEQ | BPF_K, LINUX_AF_PACKET, LBL_DENY_EPERM, LBL_NEXT)?
+        emitJmp(b, BPF_JMP | BPF_JEQ | BPF_K, LINUX_AF_ALG, LBL_DENY_EPERM, LBL_NEXT)?
+        emitJmp(b, BPF_JMP | BPF_JEQ | BPF_K, LINUX_AF_XDP, LBL_DENY_EPERM, LBL_NEXT)?
+    }
+    emitStmt(b, BPF_RET | BPF_K, SECCOMP_RET_ALLOW)?
+
+    // Terminal verdict blocks (all targets strictly forward).
+    b.label_pc[LBL_DENY_EPERM as usize] = b.len as u32
+    emitStmt(b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (LINUX_EPERM & SECCOMP_RET_DATA))?
+
+    b.label_pc[LBL_DENY_ENOSYS as usize] = b.len as u32
+    emitStmt(b, BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (LINUX_ENOSYS & SECCOMP_RET_DATA))?
+
+    b.label_pc[LBL_KILL_ARCH as usize] = b.len as u32
+    emitStmt(b, BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)?
+}
+
+// BuildFilterX86_64 compiles the TierHardened seccomp-BPF program for Linux x86-64.
+// Exact instruction-for-instruction parity with v0.5.0 cells_seccomp_bpf.h:
+// 52 instructions for NET_NONE/NET_GATEWAY and 54 instructions for NET_HOST
+// when post_pivot == true and block_io_uring == true.
+func BuildFilterX86_64(net_mode: i32, post_pivot: bool, block_io_uring: bool, mut out: []mut u64) -> !usize {
+    guard validNetMode(net_mode) else {
+        fail ERR_INVAL
+    }
+    var b: BpfBuilder
+    b.len = 0
+
+    // 1. Validate AUDIT_ARCH_X86_64 (defeats int 0x80 IA32 aliasing).
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARCH)?
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, LBL_NEXT, LBL_KILL_ARCH)?
+
+    // 2. Load syscall number and reject x32 ABI bit (>= 0x40000000).
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_NR)?
+    emitJmp(&mut b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, LBL_DENY_EPERM, LBL_NEXT)?
+
+    // 3. Route SYS_socket (41) to argument capability inspector.
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, 41, LBL_CHECK_SOCK, LBL_NEXT)?
+
+    // 4. 21 always-denied attack-surface & escape syscalls -> EPERM.
+    let always_deny: [21]u32 = [
+        246, // kexec_load
+        320, // kexec_file_load
+        321, // bpf
+        323, // userfaultfd
+        298, // perf_event_open
+        101, // ptrace
+        310, // process_vm_readv
+        311, // process_vm_writev
+        175, // init_module
+        313, // finit_module
+        176, // delete_module
+        304, // open_by_handle_at
+        248, // add_key
+        249, // request_key
+        250, // keyctl
+        163, // acct
+        167, // swapon
+        168, // swapoff
+        169, // reboot
+        172, // iopl
+        173, // ioperm
+    ]
+    for i in 0..21 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, always_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+    }
+
+    // 5. 13 post-pivot mount/namespace seal syscalls -> EPERM.
+    if post_pivot {
+        let post_pivot_deny: [13]u32 = [
+            165, // mount
+            166, // umount2
+            155, // pivot_root
+            161, // chroot
+            272, // unshare
+            308, // setns
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            431, // fsconfig
+            432, // fsmount
+            433, // fspick
+            442, // mount_setattr
+        ]
+        for i in 0..13 {
+            emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, post_pivot_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+        }
+    }
+
+    // 6. 3 optional io_uring syscalls -> ENOSYS (graceful epoll fallback).
+    if block_io_uring {
+        let uring_deny: [3]u32 = [425, 426, 427]
+        for i in 0..3 {
+            emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, uring_deny[i], LBL_DENY_ENOSYS, LBL_NEXT)?
+        }
+    }
+
+    emitSocketAndTerminals(&mut b, net_mode)?
+    return resolveFilter(&b, out)
+}
+
+// BuildFilterArm64 compiles the equivalent TierHardened seccomp-BPF program
+// for Linux arm64/aarch64 (no x86 iopl/ioperm syscalls).
+func BuildFilterArm64(net_mode: i32, post_pivot: bool, block_io_uring: bool, mut out: []mut u64) -> !usize {
+    guard validNetMode(net_mode) else {
+        fail ERR_INVAL
+    }
+    var b: BpfBuilder
+    b.len = 0
+
+    // 1. Validate AUDIT_ARCH_AARCH64.
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARCH)?
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, LBL_NEXT, LBL_KILL_ARCH)?
+
+    // 2. Load syscall number and reject invalid high ABI bits (>= 0x40000000).
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_NR)?
+    emitJmp(&mut b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, LBL_DENY_EPERM, LBL_NEXT)?
+
+    // 3. Route SYS_socket (198) to argument capability inspector.
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, 198, LBL_CHECK_SOCK, LBL_NEXT)?
+
+    // 4. 19 always-denied attack-surface & escape syscalls -> EPERM.
+    let always_deny: [19]u32 = [
+        104, // kexec_load
+        294, // kexec_file_load
+        280, // bpf
+        282, // userfaultfd
+        241, // perf_event_open
+        117, // ptrace
+        270, // process_vm_readv
+        271, // process_vm_writev
+        105, // init_module
+        273, // finit_module
+        106, // delete_module
+        265, // open_by_handle_at
+        217, // add_key
+        218, // request_key
+        219, // keyctl
+        89,  // acct
+        224, // swapon
+        225, // swapoff
+        142, // reboot
+    ]
+    for i in 0..19 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, always_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+    }
+
+    // 5. 13 post-pivot mount/namespace seal syscalls -> EPERM.
+    if post_pivot {
+        let post_pivot_deny: [13]u32 = [
+            40,  // mount
+            39,  // umount2
+            41,  // pivot_root
+            51,  // chroot
+            97,  // unshare
+            268, // setns
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            431, // fsconfig
+            432, // fsmount
+            433, // fspick
+            442, // mount_setattr
+        ]
+        for i in 0..13 {
+            emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, post_pivot_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+        }
+    }
+
+    // 6. 3 optional io_uring syscalls -> ENOSYS.
+    if block_io_uring {
+        let uring_deny: [3]u32 = [425, 426, 427]
+        for i in 0..3 {
+            emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, uring_deny[i], LBL_DENY_ENOSYS, LBL_NEXT)?
+        }
+    }
+
+    emitSocketAndTerminals(&mut b, net_mode)?
+    return resolveFilter(&b, out)
+}
+
+// BuildFilterForArch dispatches to the builder matching an architecture name.
+func BuildFilterForArch(arch: str, net_mode: i32, post_pivot: bool, block_io_uring: bool, mut out: []mut u64) -> !usize {
+    if arch == "amd64" || arch == "x86_64" {
+        return BuildFilterX86_64(net_mode, post_pivot, block_io_uring, out)
+    }
+    if arch == "arm64" || arch == "aarch64" {
+        return BuildFilterArm64(net_mode, post_pivot, block_io_uring, out)
+    }
+    fail ERR_INVAL
+}
+
+// BuildFilter builds the seccomp-BPF filter for the default Linux x86-64 target.
+func BuildFilter(net_mode: i32, post_pivot: bool, block_io_uring: bool, mut out: []mut u64) -> !usize {
+    return BuildFilterX86_64(net_mode, post_pivot, block_io_uring, out)
+}
+
+// Install builds the filter into a stack [128]u64 buffer and installs it into
+// the calling kernel task via proc.cell_seccomp (zero heap allocations).
+func Install(net_mode: i32, post_pivot: bool, block_io_uring: bool) -> !void uses /proc:exec {
+    var insns: [128]u64
+    let n = BuildFilter(net_mode, post_pivot, block_io_uring, insns[..])?
+    proc.cell_seccomp(insns[0..n])?
+}
+
+// InstallForArch builds the architecture-specific filter and installs it via
+// proc.cell_seccomp (zero heap allocations).
+func InstallForArch(arch: str, net_mode: i32, post_pivot: bool, block_io_uring: bool) -> !void uses /proc:exec {
+    var insns: [128]u64
+    let n = BuildFilterForArch(arch, net_mode, post_pivot, block_io_uring, insns[..])?
+    proc.cell_seccomp(insns[0..n])?
+}

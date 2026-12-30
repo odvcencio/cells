@@ -1,0 +1,10 @@
+[package]
+name = "cells"
+version = "0.6.0"
+edition = "2026"
+
+[capabilities]
+allow = ["/fs:rw", "/env:ro", "/clock:ro", "/proc:exec", "/io/stdout:wo", "/io/stderr:wo", "/rand:ro", "/net:rw", "/proc/fork:ctl"]
+
+[targets]
+enabled = ["bin", "native"]

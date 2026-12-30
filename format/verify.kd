@@ -1,0 +1,731 @@
+// pkg format — zero-allocation CELLBIN\x01 verifier, inspector, and safe unpacker.
+pkg format
+
+import std.crypto
+import std.flate
+import std.fs as stdfs
+import std.hex
+import std.json
+import std.text
+
+const (
+    VERIFY_MANIFEST_CAP: usize = 65536
+    VERIFY_TOC_CAP: usize = 262144
+    VERIFY_SEEN_CAP: usize = 65536
+    VERIFY_MAX_ENTRIES: usize = 2048
+    VERIFY_CHUNK_CAP: usize = 16384
+)
+
+struct VerifyScratch {
+    page0: [4096]u8,
+    manifest: [65536]u8,
+    toc: [262144]u8,
+    seen_paths: [65536]u8,
+    seen_off: [2048]u32,
+    seen_len: [2048]u16,
+    seen_count: usize,
+    chunk: [16384]u8,
+    path_buf: [4096]u8,
+    target_buf: [4096]u8,
+    full_buf: [4096]u8,
+    parent_buf: [4096]u8,
+}
+
+struct ParsedEntry {
+    path_len: usize,
+    target_len: usize,
+    kind: u8,
+    mode: u32,
+    offset: u64,
+    packed_len: u64,
+    raw_len: u64,
+    sha256_pref: [71]u8,
+    sha256_len: usize,
+    compressed: bool,
+}
+
+var g_verify: VerifyScratch
+var g_flate: flate.Reader
+
+func readExactAt(fd: i32, off: u64, mut dst: []mut u8) -> !void uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let n = fs.pread(fd, off + (got as u64), dst[got..dst.len])?
+        guard n > 0 else {
+            fail ERR_BADMSG
+        }
+        got += n
+    }
+}
+
+func seenReset() {
+    g_verify.seen_count = 0
+}
+
+func seenInsert(path: []u8) -> !void {
+    for i in 0..g_verify.seen_count {
+        let off = g_verify.seen_off[i] as usize
+        let n = g_verify.seen_len[i] as usize
+        if BytesEqual(g_verify.seen_paths[off..off + n], path) {
+            fail ERR_EXIST
+        }
+    }
+    guard g_verify.seen_count < VERIFY_MAX_ENTRIES else {
+        fail ERR_FBIG
+    }
+    var used: usize = 0
+    if g_verify.seen_count > 0 {
+        let prev = g_verify.seen_count - 1
+        used = (g_verify.seen_off[prev] as usize) + (g_verify.seen_len[prev] as usize)
+    }
+    guard path.len <= 65535 && path.len <= VERIFY_SEEN_CAP - used else {
+        fail ERR_NOSPC
+    }
+    for i in 0..path.len {
+        g_verify.seen_paths[used + i] = path[i]
+    }
+    let idx = g_verify.seen_count
+    g_verify.seen_off[idx] = used as u32
+    g_verify.seen_len[idx] = path.len as u16
+    g_verify.seen_count = idx + 1
+}
+
+func parseManifestMaxDisk(manifest: []u8) -> !i64 {
+    let it_res = json.NewObjIter(manifest)
+    if it_res.err != 0 {
+        fail ERR_BADMSG
+    }
+    var it = it_res.val
+    var max_disk: i64 = 0
+    while true {
+        let er = it.Next()
+        if er.err != 0 {
+            fail ERR_BADMSG
+        }
+        let kv = er.val
+        if kv.key.len == 0 {
+            break
+        }
+        var key_buf: [64]u8
+        let uk = json.UnescapeString(kv.key, key_buf[..])
+        if uk.err != 0 {
+            continue
+        }
+        if BytesEqual(uk.val, b"profile") {
+            let pit_res = json.NewObjIter(kv.value)
+            if pit_res.err != 0 {
+                fail ERR_BADMSG
+            }
+            var pit = pit_res.val
+            while true {
+                let per = pit.Next()
+                if per.err != 0 {
+                    fail ERR_BADMSG
+                }
+                let pkv = per.val
+                if pkv.key.len == 0 {
+                    break
+                }
+                var pkey_buf: [64]u8
+                let puk = json.UnescapeString(pkv.key, pkey_buf[..])
+                if puk.err != 0 {
+                    continue
+                }
+                if BytesEqual(puk.val, b"max_disk_bytes") {
+                    let ir = json.ReadI64(pkv.value, 0)
+                    if ir.err == 0 {
+                        max_disk = ir.val.val
+                    }
+                }
+            }
+        }
+    }
+    return max_disk
+}
+
+func parseEntryObject(obj_json: []u8, mut out: &mut ParsedEntry) -> !void {
+    out.path_len = 0
+    out.target_len = 0
+    out.kind = 255
+    out.mode = 0
+    out.offset = 0
+    out.packed_len = 0
+    out.raw_len = 0
+    out.sha256_len = 0
+    out.compressed = false
+
+    let it_res = json.NewObjIter(obj_json)
+    if it_res.err != 0 {
+        fail ERR_BADMSG
+    }
+    var it = it_res.val
+    var has_path = false
+    var has_kind = false
+
+    while true {
+        let er = it.Next()
+        if er.err != 0 {
+            fail ERR_BADMSG
+        }
+        let kv = er.val
+        if kv.key.len == 0 {
+            break
+        }
+        var key_buf: [64]u8
+        let uk = json.UnescapeString(kv.key, key_buf[..])
+        if uk.err != 0 {
+            fail ERR_BADMSG
+        }
+        let key = uk.val
+        if BytesEqual(key, b"path") {
+            let up = json.UnescapeString(kv.value, g_verify.path_buf[..])
+            if up.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.path_len = up.val.len
+            has_path = true
+        } else if BytesEqual(key, b"kind") {
+            var kbuf: [32]u8
+            let uknd = json.UnescapeString(kv.value, kbuf[..])
+            if uknd.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.kind = ParseEntryKind(uknd.val)?
+            has_kind = true
+        } else if BytesEqual(key, b"mode") {
+            let ur = json.ReadU64(kv.value)
+            if ur.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.mode = ur.val as u32
+        } else if BytesEqual(key, b"target") {
+            let ut = json.UnescapeString(kv.value, g_verify.target_buf[..])
+            if ut.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.target_len = ut.val.len
+        } else if BytesEqual(key, b"offset") {
+            let ur = json.ReadU64(kv.value)
+            if ur.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.offset = ur.val
+        } else if BytesEqual(key, b"packed_len") {
+            let ur = json.ReadU64(kv.value)
+            if ur.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.packed_len = ur.val
+        } else if BytesEqual(key, b"raw_len") {
+            let ur = json.ReadU64(kv.value)
+            if ur.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.raw_len = ur.val
+        } else if BytesEqual(key, b"sha256") {
+            let us = json.UnescapeString(kv.value, out.sha256_pref[..])
+            if us.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.sha256_len = us.val.len
+        } else if BytesEqual(key, b"compressed") {
+            let br = json.ReadBool(kv.value, 0)
+            if br.err != 0 {
+                fail ERR_BADMSG
+            }
+            out.compressed = br.val.val
+        }
+    }
+
+    guard has_path && has_kind else {
+        fail ERR_BADMSG
+    }
+}
+
+func checkHeaderBounds(hdr: &CellHeader, file_size: u64) -> !void {
+    guard file_size >= (HEADER_SIZE as u64) else {
+        fail ERR_BADMSG
+    }
+    guard hdr.manifest_offset <= file_size && hdr.manifest_length <= file_size - hdr.manifest_offset else {
+        fail ERR_BADMSG
+    }
+    guard hdr.entry_toc_offset <= file_size && hdr.entry_toc_size <= file_size - hdr.entry_toc_offset else {
+        fail ERR_BADMSG
+    }
+    guard hdr.payload_offset <= file_size && hdr.payload_length <= file_size - hdr.payload_offset else {
+        fail ERR_BADMSG
+    }
+    guard hdr.manifest_length <= (VERIFY_MANIFEST_CAP as u64) else {
+        fail ERR_FBIG
+    }
+    guard hdr.entry_toc_size <= (VERIFY_TOC_CAP as u64) else {
+        fail ERR_FBIG
+    }
+}
+
+func verifyAndWriteEntryPayload(
+    art_fd: i32,
+    pay_base: u64,
+    ent: &ParsedEntry,
+    out_fd: i32,
+    write_out: bool,
+) -> !void uses /fs:rw {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var out_off: u64 = 0
+    var produced: u64 = 0
+    var rem = ent.packed_len
+    var src_off = pay_base + ent.offset
+
+    if ent.compressed {
+        flate.StartGzip(&mut g_flate)
+        while rem > 0 {
+            let step = min(rem, VERIFY_CHUNK_CAP as u64) as usize
+            readExactAt(art_fd, src_off, g_verify.chunk[0..step])?
+            src_off += step as u64
+            rem -= step as u64
+            var at: usize = 0
+            while true {
+                let nr = flate.Next(&mut g_flate, g_verify.chunk[at..step])
+                if nr.err != 0 {
+                    fail ERR_BADMSG
+                }
+                at += nr.val
+                let part = flate.Output(&g_flate)
+                if part.len == 0 && at == step {
+                    break
+                }
+                if part.len > 0 {
+                    guard part.len as u64 <= ent.raw_len - produced else {
+                        fail ERR_FBIG
+                    }
+                    crypto.Sha256Update(&mut st, part)
+                    if write_out {
+                        out_off = writeAllAt(out_fd, out_off, part)?
+                    }
+                    produced += part.len as u64
+                }
+            }
+        }
+        // Drain final empty slice and verify trailer CRC/length.
+        while true {
+            let nr = flate.Next(&mut g_flate, b"")
+            if nr.err != 0 {
+                fail ERR_BADMSG
+            }
+            let part = flate.Output(&g_flate)
+            if part.len == 0 {
+                break
+            }
+            guard part.len as u64 <= ent.raw_len - produced else {
+                fail ERR_FBIG
+            }
+            crypto.Sha256Update(&mut st, part)
+            if write_out {
+                out_off = writeAllAt(out_fd, out_off, part)?
+            }
+            produced += part.len as u64
+        }
+        let fin = flate.Finish(&g_flate)
+        if fin.err != 0 {
+            fail ERR_BADMSG
+        }
+    } else {
+        while rem > 0 {
+            let step = min(rem, VERIFY_CHUNK_CAP as u64) as usize
+            readExactAt(art_fd, src_off, g_verify.chunk[0..step])?
+            src_off += step as u64
+            rem -= step as u64
+            crypto.Sha256Update(&mut st, g_verify.chunk[0..step])
+            if write_out {
+                out_off = writeAllAt(out_fd, out_off, g_verify.chunk[0..step])?
+            }
+            produced += step as u64
+        }
+    }
+
+    guard produced == ent.raw_len else {
+        fail ERR_BADMSG
+    }
+
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    var got_pref: [71]u8
+    let tag = b"sha256:"
+    for i in 0..7 {
+        got_pref[i] = tag[i]
+    }
+    let hn = hex.Encode(dig.bytes[..], got_pref[7..71])
+    if hn.err != 0 {
+        fail ERR_IO
+    }
+    guard ent.sha256_len == 71 && crypto.ConstTimeEq(got_pref[0..71], ent.sha256_pref[0..71]) else {
+        fail ERR_BADMSG
+    }
+}
+
+func verifyEntryPayloadRO(art_fd: i32, pay_base: u64, ent: &ParsedEntry) -> !void uses /fs:ro {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var produced: u64 = 0
+    var rem = ent.packed_len
+    var src_off = pay_base + ent.offset
+
+    if ent.compressed {
+        flate.StartGzip(&mut g_flate)
+        while rem > 0 {
+            let step = min(rem, VERIFY_CHUNK_CAP as u64) as usize
+            readExactAt(art_fd, src_off, g_verify.chunk[0..step])?
+            src_off += step as u64
+            rem -= step as u64
+            var at: usize = 0
+            while true {
+                let nr = flate.Next(&mut g_flate, g_verify.chunk[at..step])
+                if nr.err != 0 {
+                    fail ERR_BADMSG
+                }
+                at += nr.val
+                let part = flate.Output(&g_flate)
+                if part.len == 0 && at == step {
+                    break
+                }
+                if part.len > 0 {
+                    guard part.len as u64 <= ent.raw_len - produced else {
+                        fail ERR_FBIG
+                    }
+                    crypto.Sha256Update(&mut st, part)
+                    produced += part.len as u64
+                }
+            }
+        }
+        while true {
+            let nr = flate.Next(&mut g_flate, b"")
+            if nr.err != 0 {
+                fail ERR_BADMSG
+            }
+            let part = flate.Output(&g_flate)
+            if part.len == 0 {
+                break
+            }
+            guard part.len as u64 <= ent.raw_len - produced else {
+                fail ERR_FBIG
+            }
+            crypto.Sha256Update(&mut st, part)
+            produced += part.len as u64
+        }
+        let fin = flate.Finish(&g_flate)
+        if fin.err != 0 {
+            fail ERR_BADMSG
+        }
+    } else {
+        while rem > 0 {
+            let step = min(rem, VERIFY_CHUNK_CAP as u64) as usize
+            readExactAt(art_fd, src_off, g_verify.chunk[0..step])?
+            src_off += step as u64
+            rem -= step as u64
+            crypto.Sha256Update(&mut st, g_verify.chunk[0..step])
+            produced += step as u64
+        }
+    }
+
+    guard produced == ent.raw_len else {
+        fail ERR_BADMSG
+    }
+
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    var got_pref: [71]u8
+    let tag = b"sha256:"
+    for i in 0..7 {
+        got_pref[i] = tag[i]
+    }
+    let hn = hex.Encode(dig.bytes[..], got_pref[7..71])
+    if hn.err != 0 {
+        fail ERR_IO
+    }
+    guard ent.sha256_len == 71 && crypto.ConstTimeEq(got_pref[0..71], ent.sha256_pref[0..71]) else {
+        fail ERR_BADMSG
+    }
+}
+
+// VerifyFile checks header bounds, manifest JSON, optional delta base_abi_hash match,
+// TOC integrity, duplicate/path/symlink safety, per-entry SHA-256, and Merkle root.
+func VerifyFile(artifact_path: str, base_path: str) -> !CellHeader uses /fs:ro {
+    let fd = fs.open_ro(artifact_path)?
+    defer fs.close(fd)
+    let file_size = fs.fsize(fd)?
+    guard file_size >= (HEADER_SIZE as u64) else {
+        fail ERR_BADMSG
+    }
+    readExactAt(fd, 0, g_verify.page0[..])?
+    let hdr = DecodeHeader(g_verify.page0[..])?
+    checkHeaderBounds(&hdr, file_size)?
+
+    let mlen = hdr.manifest_length as usize
+    readExactAt(fd, hdr.manifest_offset, g_verify.manifest[0..mlen])?
+    let max_disk = parseManifestMaxDisk(g_verify.manifest[0..mlen])?
+
+    if base_path.len > 0 {
+        let bfd = fs.open_ro(base_path)?
+        defer fs.close(bfd)
+        let bsize = fs.fsize(bfd)?
+        guard bsize >= (HEADER_SIZE as u64) else {
+            fail ERR_BADMSG
+        }
+        var bpage: [152]u8
+        readExactAt(bfd, 0, bpage[..])?
+        let bhdr = DecodeHeader(bpage[..])?
+        guard crypto.ConstTimeEq(hdr.base_abi_hash[..], bhdr.base_abi_hash[..]) else {
+            fail ERR_PROTO
+        }
+    }
+
+    let tlen = hdr.entry_toc_size as usize
+    readExactAt(fd, hdr.entry_toc_offset, g_verify.toc[0..tlen])?
+    let ait_res = json.NewArrIter(g_verify.toc[0..tlen])
+    if ait_res.err != 0 {
+        fail ERR_BADMSG
+    }
+    var ait = ait_res.val
+
+    seenReset()
+    var merkle_st: crypto.Sha256State
+    MerkleInit(&mut merkle_st)
+    var total_unpacked: u64 = 0
+    var count: u64 = 0
+    let max_u64: u64 = 18446744073709551615
+
+    while true {
+        let elem_res = ait.Next()
+        if elem_res.err != 0 {
+            fail ERR_BADMSG
+        }
+        if elem_res.val.len == 0 {
+            break
+        }
+        var ent: ParsedEntry
+        parseEntryObject(elem_res.val, &mut ent)?
+        let p = g_verify.path_buf[0..ent.path_len]
+        let tgt = g_verify.target_buf[0..ent.target_len]
+
+        guard IsSafeRelPath(p) else {
+            fail ERR_PERM
+        }
+        seenInsert(p)?
+
+        if ent.kind == ENTRY_SYMLINK {
+            guard !SymlinkEscapesRoot(p, tgt) else {
+                fail ERR_PERM
+            }
+        }
+        guard ent.packed_len <= MAX_ENTRY_BYTES && ent.raw_len <= MAX_ENTRY_BYTES else {
+            fail ERR_FBIG
+        }
+        guard total_unpacked <= max_u64 - ent.raw_len else {
+            fail ERR_OVERFLOW
+        }
+        total_unpacked += ent.raw_len
+
+        if max_disk > 0 {
+            let budget = max_disk as u64
+            guard total_unpacked <= budget && hdr.unpacked_bytes <= budget else {
+                fail ERR_FBIG
+            }
+        }
+
+        MerkleAddEntry(&mut merkle_st, ent.kind, p, ent.mode, ent.raw_len, ent.sha256_pref[0..ent.sha256_len], tgt)
+
+        if ent.kind == ENTRY_FILE {
+            guard ent.offset <= hdr.payload_length && ent.packed_len <= hdr.payload_length - ent.offset else {
+                fail ERR_BADMSG
+            }
+            verifyEntryPayloadRO(fd, hdr.payload_offset, &ent)?
+        }
+        count += 1
+    }
+
+    guard count == hdr.entry_count else {
+        fail ERR_BADMSG
+    }
+
+    var got_root: [32]u8
+    MerkleFinish(&mut merkle_st, got_root[..])?
+    guard crypto.ConstTimeEq(got_root[..], hdr.merkle_root[..]) else {
+        fail ERR_BADMSG
+    }
+    return hdr
+}
+
+// InspectFile formats artifact header metadata as JSON or human-readable text into out.
+func InspectFile(artifact_path: str, json_mode: bool, mut out: []mut u8) -> !usize uses /fs:ro {
+    let fd = fs.open_ro(artifact_path)?
+    defer fs.close(fd)
+    let file_size = fs.fsize(fd)?
+    guard file_size >= (HEADER_SIZE as u64) else {
+        fail ERR_BADMSG
+    }
+    readExactAt(fd, 0, g_verify.page0[..])?
+    let hdr = DecodeHeader(g_verify.page0[..])?
+    checkHeaderBounds(&hdr, file_size)?
+
+    var merkle_hex: [64]u8
+    var abi_hex: [64]u8
+    let mhr = hex.Encode(hdr.merkle_root[..], merkle_hex[..])
+    let ahr = hex.Encode(hdr.base_abi_hash[..], abi_hex[..])
+    if mhr.err != 0 || ahr.err != 0 {
+        fail ERR_IO
+    }
+
+    if json_mode {
+        var w = json.JsonInit(out.len)
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"path")
+        json.StrVal(&mut w, out, artifact_path.bytes())
+        json.Key(&mut w, out, b"version")
+        json.U64Val(&mut w, out, hdr.version as u64)
+        json.Key(&mut w, out, b"flags")
+        json.U64Val(&mut w, out, hdr.flags as u64)
+        json.Key(&mut w, out, b"alignment")
+        json.U64Val(&mut w, out, hdr.alignment)
+        json.Key(&mut w, out, b"entry_count")
+        json.U64Val(&mut w, out, hdr.entry_count)
+        json.Key(&mut w, out, b"payload_offset")
+        json.U64Val(&mut w, out, hdr.payload_offset)
+        json.Key(&mut w, out, b"payload_length")
+        json.U64Val(&mut w, out, hdr.payload_length)
+        json.Key(&mut w, out, b"unpacked_bytes")
+        json.U64Val(&mut w, out, hdr.unpacked_bytes)
+        json.Key(&mut w, out, b"merkle_root")
+        json.StrVal(&mut w, out, merkle_hex[..])
+        json.Key(&mut w, out, b"base_abi_hash")
+        json.StrVal(&mut w, out, abi_hex[..])
+        json.ObjEnd(&mut w, out)
+        let txt = json.JsonText(&w, out)
+        if txt.err != 0 {
+            fail ERR_NOSPC
+        }
+        return txt.val.len
+    }
+
+    let formatted = format(
+        out,
+        "artifact: {artifact_path}\nversion: {}\nflags: {}\nalignment: {}\nentries: {}\npayload_offset: {}\npayload_length: {}\nunpacked_bytes: {}\nmerkle_root: sha256:{}\nbase_abi_hash: sha256:{}\n",
+        hdr.version,
+        hdr.flags,
+        hdr.alignment,
+        hdr.entry_count,
+        hdr.payload_offset,
+        hdr.payload_length,
+        hdr.unpacked_bytes,
+        str.from_bytes(merkle_hex[..]),
+        str.from_bytes(abi_hex[..]),
+    )
+    if formatted.is_none() {
+        fail ERR_NOSPC
+    }
+    return formatted.unwrap_or("").len
+}
+
+func removeTargetNoFollow(path: str) uses /fs:rw {
+    let mres = fs.mode(path)
+    if mres.err != 0 {
+        return
+    }
+    let ftype = mres.val & 0o170000
+    if ftype == 0o040000 {
+        let _ = stdfs.RemoveAll(path)
+    } else {
+        fs.unlink(path)
+    }
+}
+
+// UnpackFile verifies artifact_path first (fail closed) and extracts it into
+// dest_dir while rejecting path traversal, symlink escapes, and suid/sgid/sticky bits.
+func UnpackFile(artifact_path: str, dest_dir: str) -> !void uses /fs:rw {
+    let hdr = VerifyFile(artifact_path, "")?
+    stdfs.EnsureDir(dest_dir)?
+
+    var dest_bytes = dest_dir.bytes()
+    var dest_len = dest_bytes.len
+    while dest_len > 1 && dest_bytes[dest_len - 1] == 47 {
+        dest_len -= 1
+    }
+    let clean_dest = dest_bytes[0..dest_len]
+
+    let fd = fs.open_ro(artifact_path)?
+    defer fs.close(fd)
+    let tlen = hdr.entry_toc_size as usize
+    readExactAt(fd, hdr.entry_toc_offset, g_verify.toc[0..tlen])?
+
+    let ait_res = json.NewArrIter(g_verify.toc[0..tlen])
+    if ait_res.err != 0 {
+        fail ERR_BADMSG
+    }
+    var ait = ait_res.val
+
+    while true {
+        let elem_res = ait.Next()
+        if elem_res.err != 0 {
+            fail ERR_BADMSG
+        }
+        if elem_res.val.len == 0 {
+            break
+        }
+        var ent: ParsedEntry
+        parseEntryObject(elem_res.val, &mut ent)?
+        let p = g_verify.path_buf[0..ent.path_len]
+        let tgt = g_verify.target_buf[0..ent.target_len]
+
+        guard IsSafeRelPath(p) else {
+            fail ERR_PERM
+        }
+
+        let full_len = joinPath(g_verify.full_buf[..], clean_dest, p)?
+        let full_s = str.from_bytes(g_verify.full_buf[0..full_len])
+
+        if ent.kind == ENTRY_WHITEOUT {
+            removeTargetNoFollow(full_s)
+            continue
+        }
+
+        let parent_len = copyParentDir(g_verify.full_buf[0..full_len], g_verify.parent_buf[..])
+        if parent_len > 0 {
+            fs.mkdir_all(str.from_bytes(g_verify.parent_buf[0..parent_len]))?
+        }
+
+        if ent.kind == ENTRY_DIR {
+            fs.mkdir_all(full_s)?
+            let mode = (ent.mode & 0o777) as usize
+            if mode != 0 {
+                let _ = fs.chmod(full_s, mode)
+            }
+        } else if ent.kind == ENTRY_SYMLINK {
+            guard !SymlinkEscapesRoot(p, tgt) else {
+                fail ERR_PERM
+            }
+            removeTargetNoFollow(full_s)
+            fs.symlink(str.from_bytes(tgt), full_s)?
+        } else if ent.kind == ENTRY_FILE {
+            let mres = fs.mode(full_s)
+            if mres.err == 0 {
+                let ftype = mres.val & 0o170000
+                if ftype == 0o120000 || ftype == 0o040000 {
+                    fail ERR_PERM
+                }
+                fs.unlink(full_s)
+            }
+            let out_fd = fs.open_new(full_s)?
+            let wr = verifyAndWriteEntryPayload(fd, hdr.payload_offset, &ent, out_fd, true)
+            fs.close(out_fd)
+            if wr.err != 0 {
+                fs.unlink(full_s)
+                fail wr.err
+            }
+            var mode = (ent.mode & 0o777) as usize
+            if mode == 0 {
+                mode = 0o644
+            }
+            let _ = fs.chmod(full_s, mode)
+        }
+    }
+}

@@ -1,0 +1,50 @@
+// pkg runtime — top-level execution dispatcher for pure-Kuda Cells v0.6.0.
+// Enforces fail-closed tier validation before routing to Linux (linux-ns),
+// portable Tier-0 fallback (darwin-sandbox / windows-job / host-cow), or
+// refusing unverified Tier-2 (dedicated-vm) requests.
+pkg runtime
+
+// RunSpecValidate checks structural invariants on spec before launching.
+func RunSpecValidate(spec: &RunSpec) -> !void {
+    guard spec.bin.len > 0 else {
+        fail ERR_INVAL
+    }
+    guard ValidTier(spec.tier) && ValidTier(spec.min_tier) else {
+        fail ERR_INVAL
+    }
+    guard ValidNetMode(spec.net_mode) else {
+        fail ERR_INVAL
+    }
+}
+
+// Run executes spec on the highest verified backend matching the host OS.
+// Never silently downgrades isolation tiers: refuses any request requiring
+// TIER_DEDICATED_VM unless Capabilities confirms a verified multi-tenant guest.
+func Run(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunResult uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+    *stdout_len = 0
+    RunSpecValidate(spec)?
+
+    let caps = DetectCapabilities()
+    CheckTierRequirement(&caps, spec.min_tier)?
+
+    let target_tier = EffectiveTier(spec.tier, spec.min_tier)
+    if target_tier >= TIER_DEDICATED_VM {
+        if !caps.dedicated_guest || !caps.multi_tenant_safe || caps.max_tier < TIER_DEDICATED_VM {
+            fail ERR_EOPNOTSUPP
+        }
+    }
+    if caps.max_tier < target_tier {
+        fail ERR_PERM
+    }
+
+    if os.darwin() || os.windows() {
+        return RunPortableHostCow(spec, stdout_buf, stdout_len)
+    }
+    return ExecLinuxCell(spec, stdout_buf, stdout_len)
+}
+
+// DoctorJSON probes host capabilities and writes the JSON doctor report to out.
+func DoctorJSON(mut out: []mut u8) -> usize uses /fs:ro, /proc:exec {
+    let caps = DetectCapabilities()
+    return CapabilitiesJSON(&caps, out)
+}

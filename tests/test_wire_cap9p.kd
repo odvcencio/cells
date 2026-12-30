@@ -1,0 +1,249 @@
+pkg tests
+
+import (
+    cells.cap9p
+    cells.wire
+    std.fs as stdfs
+    std.plan9 as p9
+)
+
+func putU16W(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32W(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func putU64W(mut dst: []mut u8, off: usize, v: u64) {
+    var x = v
+    for i in 0..8 {
+        dst[off + i] = (x & 0xffu64) as u8
+        x = x >> 8u64
+    }
+}
+
+func getU32W(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func encode9pHdr(mut buf: []mut u8, size: u32, mtype: u8, tag: u16) {
+    putU32W(buf, 0, size)
+    buf[4] = mtype
+    putU16W(buf, 5, tag)
+}
+
+func put9pStr(mut buf: []mut u8, off: usize, s: []u8) -> usize {
+    putU16W(buf, off, s.len as u16)
+    for i in 0..s.len {
+        buf[off + 2 + i] = s[i]
+    }
+    return off + 2 + s.len
+}
+
+func makeCap9pTempDir(mut buf: []mut u8, tag: str) -> str uses /fs:rw {
+    let pid = os.pid()
+    let path = format(buf, "/tmp/cells-test-9p-{tag}-{pid}").unwrap_or("/tmp/cells-test-9p")
+    let _ = stdfs.RemoveAll(path)
+    let _ = fs.mkdir_all(path)
+    return path
+}
+
+test "wire_cellreq1_cellrsp1_roundtrip_and_corrupt_magic" {
+    assert(wire.CELL_REQ_SIZE == 3840, "CELLREQ1 must be 3840 bytes")
+    assert(wire.CELL_RESP_SIZE == 64, "CELLRSP1 must be 64 bytes")
+    assert(wire.CELL_REQ_MAGIC == 0x315145524C4C4543u64, "CELLREQ1 magic mismatch")
+    assert(wire.CELL_RESP_MAGIC == 0x315053524C4C4543u64, "CELLRSP1 magic mismatch")
+
+    var req: wire.CellExecReq
+    wire.ReqInit(&mut req, 1001u64)
+    req.flags = wire.CELL_FLAG_NETWORK_ISOLATE | wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP
+    req.landlock_abi = 3
+    req.base_dir_off = wire.ReqIntern(&mut req, "/ro/base")
+    req.argc = 2u16
+    req.argv_off[0] = wire.ReqIntern(&mut req, "/bin/echo")
+    req.argv_off[1] = wire.ReqIntern(&mut req, "hi")
+    assert(wire.ReqIntern(&mut req, "bad\x00nul") == 0u16, "NUL intern must fail closed")
+
+    var req_buf: [3840]u8
+    assert(wire.EncodeReq(&req, req_buf[..]).err == 0)
+    var dec: wire.CellExecReq
+    assert(wire.DecodeReq(req_buf[..], &mut dec).err == 0)
+    assert(dec.req_id == 1001u64 && dec.landlock_abi == 3)
+    assert(wire.ReqStr(&dec, dec.base_dir_off) == "/ro/base")
+    assert(wire.ReqStr(&dec, dec.argv_off[0]) == "/bin/echo")
+    assert(wire.ReqStr(&dec, dec.argv_off[1]) == "hi")
+
+    // Corrupt magic rejected.
+    req_buf[0] = 0x58u8
+    assert(wire.DecodeReq(req_buf[..], &mut dec).err == wire.ERR_INVAL, "corrupt CELLREQ1 magic must fail")
+
+    // CELLRSP1 round-trip + corrupt magic rejection.
+    let rsp = wire.CellExecResp.{
+        magic: wire.CELL_RESP_MAGIC,
+        req_id: 1001u64,
+        exit_code: 0,
+        term_signal: 0,
+        init_step: wire.STEP_SECCOMP,
+        init_errno: 0,
+        duration_ns: 42000u64,
+        peak_rss_bytes: 1048576u64,
+        user_cpu_us: 10u64,
+        sys_cpu_us: 5u64,
+    }
+    var rsp_buf: [64]u8
+    assert(wire.EncodeResp(&rsp, rsp_buf[..]).err == 0)
+    let rsp_dec = wire.DecodeResp(rsp_buf[..])
+    assert(rsp_dec.err == 0 && rsp_dec.val.req_id == 1001u64 && rsp_dec.val.peak_rss_bytes == 1048576u64)
+    rsp_buf[7] = 0x00u8
+    assert(wire.DecodeResp(rsp_buf[..]).err == wire.ERR_INVAL, "corrupt CELLRSP1 magic must fail")
+}
+
+test "wire_cellrpc1_all_frame_types_and_exit" {
+    assert(wire.CRPC_MAGIC == 0x43505243u32, "CRPC magic mismatch")
+    assert(wire.CRPC_FRAME_HDR_SIZE == 16, "CrpcFrameHdr must be 16 bytes")
+    assert(wire.CRPC_EXIT_SIZE == 24, "CrpcExecExit must be 24 bytes")
+
+    let ftypes: [5]u8 = [
+        wire.CRPC_HELLO_READY,
+        wire.CRPC_EXEC_REQ,
+        wire.CRPC_STDOUT_CHUNK,
+        wire.CRPC_STDERR_CHUNK,
+        wire.CRPC_EXEC_EXIT,
+    ]
+    var hbuf: [16]u8
+    for i in 0..5 {
+        let hdr = wire.CrpcFrameHdr.{
+            magic: wire.CRPC_MAGIC,
+            version: wire.CRPC_VERSION,
+            frame_type: ftypes[i],
+            flags: 0u16,
+            payload_len: (i as u32) * 16u32,
+            seq: (i + 1) as u32,
+        }
+        assert(wire.EncodeCrpcHdr(&hdr, hbuf[..]).err == 0)
+        let dec = wire.DecodeCrpcHdr(hbuf[..])
+        assert(dec.err == 0 && dec.val.frame_type == ftypes[i] && dec.val.seq == (i + 1) as u32)
+    }
+
+    // Invalid frame type and bad magic rejected.
+    hbuf[5] = 99u8
+    assert(wire.DecodeCrpcHdr(hbuf[..]).err == wire.ERR_INVAL, "unknown frame type must fail")
+    hbuf[5] = wire.CRPC_HELLO_READY
+    hbuf[0] = 0u8
+    assert(wire.DecodeCrpcHdr(hbuf[..]).err == wire.ERR_INVAL, "bad CRPC magic must fail")
+
+    let ex = wire.CrpcExecExit.{
+        exit_code: 7,
+        term_signal: 0,
+        duration_ns: 987654u64,
+        peak_memory_bytes: 2097152u64,
+    }
+    var ebuf: [24]u8
+    assert(wire.EncodeCrpcExit(&ex, ebuf[..]).err == 0)
+    let edec = wire.DecodeCrpcExit(ebuf[..])
+    assert(edec.err == 0 && edec.val.exit_code == 7 && edec.val.peak_memory_bytes == 2097152u64)
+}
+
+test "cap9p_9p2000l_vfs_lifecycle_and_ro_erofs" {
+    var bbuf: [256]u8
+    let base = makeCap9pTempDir(bbuf[..], "vfs")
+    defer {
+        let _ = stdfs.RemoveAll(base)
+    }
+    var pbuf: [512]u8
+    let fpath = format(pbuf[..], "{base}/note.txt").unwrap_or("")
+    assert(fs.write_file(fpath, b"plan9-kuda").err == 0)
+
+    var vfs: cap9p.Vfs
+    assert(cap9p.Init(&mut vfs, base, "").err == 0)
+
+    var req: [512]u8
+    var resp: [1024]u8
+
+    // 1. Tversion
+    var off = putU32W_ret(req[..], 7, p9.P9_DEFAULT_MSIZE)
+    off = put9pStr(req[..], off, p9.P9_PROTO_9P2000L.bytes())
+    encode9pHdr(req[..], off as u32, p9.P9_TVERSION, 0xffffu16)
+    let n_ver = cap9p.HandleFrame(&mut vfs, req[0..off], resp[..])
+    assert(n_ver.err == 0 && resp[4] == 101u8, "Rversion expected")
+
+    // 2. Tattach (fid=1, aname="base" -> RO)
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 0xffffffffu32)
+    off = put9pStr(req[..], 15, b"")
+    off = put9pStr(req[..], off, b"base")
+    putU32W(req[..], off, 0u32)
+    off += 4
+    encode9pHdr(req[..], off as u32, p9.P9_TATTACH, 1u16)
+    let n_att = cap9p.HandleFrame(&mut vfs, req[0..off], resp[..])
+    assert(n_att.err == 0 && resp[4] == 105u8, "Rattach expected")
+
+    // 3. Twalk ".." traversal must be rejected with Rlerror.
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 2u32)
+    putU16W(req[..], 15, 1u16)
+    off = put9pStr(req[..], 17, b"..")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 2u16)
+    let n_bad = cap9p.HandleFrame(&mut vfs, req[0..off], resp[..])
+    assert(n_bad.err == 0 && resp[4] == 7u8, "Twalk .. must return Rlerror")
+
+    // 4. Twalk "note.txt" (fid=1 -> newfid=3)
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 3u32)
+    putU16W(req[..], 15, 1u16)
+    off = put9pStr(req[..], 17, b"note.txt")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 3u16)
+    let n_walk = cap9p.HandleFrame(&mut vfs, req[0..off], resp[..])
+    assert(n_walk.err == 0 && resp[4] == 111u8, "Rwalk expected")
+
+    // 5. Tlopen RO on fid=3 succeeds.
+    putU32W(req[..], 7, 3u32)
+    putU32W(req[..], 11, 0u32)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 4u16)
+    let n_open = cap9p.HandleFrame(&mut vfs, req[0..15], resp[..])
+    assert(n_open.err == 0 && resp[4] == 13u8, "Rlopen expected")
+
+    // 6. Tgetattr on fid=3 succeeds.
+    putU32W(req[..], 7, 3u32)
+    putU64W(req[..], 11, p9.P9_GETATTR_BASIC)
+    encode9pHdr(req[..], 19u32, 24u8, 5u16)
+    let n_ga = cap9p.HandleFrame(&mut vfs, req[0..19], resp[..])
+    assert(n_ga.err == 0 && resp[4] == 25u8, "Rgetattr expected")
+
+    // 7. Tread on fid=3 returns "plan9-kuda".
+    putU32W(req[..], 7, 3u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, 64u32)
+    encode9pHdr(req[..], 23u32, p9.P9_TREAD, 6u16)
+    let n_rd = cap9p.HandleFrame(&mut vfs, req[0..23], resp[..])
+    assert(n_rd.err == 0 && resp[4] == 117u8, "Rread expected")
+    let rcount = getU32W(resp[..], 7) as usize
+    assert(rcount == 10 && resp[11..11 + rcount].as_str() == "plan9-kuda", "read bytes mismatch")
+
+    // 8. Twrite on RO base returns Rlerror(EROFS=30).
+    putU32W(req[..], 7, 3u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, 2u32)
+    req[23] = 120u8
+    req[24] = 121u8
+    encode9pHdr(req[..], 25u32, p9.P9_TWRITE, 7u16)
+    let n_wr = cap9p.HandleFrame(&mut vfs, req[0..25], resp[..])
+    assert(n_wr.err == 0 && resp[4] == 7u8, "Twrite on RO base must return Rlerror")
+    assert(getU32W(resp[..], 7) == cap9p.ERRNO_EROFS, "Twrite on RO base must return EROFS (30)")
+
+    // 9. Tclunk on fid=3 succeeds.
+    putU32W(req[..], 7, 3u32)
+    encode9pHdr(req[..], 11u32, p9.P9_TCLUNK, 8u16)
+    let n_cl = cap9p.HandleFrame(&mut vfs, req[0..11], resp[..])
+    assert(n_cl.err == 0 && resp[4] == 121u8, "Rclunk expected")
+}
+
+func putU32W_ret(mut dst: []mut u8, off: usize, v: u32) -> usize {
+    putU32W(dst, off, v)
+    return off + 4
+}

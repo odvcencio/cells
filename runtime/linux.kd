@@ -1,0 +1,227 @@
+// pkg runtime — Linux namespace + Landlock + seccomp-BPF execution engine
+// and cells-shim CELLREQ1/CELLRSP1 launcher.
+//
+// All failures inside the forked child exit immediately with non-zero status;
+// the runtime NEVER falls back to unconfined execution.
+pkg runtime
+
+import (
+    cells.seccomp
+    cells.wire
+)
+
+// landlockRightsForABI clamps write rights to what the running kernel supports.
+func landlockRightsForABI(abi: i32) -> usize {
+    if abi == 1 {
+        return LL_ABI1_RIGHTS
+    }
+    if abi == 2 {
+        return LL_ABI2_RIGHTS
+    }
+    return LL_ALL_RIGHTS
+}
+
+func applyLinuxLimits(limits: &Limits) -> !void uses /proc:exec {
+    // Always disable core dumps in confined cells.
+    proc.cell_limit(RLIMIT_CORE, 0)?
+
+    var mem_ceil: u64 = DEFAULT_MEMORY_BYTES as u64
+    if limits.memory_bytes > 0 {
+        mem_ceil = limits.memory_bytes as u64
+    }
+    proc.cell_limit(RLIMIT_AS, mem_ceil)?
+
+    if limits.cpu_millis > 0 {
+        // Round up milliseconds to whole CPU seconds (minimum 1s).
+        var secs: u64 = ((limits.cpu_millis as u64) + 999) / 1000
+        if secs == 0 {
+            secs = 1
+        }
+        proc.cell_limit(RLIMIT_CPU, secs)?
+    }
+
+    var nproc_ceil: u64 = DEFAULT_MAX_PIDS as u64
+    if limits.max_pids > 0 {
+        nproc_ceil = limits.max_pids as u64
+    }
+    proc.cell_limit(RLIMIT_NPROC, nproc_ceil)?
+}
+
+func applyLinuxLandlock(spec: &RunSpec, abi: i32) -> !void uses /proc:exec {
+    if abi <= 0 {
+        return
+    }
+    let known = landlockRightsForABI(abi)
+    let rules_fd = proc.cell_rules(known)?
+    let read_rights = LL_READ_RIGHTS | LL_EXECUTE
+    let write_rights = LL_WRITE_RIGHTS & known
+
+    // Allow read/execute on system rootfs paths and the target binary.
+    if spec.rootfs_dir.len > 0 {
+        proc.cell_allow(rules_fd, spec.rootfs_dir, read_rights)?
+    } else {
+        proc.cell_allow(rules_fd, "/", read_rights)?
+    }
+    if spec.workspace_dir.len > 0 {
+        proc.cell_allow(rules_fd, spec.workspace_dir, write_rights | LL_EXECUTE)?
+    }
+    proc.cell_allow(rules_fd, spec.bin, LL_EXECUTE | LL_READ_FILE)?
+    proc.cell_confine(rules_fd)?
+}
+
+func waitChildWithTimeout(pid: i32, timeout_ms: i64) -> !i32 uses /proc:exec, /clock:ro {
+    let start_ns = clock.mono_ns()
+    var deadline_ns: u64 = 0xffffffffffffffffu64
+    if timeout_ms > 0 {
+        let span_ns = (timeout_ms as u64) * 1000000u64
+        if span_ns <= deadline_ns - start_ns {
+            deadline_ns = start_ns + span_ns
+        }
+    }
+    var status_code: i32 = 0
+    while true {
+        let done = proc.wait_nb(pid, &mut status_code)?
+        if done {
+            return status_code
+        }
+        if timeout_ms > 0 && clock.mono_ns() >= deadline_ns {
+            let _k = proc.kill(pid, 9)
+            // Reap the killed child so no zombie leaks.
+            for _i in 0..50 {
+                let reaped = proc.wait_nb(pid, &mut status_code)
+                if reaped.err != 0 || reaped.val {
+                    break
+                }
+                clock.sleep_ms(1)
+            }
+            fail ERR_ETIMEDOUT
+        }
+        clock.sleep_ms(1)
+    }
+    fail ERR_IO
+}
+
+// ExecLinuxCell enforces fail-closed tier checks, isolates the child in
+// user/mount/pid/ipc/uts(/net) namespaces, applies resource limits, Landlock,
+// and real seccomp-BPF, then execs spec.bin.
+//
+// NOTE on network namespace flag:
+// proc.cell_spaces(allow_network) keeps the host network ONLY when allow_network
+// is true. Therefore we pass (spec.net_mode == NET_HOST), ensuring NET_NONE and
+// NET_GATEWAY both run inside an isolated network namespace.
+func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunResult uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+    *stdout_len = 0
+    let _unused_buf_len = stdout_buf.len
+    guard spec.bin.len > 0 && ValidTier(spec.tier) && ValidTier(spec.min_tier) && ValidNetMode(spec.net_mode) else {
+        fail ERR_INVAL
+    }
+
+    let caps = DetectCapabilities()
+    CheckTierRequirement(&caps, spec.min_tier)?
+
+    let target_tier = EffectiveTier(spec.tier, spec.min_tier)
+    if target_tier >= TIER_DEDICATED_VM {
+        fail ERR_EOPNOTSUPP
+    }
+    if caps.max_tier < target_tier {
+        fail ERR_PERM
+    }
+
+    let start_ns = clock.mono_ns()
+    let pid = proc.fork()?
+    if pid == 0 {
+        // Child process: ANY confinement failure exits immediately with non-zero
+        // status — NEVER falls back to unconfined execution.
+        if target_tier >= TIER_HARDENED {
+            // network = true ONLY for NET_HOST!
+            let allow_host_net = spec.net_mode == NET_HOST
+            let sp = proc.cell_spaces(allow_host_net)
+            if sp.err != 0 {
+                os.exit(CHILD_INIT_FAILED_EXIT)
+            }
+        }
+
+        let lim = applyLinuxLimits(&spec.limits)
+        if lim.err != 0 {
+            os.exit(CHILD_INIT_FAILED_EXIT)
+        }
+
+        if target_tier >= TIER_HARDENED && caps.landlock_abi > 0 {
+            let ll = applyLinuxLandlock(spec, caps.landlock_abi)
+            if ll.err != 0 {
+                os.exit(CHILD_INIT_FAILED_EXIT)
+            }
+        }
+
+        if target_tier >= TIER_HARDENED || spec.seccomp_enabled {
+            let sc = seccomp.Install(spec.net_mode, false, true)
+            if sc.err != 0 {
+                os.exit(CHILD_INIT_FAILED_EXIT)
+            }
+        }
+
+        let ex = proc.exec(spec.bin, spec.args)
+        if ex.err != 0 {
+            os.exit(127)
+        }
+        os.exit(127)
+    }
+
+    let wait_r = waitChildWithTimeout(pid, spec.limits.timeout_ms)
+    let dur_ns = clock.mono_ns() - start_ns
+    if wait_r.err != 0 {
+        if wait_r.err == ERR_ETIMEDOUT {
+            return RunResult.{
+                exit_code: CELL_TIMEOUT_EXIT,
+                term_signal: 9,
+                init_step: INIT_STEP_EXEC,
+                init_errno: ERR_ETIMEDOUT,
+                duration_ns: dur_ns,
+                tier_used: target_tier,
+            }
+        }
+        fail wait_r.err
+    }
+
+    var exit_code = wait_r.val
+    var term_sig: i32 = 0
+    if exit_code >= 128 && exit_code < 256 {
+        term_sig = exit_code - 128
+    }
+    var init_step = INIT_STEP_EXEC
+    var init_errno: i32 = 0
+    if exit_code == CHILD_INIT_FAILED_EXIT {
+        init_step = INIT_STEP_SPACES
+        init_errno = ERR_PERM
+    }
+    return RunResult.{
+        exit_code: exit_code,
+        term_signal: term_sig,
+        init_step: init_step,
+        init_errno: init_errno,
+        duration_ns: dur_ns,
+        tier_used: target_tier,
+    }
+}
+
+// LaunchShim delegates a cell execution request to dist/cells-shim using the
+// binary CELLREQ1 / CELLRSP1 wire protocol over stdin/stdout pipes.
+func LaunchShim(shim_path: str, req: &wire.CellExecReq) -> !wire.CellExecResp uses /fs:rw, /proc:exec, /clock:ro {
+    guard shim_path.len > 0 else {
+        fail ERR_INVAL
+    }
+    guard fs.exists(shim_path) else {
+        fail ERR_NOENT
+    }
+    var req_buf: [3840]u8
+    wire.EncodeReq(req, req_buf[..])?
+
+    var resp_buf: [64]u8
+    var resp_len: usize = 0
+    var empty_args: [0]str
+    let rc = proc.run(shim_path, empty_args[..], req_buf[..], resp_buf[..], &mut resp_len, 30000)?
+    if rc != 0 && resp_len == 0 {
+        fail ERR_IO
+    }
+    return wire.DecodeResp(resp_buf[0..resp_len])?
+}

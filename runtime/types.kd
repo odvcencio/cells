@@ -1,0 +1,175 @@
+// pkg runtime — core types, isolation tiers, network policies, and limits
+// for the pure-Kuda Cells v0.6.0 runtime.
+pkg runtime
+
+const (
+    // Isolation tiers (never silently downgraded).
+    TIER_WORKSPACE: u8 = 0
+    TIER_HARDENED: u8 = 1
+    TIER_DEDICATED_VM: u8 = 2
+
+    // Network egress policies.
+    NET_NONE: i32 = 0
+    NET_GATEWAY: i32 = 1
+    NET_HOST: i32 = 2
+
+    // Standard Linux errno codes used for fail-closed refusals.
+    ERR_PERM: i32 = 1
+    ERR_NOENT: i32 = 2
+    ERR_IO: i32 = 5
+    ERR_ENOEXEC: i32 = 8
+    ERR_EAGAIN: i32 = 11
+    ERR_ACCES: i32 = 13
+    ERR_INVAL: i32 = 22
+    ERR_EFBIG: i32 = 27
+    ERR_ENOSYS: i32 = 38
+    ERR_EOVERFLOW: i32 = 75
+    ERR_EOPNOTSUPP: i32 = 95
+    ERR_ETIMEDOUT: i32 = 110
+
+    // Linux resource limit numbers for proc.cell_limit.
+    RLIMIT_CPU: usize = 0
+    RLIMIT_CORE: usize = 4
+    RLIMIT_NPROC: usize = 6
+    RLIMIT_NOFILE: usize = 7
+    RLIMIT_AS: usize = 9
+
+    // Landlock filesystem access bitmasks (ABI v1..v3).
+    LL_EXECUTE: usize = 1
+    LL_READ_FILE: usize = 4
+    LL_READ_RIGHTS: usize = 12
+    LL_WRITE_RIGHTS: usize = 0x61be
+    LL_ALL_RIGHTS: usize = 0x7fff
+    LL_ABI1_RIGHTS: usize = 0x1fff
+    LL_ABI2_RIGHTS: usize = 0x3fff
+
+    // Default safe ceilings when a caller leaves Limits fields at 0.
+    DEFAULT_MEMORY_BYTES: i64 = 2147483648
+    DEFAULT_CPU_MILLIS: i64 = 60000
+    DEFAULT_MAX_PIDS: i64 = 4096
+    DEFAULT_TIMEOUT_MS: i64 = 30000
+
+    // Child init step markers recorded in RunResult.init_step.
+    INIT_STEP_NONE: i32 = 0
+    INIT_STEP_SPACES: i32 = 1
+    INIT_STEP_LIMITS: i32 = 2
+    INIT_STEP_LANDLOCK: i32 = 3
+    INIT_STEP_SECCOMP: i32 = 4
+    INIT_STEP_CHDIR: i32 = 5
+    INIT_STEP_EXEC: i32 = 6
+
+    // Exit status returned by a forked child when confinement fails before exec.
+    CHILD_INIT_FAILED_EXIT: i32 = 71
+    CELL_TIMEOUT_EXIT: i32 = 124
+)
+
+// Capabilities reports honestly probed host isolation primitives matching v0.5.0.
+struct Capabilities {
+    host_os: str,
+    execution_os: str,
+    execution_arch: str,
+    private_workspace: bool,
+    copy_on_write: bool,
+    read_only_root: bool,
+    process_isolation: bool,
+    network_isolation: bool,
+    seccomp: bool,
+    landlock: bool,
+    landlock_abi: i32,
+    memory_limit: bool,
+    cpu_quota: bool,
+    pid_limit: bool,
+    guest_kernel: bool,
+    dedicated_guest: bool,
+    kvm: bool,
+    overlayfs: bool,
+    virtualization_framework: bool,
+    wsl2: bool,
+    backend: str,
+    max_tier: u8,
+    trust_boundary: str,
+    multi_tenant_safe: bool,
+    hypervisor: str,
+    unavailable_reason: str,
+}
+
+// Limits defines resource ceilings enforced on a running cell.
+// Zero or negative values mean "no explicit caller override" (runtime clamps safely).
+struct Limits {
+    memory_bytes: i64,
+    cpu_millis: i64,
+    max_pids: i64,
+    timeout_ms: i64,
+}
+
+// RunSpec describes a single cell execution request.
+struct RunSpec {
+    tier: u8,
+    min_tier: u8,
+    net_mode: i32,
+    workspace_dir: str,
+    rootfs_dir: str,
+    bin: str,
+    args: []str,
+    env: []str,
+    limits: Limits,
+    seccomp_enabled: bool,
+}
+
+// RunResult summarizes a completed or aborted cell execution.
+struct RunResult {
+    exit_code: i32,
+    term_signal: i32,
+    init_step: i32,
+    init_errno: i32,
+    duration_ns: u64,
+    tier_used: u8,
+}
+
+// DefaultLimits returns conservative resource ceilings for local cell execution.
+func DefaultLimits() -> Limits {
+    return Limits.{
+        memory_bytes: DEFAULT_MEMORY_BYTES,
+        cpu_millis: DEFAULT_CPU_MILLIS,
+        max_pids: DEFAULT_MAX_PIDS,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+}
+
+// ValidTier reports whether tier is one of the defined isolation tiers.
+func ValidTier(tier: u8) -> bool {
+    return tier == TIER_WORKSPACE || tier == TIER_HARDENED || tier == TIER_DEDICATED_VM
+}
+
+// ValidNetMode reports whether mode is one of the defined network policies.
+func ValidNetMode(mode: i32) -> bool {
+    return mode == NET_NONE || mode == NET_GATEWAY || mode == NET_HOST
+}
+
+// TierName returns the canonical lowercase label for an isolation tier.
+func TierName(tier: u8) -> str {
+    return match tier {
+        TIER_WORKSPACE => "workspace",
+        TIER_HARDENED => "hardened",
+        TIER_DEDICATED_VM => "dedicated-vm",
+        _ => "unknown",
+    }
+}
+
+// NetModeName returns the canonical lowercase label for a network policy.
+func NetModeName(mode: i32) -> str {
+    return match mode {
+        NET_NONE => "none",
+        NET_GATEWAY => "gateway",
+        NET_HOST => "host",
+        _ => "unknown",
+    }
+}
+
+// EffectiveTier returns max(tier, min_tier).
+func EffectiveTier(tier: u8, min_tier: u8) -> u8 {
+    if min_tier > tier {
+        return min_tier
+    }
+    return tier
+}

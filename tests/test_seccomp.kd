@@ -1,0 +1,276 @@
+pkg main
+
+import cells.seccomp
+
+func unpackCode(insn: u64) -> u16 {
+    return (insn & 0xffff) as u16
+}
+
+func unpackJt(insn: u64) -> u8 {
+    return ((insn >> 16) & 0xff) as u8
+}
+
+func unpackJf(insn: u64) -> u8 {
+    return ((insn >> 24) & 0xff) as u8
+}
+
+func unpackK(insn: u64) -> u32 {
+    return ((insn >> 32) & 0xffffffff) as u32
+}
+
+func isJumpCode(code: u16) -> bool {
+    return (code & 0x07) == seccomp.BPF_JMP
+}
+
+func isRetCode(code: u16) -> bool {
+    return (code & 0x07) == seccomp.BPF_RET
+}
+
+func verifyAllJumpsForward(insns: []u64) {
+    let n = insns.len
+    assert(n > 0, "BPF program must be non-empty")
+    for pc in 0..n {
+        let code = unpackCode(insns[pc])
+        if isJumpCode(code) {
+            let jt = unpackJt(insns[pc]) as usize
+            let jf = unpackJf(insns[pc]) as usize
+            assert(pc + 1 + jt < n, "jt jump target out of bounds or backward")
+            assert(pc + 1 + jf < n, "jf jump target out of bounds or backward")
+        }
+    }
+}
+
+// Evaluates a cBPF seccomp program against a synthetic (arch, nr, arg0, arg1) packet.
+func evalSeccompBPF(insns: []u64, arch: u32, nr: u32, arg0: u32, arg1: u32) -> u32 {
+    var pc: usize = 0
+    var acc: u32 = 0
+    var steps: usize = 0
+    while pc < insns.len && steps < 256 {
+        steps += 1
+        let insn = insns[pc]
+        let code = unpackCode(insn)
+        let jt = unpackJt(insn) as usize
+        let jf = unpackJf(insn) as usize
+        let k = unpackK(insn)
+        if code == (seccomp.BPF_LD | seccomp.BPF_W | seccomp.BPF_ABS) {
+            if k == seccomp.SECCOMP_OFF_NR {
+                acc = nr
+            } else if k == seccomp.SECCOMP_OFF_ARCH {
+                acc = arch
+            } else if k == seccomp.SECCOMP_OFF_ARG0 {
+                acc = arg0
+            } else if k == seccomp.SECCOMP_OFF_ARG1 {
+                acc = arg1
+            } else {
+                panic("unexpected BPF_LD offset")
+            }
+            pc += 1
+        } else if code == (seccomp.BPF_ALU | seccomp.BPF_AND | seccomp.BPF_K) {
+            acc = acc & k
+            pc += 1
+        } else if code == (seccomp.BPF_JMP | seccomp.BPF_JEQ | seccomp.BPF_K) {
+            if acc == k {
+                pc = pc + 1 + jt
+            } else {
+                pc = pc + 1 + jf
+            }
+        } else if code == (seccomp.BPF_JMP | seccomp.BPF_JGE | seccomp.BPF_K) {
+            if acc >= k {
+                pc = pc + 1 + jt
+            } else {
+                pc = pc + 1 + jf
+            }
+        } else if isRetCode(code) {
+            return k
+        } else {
+            panic("unexpected BPF opcode")
+        }
+    }
+    panic("BPF program did not terminate")
+    return 0
+}
+
+func waitChildExit(pid: i32) -> i32 {
+    var status: i32 = -1
+    for _ in 0..500 {
+        let res = proc.try_wait(pid)
+        if res.err == 0 {
+            let st = res.val
+            if st >= 0 {
+                status = st
+                break
+            }
+        }
+        clock.sleep_ms(2)
+    }
+    return status
+}
+
+func test_seccomp_x86_64_exact_lengths_and_structure() {
+    var none_buf: [128]u64
+    let n_none = seccomp.BuildFilterX86_64(seccomp.NET_NONE, true, true, none_buf[..]).unwrap_or(0)
+    assert(n_none == 52, "NET_NONE must emit exact 52 instructions")
+
+    var gw_buf: [128]u64
+    let n_gw = seccomp.BuildFilterX86_64(seccomp.NET_GATEWAY, true, true, gw_buf[..]).unwrap_or(0)
+    assert(n_gw == 52, "NET_GATEWAY must emit exact 52 instructions")
+
+    var host_buf: [128]u64
+    let n_host = seccomp.BuildFilterX86_64(seccomp.NET_HOST, true, true, host_buf[..]).unwrap_or(0)
+    assert(n_host == 54, "NET_HOST must emit exact 54 instructions")
+
+    let none_prog = none_buf[0..n_none]
+    let gw_prog = gw_buf[0..n_gw]
+    let host_prog = host_buf[0..n_host]
+
+    verifyAllJumpsForward(none_prog)
+    verifyAllJumpsForward(gw_prog)
+    verifyAllJumpsForward(host_prog)
+
+    // NET_NONE and NET_GATEWAY emit byte-identical filters.
+    for i in 0..n_none {
+        assert(none_prog[i] == gw_prog[i], "NET_NONE and NET_GATEWAY must match")
+    }
+
+    // PC 0..1 verify AUDIT_ARCH_X86_64 and jump to RET_KILL_PROCESS on mismatch.
+    assert(unpackCode(none_prog[0]) == (seccomp.BPF_LD | seccomp.BPF_W | seccomp.BPF_ABS), "PC 0 must load arch")
+    assert(unpackK(none_prog[0]) == seccomp.SECCOMP_OFF_ARCH, "PC 0 must load SECCOMP_OFF_ARCH")
+    assert(unpackCode(none_prog[1]) == (seccomp.BPF_JMP | seccomp.BPF_JEQ | seccomp.BPF_K), "PC 1 must compare arch")
+    assert(unpackK(none_prog[1]) == seccomp.AUDIT_ARCH_X86_64, "PC 1 must check AUDIT_ARCH_X86_64")
+
+    // PC 2..3 load syscall number and block x32 ABI bit.
+    assert(unpackCode(none_prog[2]) == (seccomp.BPF_LD | seccomp.BPF_W | seccomp.BPF_ABS), "PC 2 must load nr")
+    assert(unpackK(none_prog[2]) == seccomp.SECCOMP_OFF_NR, "PC 2 must load SECCOMP_OFF_NR")
+    assert(unpackCode(none_prog[3]) == (seccomp.BPF_JMP | seccomp.BPF_JGE | seccomp.BPF_K), "PC 3 must check x32")
+    assert(unpackK(none_prog[3]) == seccomp.X32_SYSCALL_BIT, "PC 3 must check X32_SYSCALL_BIT")
+
+    // Terminal instruction is SECCOMP_RET_KILL_PROCESS.
+    assert(unpackCode(none_prog[n_none - 1]) == (seccomp.BPF_RET | seccomp.BPF_K), "last insn must be RET")
+    assert(unpackK(none_prog[n_none - 1]) == seccomp.SECCOMP_RET_KILL_PROCESS, "last insn must be RET_KILL_PROCESS")
+    assert(unpackK(host_prog[n_host - 1]) == seccomp.SECCOMP_RET_KILL_PROCESS, "host last insn must be RET_KILL_PROCESS")
+    println("PASS seccomp_x86_64_exact_lengths_and_structure")
+}
+
+func test_seccomp_x86_64_semantics_eval() {
+    var none_buf: [128]u64
+    let n_none = seccomp.BuildFilterX86_64(seccomp.NET_NONE, true, true, none_buf[..]).unwrap_or(0)
+    let none_prog = none_buf[0..n_none]
+
+    var host_buf: [128]u64
+    let n_host = seccomp.BuildFilterX86_64(seccomp.NET_HOST, true, true, host_buf[..]).unwrap_or(0)
+    let host_prog = host_buf[0..n_host]
+
+    let eperm = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_EPERM
+    let enosys = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_ENOSYS
+    let arch = seccomp.AUDIT_ARCH_X86_64
+
+    // Wrong arch kills process.
+    assert(evalSeccompBPF(none_prog, seccomp.AUDIT_ARCH_AARCH64, 39, 0, 0) == seccomp.SECCOMP_RET_KILL_PROCESS, "wrong arch must kill")
+    // x32 syscall bit denied with EPERM.
+    assert(evalSeccompBPF(none_prog, arch, seccomp.X32_SYSCALL_BIT | 1, 0, 0) == eperm, "x32 must return EPERM")
+    // getpid (39) allowed.
+    assert(evalSeccompBPF(none_prog, arch, 39, 0, 0) == seccomp.SECCOMP_RET_ALLOW, "getpid must be allowed")
+    // SYS_socket (41): AF_UNIX stream allowed, AF_INET denied under NET_NONE, SOCK_RAW denied in all modes.
+    assert(evalSeccompBPF(none_prog, arch, 41, seccomp.LINUX_AF_UNIX, 1) == seccomp.SECCOMP_RET_ALLOW, "AF_UNIX must be allowed")
+    assert(evalSeccompBPF(none_prog, arch, 41, 2, 1) == eperm, "AF_INET must fail under NET_NONE")
+    assert(evalSeccompBPF(none_prog, arch, 41, seccomp.LINUX_AF_UNIX, seccomp.LINUX_SOCK_RAW) == eperm, "SOCK_RAW must fail under NET_NONE")
+    assert(evalSeccompBPF(none_prog, arch, 41, 2, seccomp.LINUX_SOCK_RAW | 0x80000) == eperm, "SOCK_RAW|SOCK_CLOEXEC must fail")
+    // NET_HOST allows AF_INET stream but blocks SOCK_RAW and AF_PACKET/AF_ALG/AF_XDP.
+    assert(evalSeccompBPF(host_prog, arch, 41, 2, 1) == seccomp.SECCOMP_RET_ALLOW, "AF_INET allowed under NET_HOST")
+    assert(evalSeccompBPF(host_prog, arch, 41, 2, seccomp.LINUX_SOCK_RAW) == eperm, "SOCK_RAW denied under NET_HOST")
+    assert(evalSeccompBPF(host_prog, arch, 41, seccomp.LINUX_AF_PACKET, 1) == eperm, "AF_PACKET denied under NET_HOST")
+    assert(evalSeccompBPF(host_prog, arch, 41, seccomp.LINUX_AF_ALG, 1) == eperm, "AF_ALG denied under NET_HOST")
+    assert(evalSeccompBPF(host_prog, arch, 41, seccomp.LINUX_AF_XDP, 1) == eperm, "AF_XDP denied under NET_HOST")
+    // Always-deny / post-pivot / io_uring.
+    assert(evalSeccompBPF(none_prog, arch, 101, 0, 0) == eperm, "ptrace denied")
+    assert(evalSeccompBPF(none_prog, arch, 165, 0, 0) == eperm, "mount denied post-pivot")
+    assert(evalSeccompBPF(none_prog, arch, 425, 0, 0) == enosys, "io_uring_setup returns ENOSYS")
+
+    // Invalid network mode fails closed.
+    let bad = seccomp.BuildFilterX86_64(99, true, true, none_buf[..])
+    assert(bad.err != 0, "invalid net mode must fail closed")
+    println("PASS seccomp_x86_64_semantics_eval")
+}
+
+func test_seccomp_arm64_valid_forward_jumps() {
+    var buf: [128]u64
+    let n = seccomp.BuildFilterArm64(seccomp.NET_NONE, true, true, buf[..]).unwrap_or(0)
+    assert(n > 0, "ARM64 filter must be non-empty")
+    let prog = buf[0..n]
+    verifyAllJumpsForward(prog)
+    assert(unpackCode(prog[0]) == (seccomp.BPF_LD | seccomp.BPF_W | seccomp.BPF_ABS), "ARM64 PC 0 loads arch")
+    assert(unpackK(prog[0]) == seccomp.SECCOMP_OFF_ARCH, "ARM64 PC 0 loads SECCOMP_OFF_ARCH")
+    assert(unpackK(prog[1]) == seccomp.AUDIT_ARCH_AARCH64, "ARM64 PC 1 checks AUDIT_ARCH_AARCH64")
+    assert(unpackK(prog[n - 1]) == seccomp.SECCOMP_RET_KILL_PROCESS, "ARM64 last insn is RET_KILL_PROCESS")
+
+    let eperm = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_EPERM
+    assert(evalSeccompBPF(prog, seccomp.AUDIT_ARCH_AARCH64, 198, seccomp.LINUX_AF_UNIX, 1) == seccomp.SECCOMP_RET_ALLOW, "ARM64 AF_UNIX allowed")
+    assert(evalSeccompBPF(prog, seccomp.AUDIT_ARCH_AARCH64, 198, 2, 1) == eperm, "ARM64 AF_INET denied")
+    assert(evalSeccompBPF(prog, seccomp.AUDIT_ARCH_X86_64, 172, 0, 0) == seccomp.SECCOMP_RET_KILL_PROCESS, "ARM64 kills wrong arch")
+    println("PASS seccomp_arm64_valid_forward_jumps")
+}
+
+func test_seccomp_live_kernel_net_none() {
+    let pid = proc.fork().unwrap_or(-1)
+    assert(pid >= 0, "proc.fork must succeed")
+    if pid == 0 {
+        // Install real NET_NONE filter in child.
+        let installed = seccomp.Install(seccomp.NET_NONE, false, false)
+        if installed.err != 0 {
+            os.exit(11)
+        }
+        // getpid must still work after installing NET_NONE filter.
+        let my_pid = os.pid()
+        if my_pid == 0 {
+            os.exit(12)
+        }
+        // socket(AF_INET, SOCK_DGRAM, 0) via net.udp_bind must fail with EPERM (errno 1).
+        let sock_res = net.udp_bind("127.0.0.1:0")
+        if sock_res.err == 0 {
+            os.exit(13)
+        }
+        if sock_res.err != 1 {
+            os.exit(14)
+        }
+        os.exit(0)
+    }
+    let st = waitChildExit(pid)
+    assert(st == 0, "child running NET_NONE seccomp must allow getpid and fail AF_INET socket with EPERM")
+    println("PASS seccomp_live_kernel_net_none")
+}
+
+func test_seccomp_live_kernel_block_getpid() {
+    let pid = proc.fork().unwrap_or(-1)
+    assert(pid >= 0, "proc.fork must succeed")
+    if pid == 0 {
+        // Minimal 4-insn cBPF filter blocking SYS_getpid (39) on x86-64 with EPERM.
+        var prog: [4]u64
+        prog[0] = seccomp.PackFilter(seccomp.BPF_LD | seccomp.BPF_W | seccomp.BPF_ABS, 0, 0, seccomp.SECCOMP_OFF_NR)
+        prog[1] = seccomp.PackFilter(seccomp.BPF_JMP | seccomp.BPF_JEQ | seccomp.BPF_K, 0, 1, 39)
+        prog[2] = seccomp.PackFilter(seccomp.BPF_RET | seccomp.BPF_K, 0, 0, seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_EPERM)
+        prog[3] = seccomp.PackFilter(seccomp.BPF_RET | seccomp.BPF_K, 0, 0, seccomp.SECCOMP_RET_ALLOW)
+        let installed = proc.cell_seccomp(prog[..])
+        if installed.err != 0 {
+            os.exit(21)
+        }
+        let my_pid = os.pid()
+        // SYS_getpid returning -EPERM (-1) must not look like a normal positive pid.
+        if my_pid > 0 && my_pid < 4194304 {
+            os.exit(22)
+        }
+        os.exit(0)
+    }
+    let st = waitChildExit(pid)
+    assert(st == 0, "child blocking SYS_getpid with 4-insn filter must observe blocked getpid")
+    println("PASS seccomp_live_kernel_block_getpid")
+}
+
+@budget(threads = 1)
+func main() uses /io/stdout:wo, /proc:exec, /proc/fork:ctl, /net:rw, /clock:ro {
+    test_seccomp_x86_64_exact_lengths_and_structure()
+    test_seccomp_x86_64_semantics_eval()
+    test_seccomp_arm64_valid_forward_jumps()
+    test_seccomp_live_kernel_net_none()
+    test_seccomp_live_kernel_block_getpid()
+    println("SUMMARY test_seccomp total=5 passed=5 failed=0")
+}

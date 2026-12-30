@@ -1,0 +1,638 @@
+// wire.protocol — zero-allocation binary wire codecs for CELLREQ1/CELLRSP1
+// (matching cells_isolation.h) and CELLRPC1 (matching cells_rpc_wire.h).
+pkg wire
+
+const (
+    // CELLREQ1 / CELLRSP1 magic values (little-endian ASCII).
+    CELL_REQ_MAGIC: u64 = 0x315145524C4C4543u64
+    CELL_RESP_MAGIC: u64 = 0x315053524C4C4543u64
+
+    // Exact wire sizes and strtab geometry.
+    CELL_REQ_SIZE: usize = 3840
+    CELL_RESP_SIZE: usize = 64
+    CELL_STRTAB_OFF: usize = 256
+    CELL_STRTAB_CAP: usize = 3584
+
+    CELL_MAX_ARGS: usize = 32
+    CELL_MAX_ENVS: usize = 32
+    CELL_MAX_MOUNTS: usize = 8
+
+    // Cell execution flags.
+    CELL_FLAG_NETWORK_ISOLATE: u32 = 1
+    CELL_FLAG_NO_NEW_PRIVS: u32 = 2
+    CELL_FLAG_LANDLOCK: u32 = 4
+    CELL_FLAG_STDIO_DEVNULL: u32 = 8
+    CELL_FLAG_SECCOMP: u32 = 16
+    CELL_FLAG_CANCEL_REQ: u32 = 0x80000000u32
+
+    // Child init step identifiers (fail-closed diagnostic pipe).
+    STEP_OK: i32 = 0
+    STEP_SETGROUPS: i32 = 1
+    STEP_UID_MAP: i32 = 2
+    STEP_GID_MAP: i32 = 3
+    STEP_PDEATHSIG: i32 = 4
+    STEP_HOSTNAME: i32 = 5
+    STEP_LOOPBACK: i32 = 6
+    STEP_MOUNT_PRIVATE: i32 = 7
+    STEP_WORKSPACE_OVL: i32 = 8
+    STEP_ROOTFS_MKDIR: i32 = 9
+    STEP_ROOTFS_OVL: i32 = 10
+    STEP_BIND_WORKSPACE: i32 = 11
+    STEP_BIND_TMP: i32 = 12
+    STEP_BIND_DEV: i32 = 13
+    STEP_MOUNT_PROC: i32 = 14
+    STEP_PIVOT_ROOT: i32 = 15
+    STEP_GOMOD_OVL: i32 = 16
+    STEP_CHDIR: i32 = 17
+    STEP_RLIMITS: i32 = 18
+    STEP_NO_NEW_PRIVS: i32 = 19
+    STEP_LANDLOCK: i32 = 20
+    STEP_RESOLVE_BIN: i32 = 21
+    STEP_EXECVE: i32 = 22
+    STEP_SECCOMP: i32 = 23
+
+    // CELLRPC1 unified streaming VM guest protocol constants.
+    CRPC_MAGIC: u32 = 0x43505243u32
+    CRPC_VERSION: u8 = 1
+    CRPC_FRAME_HDR_SIZE: usize = 16
+    CRPC_EXIT_SIZE: usize = 24
+    CRPC_MAX_ARGS: usize = 32
+    CRPC_MAX_ENVS: usize = 32
+    CRPC_STRTAB_CAP: usize = 2048
+
+    // CELLRPC1 frame types.
+    CRPC_HELLO_READY: u8 = 1
+    CRPC_EXEC_REQ: u8 = 2
+    CRPC_STDOUT_CHUNK: u8 = 3
+    CRPC_STDERR_CHUNK: u8 = 4
+    CRPC_EXEC_EXIT: u8 = 5
+
+    // POSIX errno codes used for codec failures.
+    ERR_INVAL: i32 = 22
+    ERR_NOSPC: i32 = 28
+    ERR_MSGSIZE: i32 = 90
+)
+
+// Flat binary cell execution request matching struct cell_exec_req (3840 bytes).
+// All string offsets index into strtab[]; offset 0 is always '\0' (empty string).
+struct CellExecReq {
+    magic: u64,
+    req_id: u64,
+    flags: u32,
+    landlock_abi: i32,
+
+    limit_memory_bytes: i64,
+    limit_cpu_millis: i64,
+    limit_max_pids: i64,
+
+    base_dir_off: u16,
+    upper_dir_off: u16,
+    work_dir_off: u16,
+    merged_dir_off: u16,
+    temp_dir_off: u16,
+    instance_dir_off: u16,
+    rootfs_dir_off: u16,
+    root_work_dir_off: u16,
+    workspace_rel_off: u16,
+    gomod_lower_off: u16,
+    gomod_upper_off: u16,
+    gomod_work_off: u16,
+    gomod_merged_off: u16,
+
+    argc: u16,
+    envc: u16,
+    extra_ro_count: u16,
+    extra_rw_count: u16,
+    strtab_len: u16,
+    pad: u16,
+    reserved: [5]u16,
+
+    argv_off: [32]u16,
+    envp_off: [32]u16,
+    extra_ro_off: [8]u16,
+    extra_rw_off: [8]u16,
+
+    strtab: [3584]u8,
+}
+
+// Flat binary cell execution response matching struct cell_exec_resp (64 bytes).
+struct CellExecResp {
+    magic: u64,
+    req_id: u64,
+    exit_code: i32,
+    term_signal: i32,
+    init_step: i32,
+    init_errno: i32,
+    duration_ns: u64,
+    peak_rss_bytes: u64,
+    user_cpu_us: u64,
+    sys_cpu_us: u64,
+}
+
+// CELLRPC1 streaming frame header (16 bytes LE).
+struct CrpcFrameHdr {
+    magic: u32,
+    version: u8,
+    frame_type: u8,
+    flags: u16,
+    payload_len: u32,
+    seq: u32,
+}
+
+// CELLRPC1 final exit payload (24 bytes LE).
+struct CrpcExecExit {
+    exit_code: i32,
+    term_signal: i32,
+    duration_ns: u64,
+    peak_memory_bytes: u64,
+}
+
+// ── Little-endian helpers ────────────────────────────────────────────────────
+
+func putU16(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func putU32(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func putU64(mut dst: []mut u8, off: usize, v: u64) {
+    var x = v
+    for i in 0..8 {
+        dst[off + i] = (x & 0xffu64) as u8
+        x = x >> 8u64
+    }
+}
+
+func getU16(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func getU32(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8u32) | ((src[off + 2] as u32) << 16u32) | ((src[off + 3] as u32) << 24u32)
+}
+
+func getU64(src: []u8, off: usize) -> u64 {
+    var v: u64 = 0u64
+    for i in 0..8 {
+        v |= (src[off + i] as u64) << ((i * 8) as u64)
+    }
+    return v
+}
+
+// ── CELLREQ1 / CELLRSP1 API ──────────────────────────────────────────────────
+
+func ReqInit(req: &mut CellExecReq, req_id: u64) {
+    req.magic = CELL_REQ_MAGIC
+    req.req_id = req_id
+    req.flags = 0u32
+    req.landlock_abi = 0
+    req.limit_memory_bytes = 0
+    req.limit_cpu_millis = 0
+    req.limit_max_pids = 0
+    req.base_dir_off = 0u16
+    req.upper_dir_off = 0u16
+    req.work_dir_off = 0u16
+    req.merged_dir_off = 0u16
+    req.temp_dir_off = 0u16
+    req.instance_dir_off = 0u16
+    req.rootfs_dir_off = 0u16
+    req.root_work_dir_off = 0u16
+    req.workspace_rel_off = 0u16
+    req.gomod_lower_off = 0u16
+    req.gomod_upper_off = 0u16
+    req.gomod_work_off = 0u16
+    req.gomod_merged_off = 0u16
+    req.argc = 0u16
+    req.envc = 0u16
+    req.extra_ro_count = 0u16
+    req.extra_rw_count = 0u16
+    req.strtab_len = 1u16
+    req.pad = 0u16
+    for i in 0..5 {
+        req.reserved[i] = 0u16
+    }
+    for i in 0..CELL_MAX_ARGS {
+        req.argv_off[i] = 0u16
+    }
+    for i in 0..CELL_MAX_ENVS {
+        req.envp_off[i] = 0u16
+    }
+    for i in 0..CELL_MAX_MOUNTS {
+        req.extra_ro_off[i] = 0u16
+        req.extra_rw_off[i] = 0u16
+    }
+    for i in 0..CELL_STRTAB_CAP {
+        req.strtab[i] = 0u8
+    }
+}
+
+// Interns s into req.strtab as a NUL-terminated string and returns its offset.
+// Returns 0 if s is empty, contains a NUL byte, or does not fit in CELL_STRTAB_CAP.
+func ReqIntern(req: &mut CellExecReq, s: str) -> u16 {
+    let raw = s.bytes()
+    if raw.len == 0 {
+        return 0u16
+    }
+    for i in 0..raw.len {
+        if raw[i] == 0u8 {
+            return 0u16
+        }
+    }
+    let cur = req.strtab_len as usize
+    if cur == 0 || cur > CELL_STRTAB_CAP {
+        return 0u16
+    }
+    if raw.len >= CELL_STRTAB_CAP - cur {
+        return 0u16
+    }
+    let off = cur as u16
+    for i in 0..raw.len {
+        req.strtab[cur + i] = raw[i]
+    }
+    req.strtab[cur + raw.len] = 0u8
+    req.strtab_len = (cur + raw.len + 1) as u16
+    return off
+}
+
+// Returns the NUL-terminated string at off inside req.strtab, or "" if invalid.
+func ReqStr(req: &CellExecReq, off: u16) -> str {
+    let start = off as usize
+    let limit = req.strtab_len as usize
+    if start == 0 || start >= limit || limit > CELL_STRTAB_CAP {
+        return ""
+    }
+    var end = start
+    while end < limit && req.strtab[end] != 0u8 {
+        end += 1
+    }
+    return req.strtab[start..end].as_str()
+}
+
+func validStrOff(off: u16, limit: usize) -> bool {
+    let o = off as usize
+    return o == 0 || o < limit
+}
+
+func EncodeReq(req: &CellExecReq, mut out: []mut u8) -> !void {
+    guard out.len >= CELL_REQ_SIZE else {
+        fail ERR_NOSPC
+    }
+    guard req.magic == CELL_REQ_MAGIC else {
+        fail ERR_INVAL
+    }
+    let slen = req.strtab_len as usize
+    guard slen >= 1 && slen <= CELL_STRTAB_CAP else {
+        fail ERR_INVAL
+    }
+    guard (req.argc as usize) <= CELL_MAX_ARGS && (req.envc as usize) <= CELL_MAX_ENVS else {
+        fail ERR_INVAL
+    }
+    guard (req.extra_ro_count as usize) <= CELL_MAX_MOUNTS && (req.extra_rw_count as usize) <= CELL_MAX_MOUNTS else {
+        fail ERR_INVAL
+    }
+    for i in 0..CELL_REQ_SIZE {
+        out[i] = 0u8
+    }
+    putU64(out, 0, req.magic)
+    putU64(out, 8, req.req_id)
+    putU32(out, 16, req.flags)
+    putU32(out, 20, req.landlock_abi as u32)
+    putU64(out, 24, req.limit_memory_bytes as u64)
+    putU64(out, 32, req.limit_cpu_millis as u64)
+    putU64(out, 40, req.limit_max_pids as u64)
+
+    putU16(out, 48, req.base_dir_off)
+    putU16(out, 50, req.upper_dir_off)
+    putU16(out, 52, req.work_dir_off)
+    putU16(out, 54, req.merged_dir_off)
+    putU16(out, 56, req.temp_dir_off)
+    putU16(out, 58, req.instance_dir_off)
+    putU16(out, 60, req.rootfs_dir_off)
+    putU16(out, 62, req.root_work_dir_off)
+    putU16(out, 64, req.workspace_rel_off)
+    putU16(out, 66, req.gomod_lower_off)
+    putU16(out, 68, req.gomod_upper_off)
+    putU16(out, 70, req.gomod_work_off)
+    putU16(out, 72, req.gomod_merged_off)
+
+    putU16(out, 74, req.argc)
+    putU16(out, 76, req.envc)
+    putU16(out, 78, req.extra_ro_count)
+    putU16(out, 80, req.extra_rw_count)
+    putU16(out, 82, req.strtab_len)
+    putU16(out, 84, req.pad)
+    for i in 0..5 {
+        putU16(out, 86 + i * 2, req.reserved[i])
+    }
+    for i in 0..CELL_MAX_ARGS {
+        putU16(out, 96 + i * 2, req.argv_off[i])
+    }
+    for i in 0..CELL_MAX_ENVS {
+        putU16(out, 160 + i * 2, req.envp_off[i])
+    }
+    for i in 0..CELL_MAX_MOUNTS {
+        putU16(out, 224 + i * 2, req.extra_ro_off[i])
+    }
+    for i in 0..CELL_MAX_MOUNTS {
+        putU16(out, 240 + i * 2, req.extra_rw_off[i])
+    }
+    for i in 0..slen {
+        out[CELL_STRTAB_OFF + i] = req.strtab[i]
+    }
+}
+
+func DecodeReq(data: []u8, req: &mut CellExecReq) -> !void {
+    guard data.len >= CELL_REQ_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    let magic = getU64(data, 0)
+    guard magic == CELL_REQ_MAGIC else {
+        fail ERR_INVAL
+    }
+    let argc = getU16(data, 74)
+    let envc = getU16(data, 76)
+    let extra_ro_count = getU16(data, 78)
+    let extra_rw_count = getU16(data, 80)
+    let strtab_len = getU16(data, 82)
+    let slen = strtab_len as usize
+    guard slen >= 1 && slen <= CELL_STRTAB_CAP else {
+        fail ERR_INVAL
+    }
+    guard data[CELL_STRTAB_OFF] == 0u8 && data[CELL_STRTAB_OFF + slen - 1] == 0u8 else {
+        fail ERR_INVAL
+    }
+    guard (argc as usize) <= CELL_MAX_ARGS && (envc as usize) <= CELL_MAX_ENVS else {
+        fail ERR_INVAL
+    }
+    guard (extra_ro_count as usize) <= CELL_MAX_MOUNTS && (extra_rw_count as usize) <= CELL_MAX_MOUNTS else {
+        fail ERR_INVAL
+    }
+    req.magic = magic
+    req.req_id = getU64(data, 8)
+    req.flags = getU32(data, 16)
+    req.landlock_abi = getU32(data, 20) as i32
+    req.limit_memory_bytes = getU64(data, 24) as i64
+    req.limit_cpu_millis = getU64(data, 32) as i64
+    req.limit_max_pids = getU64(data, 40) as i64
+
+    req.base_dir_off = getU16(data, 48)
+    req.upper_dir_off = getU16(data, 50)
+    req.work_dir_off = getU16(data, 52)
+    req.merged_dir_off = getU16(data, 54)
+    req.temp_dir_off = getU16(data, 56)
+    req.instance_dir_off = getU16(data, 58)
+    req.rootfs_dir_off = getU16(data, 60)
+    req.root_work_dir_off = getU16(data, 62)
+    req.workspace_rel_off = getU16(data, 64)
+    req.gomod_lower_off = getU16(data, 66)
+    req.gomod_upper_off = getU16(data, 68)
+    req.gomod_work_off = getU16(data, 70)
+    req.gomod_merged_off = getU16(data, 72)
+
+    guard validStrOff(req.base_dir_off, slen) && validStrOff(req.upper_dir_off, slen) && validStrOff(req.work_dir_off, slen) && validStrOff(req.merged_dir_off, slen) && validStrOff(req.temp_dir_off, slen) && validStrOff(req.instance_dir_off, slen) && validStrOff(req.rootfs_dir_off, slen) && validStrOff(req.root_work_dir_off, slen) && validStrOff(req.workspace_rel_off, slen) && validStrOff(req.gomod_lower_off, slen) && validStrOff(req.gomod_upper_off, slen) && validStrOff(req.gomod_work_off, slen) && validStrOff(req.gomod_merged_off, slen) else {
+        fail ERR_INVAL
+    }
+
+    req.argc = argc
+    req.envc = envc
+    req.extra_ro_count = extra_ro_count
+    req.extra_rw_count = extra_rw_count
+    req.strtab_len = strtab_len
+    req.pad = getU16(data, 84)
+    for i in 0..5 {
+        req.reserved[i] = getU16(data, 86 + i * 2)
+    }
+    for i in 0..CELL_MAX_ARGS {
+        let off = getU16(data, 96 + i * 2)
+        if i < (argc as usize) {
+            guard validStrOff(off, slen) else {
+                fail ERR_INVAL
+            }
+        }
+        req.argv_off[i] = off
+    }
+    for i in 0..CELL_MAX_ENVS {
+        let off = getU16(data, 160 + i * 2)
+        if i < (envc as usize) {
+            guard validStrOff(off, slen) else {
+                fail ERR_INVAL
+            }
+        }
+        req.envp_off[i] = off
+    }
+    for i in 0..CELL_MAX_MOUNTS {
+        let off = getU16(data, 224 + i * 2)
+        if i < (extra_ro_count as usize) {
+            guard validStrOff(off, slen) else {
+                fail ERR_INVAL
+            }
+        }
+        req.extra_ro_off[i] = off
+    }
+    for i in 0..CELL_MAX_MOUNTS {
+        let off = getU16(data, 240 + i * 2)
+        if i < (extra_rw_count as usize) {
+            guard validStrOff(off, slen) else {
+                fail ERR_INVAL
+            }
+        }
+        req.extra_rw_off[i] = off
+    }
+    for i in 0..slen {
+        req.strtab[i] = data[CELL_STRTAB_OFF + i]
+    }
+    for i in slen..CELL_STRTAB_CAP {
+        req.strtab[i] = 0u8
+    }
+}
+
+func EncodeResp(resp: &CellExecResp, mut out: []mut u8) -> !void {
+    guard out.len >= CELL_RESP_SIZE else {
+        fail ERR_NOSPC
+    }
+    guard resp.magic == CELL_RESP_MAGIC else {
+        fail ERR_INVAL
+    }
+    putU64(out, 0, resp.magic)
+    putU64(out, 8, resp.req_id)
+    putU32(out, 16, resp.exit_code as u32)
+    putU32(out, 20, resp.term_signal as u32)
+    putU32(out, 24, resp.init_step as u32)
+    putU32(out, 28, resp.init_errno as u32)
+    putU64(out, 32, resp.duration_ns)
+    putU64(out, 40, resp.peak_rss_bytes)
+    putU64(out, 48, resp.user_cpu_us)
+    putU64(out, 56, resp.sys_cpu_us)
+}
+
+func DecodeResp(data: []u8) -> !CellExecResp {
+    guard data.len >= CELL_RESP_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    let magic = getU64(data, 0)
+    guard magic == CELL_RESP_MAGIC else {
+        fail ERR_INVAL
+    }
+    return CellExecResp.{
+        magic: magic,
+        req_id: getU64(data, 8),
+        exit_code: getU32(data, 16) as i32,
+        term_signal: getU32(data, 20) as i32,
+        init_step: getU32(data, 24) as i32,
+        init_errno: getU32(data, 28) as i32,
+        duration_ns: getU64(data, 32),
+        peak_rss_bytes: getU64(data, 40),
+        user_cpu_us: getU64(data, 48),
+        sys_cpu_us: getU64(data, 56),
+    }
+}
+
+// ── CELLRPC1 API ─────────────────────────────────────────────────────────────
+
+func EncodeCrpcHdr(hdr: &CrpcFrameHdr, mut out: []mut u8) -> !void {
+    guard out.len >= CRPC_FRAME_HDR_SIZE else {
+        fail ERR_NOSPC
+    }
+    guard hdr.magic == CRPC_MAGIC && hdr.version == CRPC_VERSION else {
+        fail ERR_INVAL
+    }
+    putU32(out, 0, hdr.magic)
+    out[4] = hdr.version
+    out[5] = hdr.frame_type
+    putU16(out, 6, hdr.flags)
+    putU32(out, 8, hdr.payload_len)
+    putU32(out, 12, hdr.seq)
+}
+
+func DecodeCrpcHdr(data: []u8) -> !CrpcFrameHdr {
+    guard data.len >= CRPC_FRAME_HDR_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    let magic = getU32(data, 0)
+    let version = data[4]
+    guard magic == CRPC_MAGIC && version == CRPC_VERSION else {
+        fail ERR_INVAL
+    }
+    let frame_type = data[5]
+    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_EXEC_EXIT else {
+        fail ERR_INVAL
+    }
+    return CrpcFrameHdr.{
+        magic: magic,
+        version: version,
+        frame_type: frame_type,
+        flags: getU16(data, 6),
+        payload_len: getU32(data, 8),
+        seq: getU32(data, 12),
+    }
+}
+
+func EncodeCrpcExit(exit: &CrpcExecExit, mut out: []mut u8) -> !void {
+    guard out.len >= CRPC_EXIT_SIZE else {
+        fail ERR_NOSPC
+    }
+    putU32(out, 0, exit.exit_code as u32)
+    putU32(out, 4, exit.term_signal as u32)
+    putU64(out, 8, exit.duration_ns)
+    putU64(out, 16, exit.peak_memory_bytes)
+}
+
+func DecodeCrpcExit(data: []u8) -> !CrpcExecExit {
+    guard data.len >= CRPC_EXIT_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    return CrpcExecExit.{
+        exit_code: getU32(data, 0) as i32,
+        term_signal: getU32(data, 4) as i32,
+        duration_ns: getU64(data, 8),
+        peak_memory_bytes: getU64(data, 16),
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+test "CELLREQ1 round-trip and exact strtab offset" {
+    var req: CellExecReq
+    ReqInit(&mut req, 42u64)
+    req.flags = CELL_FLAG_NETWORK_ISOLATE | CELL_FLAG_NO_NEW_PRIVS | CELL_FLAG_LANDLOCK | CELL_FLAG_SECCOMP
+    req.landlock_abi = 5
+    req.limit_memory_bytes = 268435456
+    req.limit_cpu_millis = 5000
+    req.limit_max_pids = 64
+    req.base_dir_off = ReqIntern(&mut req, "/base")
+    req.upper_dir_off = ReqIntern(&mut req, "/upper")
+    req.argc = 2u16
+    req.argv_off[0] = ReqIntern(&mut req, "/bin/sh")
+    req.argv_off[1] = ReqIntern(&mut req, "-c")
+
+    var buf: [3840]u8
+    EncodeReq(&req, buf)?
+    assert(buf[0] == 0x43u8 && buf[1] == 0x45u8 && buf[7] == 0x31u8)
+    assert(buf[CELL_STRTAB_OFF] == 0u8)
+    assert(buf[CELL_STRTAB_OFF + 1] == 47u8)
+
+    var dec: CellExecReq
+    DecodeReq(buf, &mut dec)?
+    assert(dec.req_id == 42u64)
+    assert(dec.flags == req.flags)
+    assert(dec.landlock_abi == 5)
+    assert(ReqStr(&dec, dec.base_dir_off) == "/base")
+    assert(ReqStr(&dec, dec.upper_dir_off) == "/upper")
+    assert(ReqStr(&dec, dec.argv_off[0]) == "/bin/sh")
+    assert(ReqStr(&dec, dec.argv_off[1]) == "-c")
+    assert(ReqStr(&dec, 0u16) == "")
+    assert(ReqIntern(&mut req, "bad\x00nul") == 0u16)
+
+    buf[0] = 0u8
+    let bad = DecodeReq(buf, &mut dec)
+    assert(bad.err == ERR_INVAL)
+}
+
+test "CELLRSP1 and CELLRPC1 round-trip" {
+    let resp = CellExecResp.{
+        magic: CELL_RESP_MAGIC,
+        req_id: 7u64,
+        exit_code: 0,
+        term_signal: 0,
+        init_step: STEP_SECCOMP,
+        init_errno: 0,
+        duration_ns: 123456u64,
+        peak_rss_bytes: 65536u64,
+        user_cpu_us: 100u64,
+        sys_cpu_us: 20u64,
+    }
+    var rbuf: [64]u8
+    EncodeResp(&resp, rbuf)?
+    let rdec = DecodeResp(rbuf)?
+    assert(rdec.req_id == 7u64 && rdec.init_step == STEP_SECCOMP && rdec.peak_rss_bytes == 65536u64)
+
+    let hdr = CrpcFrameHdr.{
+        magic: CRPC_MAGIC,
+        version: CRPC_VERSION,
+        frame_type: CRPC_EXEC_REQ,
+        flags: 0u16,
+        payload_len: 128u32,
+        seq: 9u32,
+    }
+    var hbuf: [16]u8
+    EncodeCrpcHdr(&hdr, hbuf)?
+    let hdec = DecodeCrpcHdr(hbuf)?
+    assert(hdec.frame_type == CRPC_EXEC_REQ && hdec.payload_len == 128u32 && hdec.seq == 9u32)
+
+    let ex = CrpcExecExit.{
+        exit_code: 2,
+        term_signal: 0,
+        duration_ns: 99999u64,
+        peak_memory_bytes: 4096u64,
+    }
+    var ebuf: [24]u8
+    EncodeCrpcExit(&ex, ebuf)?
+    let edec = DecodeCrpcExit(ebuf)?
+    assert(edec.exit_code == 2 && edec.duration_ns == 99999u64 && edec.peak_memory_bytes == 4096u64)
+}

@@ -1,0 +1,282 @@
+// cmd/cells-shim/main.kd — freestanding zero-alloc Linux isolation launcher
+// speaking the binary CELLREQ1/CELLRSP1 wire protocol over stdin/stdout.
+pkg main
+
+import (
+    cells.seccomp
+    cells.wire
+)
+
+const (
+    RLIMIT_CPU: usize = 0
+    RLIMIT_NPROC: usize = 6
+    RLIMIT_AS: usize = 9
+
+    LANDLOCK_FS_EXECUTE: usize = 1
+    LANDLOCK_FS_READ_FILE: usize = 4
+    LANDLOCK_FS_READ_DIR: usize = 8
+    LANDLOCK_RO_RIGHTS: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
+    LANDLOCK_ALL_ABI1: usize = 0x1fff
+    LANDLOCK_ALL_ABI2: usize = 0x3fff
+    LANDLOCK_ALL_ABI3: usize = 0x7fff
+
+    ERR_IO: i32 = 5
+    ERR_AGAIN: i32 = 11
+    ERR_INVAL: i32 = 22
+    ERR_NOSYS: i32 = 38
+)
+
+// Static .bss buffers keep this dataplane binary strictly zero-heap-allocation.
+var g_req_buf: [3840]u8
+var g_resp_buf: [64]u8
+var g_req: wire.CellExecReq
+var g_resp: wire.CellExecResp
+var g_argv: [32]str
+
+func readExactFd(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.read_fd(fd, dst[got..dst.len])
+        if r.err != 0 {
+            fail r.err
+        }
+        if r.val == 0 {
+            fail ERR_IO
+        }
+        got += r.val
+    }
+    return got
+}
+
+func writeExactFd(fd: i32, src: []u8) -> !void uses /fs:rw {
+    var sent: usize = 0
+    while sent < src.len {
+        let w = fs.write_fd(fd, src[sent..src.len])
+        if w.err != 0 {
+            fail w.err
+        }
+        if w.val == 0 {
+            fail ERR_IO
+        }
+        sent += w.val
+    }
+}
+
+func landlockHandled(abi: i32) -> usize {
+    if abi >= 3 { return LANDLOCK_ALL_ABI3 }
+    if abi == 2 { return LANDLOCK_ALL_ABI2 }
+    return LANDLOCK_ALL_ABI1
+}
+
+func allowPathRO(rules: i32, path: str) uses /proc:exec {
+    if path.len == 0 { return }
+    let _ = proc.cell_allow(rules, path, LANDLOCK_RO_RIGHTS)
+}
+
+func allowPathRW(rules: i32, path: str, handled: usize) uses /proc:exec {
+    if path.len == 0 { return }
+    let _ = proc.cell_allow(rules, path, handled)
+}
+
+// applyIsolation executes namespaces -> overlayfs -> rlimits -> Landlock ->
+// seccomp-BPF in strict fail-closed order inside the forked child process.
+// Returns (init_step, init_errno); (STEP_OK, 0) means ready to exec.
+func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
+    let net_isolate = (req.flags & wire.CELL_FLAG_NETWORK_ISOLATE) != 0u32
+    let sr = proc.cell_spaces(net_isolate)
+    if sr.err != 0 {
+        return (wire.STEP_SETGROUPS, sr.err)
+    }
+
+    let base_dir = wire.ReqStr(req, req.base_dir_off)
+    let upper_dir = wire.ReqStr(req, req.upper_dir_off)
+    let work_dir = wire.ReqStr(req, req.work_dir_off)
+    let merged_dir = wire.ReqStr(req, req.merged_dir_off)
+    if base_dir.len > 0 && upper_dir.len > 0 && work_dir.len > 0 && merged_dir.len > 0 {
+        let ovr = proc.cell_overlay(base_dir, upper_dir, work_dir, merged_dir)
+        if ovr.err != 0 {
+            return (wire.STEP_WORKSPACE_OVL, ovr.err)
+        }
+    }
+
+    let rootfs_dir = wire.ReqStr(req, req.rootfs_dir_off)
+    let root_work = wire.ReqStr(req, req.root_work_dir_off)
+    let inst_dir = wire.ReqStr(req, req.instance_dir_off)
+    if rootfs_dir.len > 0 && root_work.len > 0 && inst_dir.len > 0 && upper_dir.len > 0 {
+        let rovr = proc.cell_overlay(rootfs_dir, upper_dir, root_work, inst_dir)
+        if rovr.err != 0 {
+            return (wire.STEP_ROOTFS_OVL, rovr.err)
+        }
+    }
+
+    if req.limit_memory_bytes > 0 {
+        let lr = proc.cell_limit(RLIMIT_AS, req.limit_memory_bytes as u64)
+        if lr.err != 0 {
+            return (wire.STEP_RLIMITS, lr.err)
+        }
+    }
+    if req.limit_cpu_millis > 0 {
+        let secs = ((req.limit_cpu_millis as u64) + 999) / 1000
+        let lr = proc.cell_limit(RLIMIT_CPU, secs)
+        if lr.err != 0 {
+            return (wire.STEP_RLIMITS, lr.err)
+        }
+    }
+    if req.limit_max_pids > 0 {
+        let lr = proc.cell_limit(RLIMIT_NPROC, req.limit_max_pids as u64)
+        if lr.err != 0 {
+            return (wire.STEP_RLIMITS, lr.err)
+        }
+    }
+
+    if (req.flags & wire.CELL_FLAG_LANDLOCK) != 0u32 {
+        var abi = req.landlock_abi
+        if abi < 0 {
+            abi = proc.cell_landlock()
+        }
+        if abi < 1 {
+            return (wire.STEP_LANDLOCK, ERR_NOSYS)
+        }
+        let handled = landlockHandled(abi)
+        let rules_res = proc.cell_rules(handled)
+        if rules_res.err != 0 {
+            return (wire.STEP_LANDLOCK, rules_res.err)
+        }
+        let rules = rules_res.val
+        allowPathRO(rules, "/usr")
+        allowPathRO(rules, "/bin")
+        allowPathRO(rules, "/lib")
+        allowPathRO(rules, "/lib64")
+        allowPathRO(rules, "/etc")
+        allowPathRO(rules, "/proc")
+        allowPathRO(rules, "/dev")
+        allowPathRW(rules, merged_dir, handled)
+        allowPathRW(rules, wire.ReqStr(req, req.temp_dir_off), handled)
+        let ro_count = if (req.extra_ro_count as usize) < 8 { req.extra_ro_count as usize } else { 8 }
+        for i in 0..ro_count {
+            allowPathRO(rules, wire.ReqStr(req, req.extra_ro_off[i]))
+        }
+        let rw_count = if (req.extra_rw_count as usize) < 8 { req.extra_rw_count as usize } else { 8 }
+        for i in 0..rw_count {
+            allowPathRW(rules, wire.ReqStr(req, req.extra_rw_off[i]), handled)
+        }
+        let cr = proc.cell_confine(rules)
+        if cr.err != 0 {
+            return (wire.STEP_LANDLOCK, cr.err)
+        }
+    }
+
+    // Real 52/54-instruction cBPF seccomp filter (installs PR_SET_NO_NEW_PRIVS).
+    let want_seccomp = (req.flags & (wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_NO_NEW_PRIVS)) != 0u32
+    if want_seccomp {
+        let net_mode = if net_isolate { seccomp.NET_NONE } else { seccomp.NET_HOST }
+        let sec_res = seccomp.Install(net_mode, true, true)
+        if sec_res.err != 0 {
+            return (wire.STEP_SECCOMP, sec_res.err)
+        }
+    }
+    return (wire.STEP_OK, 0)
+}
+
+func emitResp(req_id: u64, exit_code: i32, term_signal: i32, init_step: i32, init_errno: i32, duration_ns: u64) -> i32 uses /fs:rw, /io/stderr:wo {
+    g_resp.magic = wire.CELL_RESP_MAGIC
+    g_resp.req_id = req_id
+    g_resp.exit_code = exit_code
+    g_resp.term_signal = term_signal
+    g_resp.init_step = init_step
+    g_resp.init_errno = init_errno
+    g_resp.duration_ns = duration_ns
+    g_resp.peak_rss_bytes = 0u64
+    g_resp.user_cpu_us = 0u64
+    g_resp.sys_cpu_us = 0u64
+    let enc = wire.EncodeResp(&g_resp, g_resp_buf[..])
+    if enc.err != 0 {
+        eprintln("cells-shim: encode response failed (errno {})", enc.err)
+        return 125
+    }
+    let wr = writeExactFd(1, g_resp_buf[0..wire.CELL_RESP_SIZE])
+    if wr.err != 0 {
+        eprintln("cells-shim: write response failed (errno {})", wr.err)
+        return 125
+    }
+    return 0
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+    if os.argc() >= 2 && os.argv(1) == "--check" {
+        println("CELLS_SHIM_OK")
+        return 0
+    }
+
+    let rr = readExactFd(0, g_req_buf[..])
+    if rr.err != 0 {
+        eprintln("cells-shim: failed reading CELLREQ1 frame (errno {})", rr.err)
+        return 2
+    }
+
+    let dr = wire.DecodeReq(g_req_buf[..], &mut g_req)
+    if dr.err != 0 {
+        eprintln("cells-shim: invalid CELLREQ1 frame (errno {})", dr.err)
+        return emitResp(0u64, 125, 0, wire.STEP_RESOLVE_BIN, dr.err, 0u64)
+    }
+
+    let argc = g_req.argc as usize
+    if argc == 0 || argc > wire.CELL_MAX_ARGS {
+        return emitResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
+    }
+    for i in 0..argc {
+        g_argv[i] = wire.ReqStr(&g_req, g_req.argv_off[i])
+    }
+    if g_argv[0].len == 0 {
+        return emitResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
+    }
+
+    let t0 = clock.mono_ns()
+    let fr = proc.fork()
+    if fr.err != 0 {
+        let dur = clock.mono_ns() - t0
+        return emitResp(g_req.req_id, 125, 0, wire.STEP_SETGROUPS, fr.err, dur)
+    }
+
+    if fr.val == 0 {
+        let (step, eno) = applyIsolation(&g_req)
+        if step != wire.STEP_OK {
+            eprintln("cells-shim: init failed step={} errno={}", step, eno)
+            // Encode init failure step into exit code range [200..223] when no err-pipe is attached.
+            return 200 + (step & 31)
+        }
+        let er = proc.exec(g_argv[0], g_argv[1..argc])
+        eprintln("cells-shim: exec failed errno={}", er.err)
+        return 200 + (wire.STEP_EXECVE & 31)
+    }
+
+    let child_pid = fr.val
+    var exit_code: i32 = 0
+    while true {
+        let wr = proc.try_wait(child_pid)
+        if wr.err == ERR_AGAIN {
+            clock.sleep_ms(1)
+            continue
+        }
+        if wr.err != 0 {
+            let dur = clock.mono_ns() - t0
+            return emitResp(g_req.req_id, 125, 0, wire.STEP_EXECVE, wr.err, dur)
+        }
+        exit_code = wr.val
+        break
+    }
+
+    let duration_ns = clock.mono_ns() - t0
+    var init_step: i32 = wire.STEP_OK
+    var init_errno: i32 = 0
+    var term_signal: i32 = 0
+    if exit_code >= 200 && exit_code <= 223 {
+        init_step = exit_code - 200
+        init_errno = 1
+        exit_code = 125
+    } else if exit_code > 128 && exit_code < 160 {
+        term_signal = exit_code - 128
+    }
+
+    return emitResp(g_req.req_id, exit_code, term_signal, init_step, init_errno, duration_ns)
+}

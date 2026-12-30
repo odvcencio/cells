@@ -1,0 +1,824 @@
+// workspace — pure-Kuda CoW workspace directory management, overlayfs option
+// escaping, symlink-safe recursive copy/remove, and deterministic tree digests.
+//
+// Complexity note: Destroy and RemoveTree perform recursive directory traversal
+// over all entries in upper/work/merged (O(entries)), NOT O(1).
+pkg workspace
+
+import (
+    std.crypto
+    std.fs as sfs
+    std.hex
+)
+
+const (
+    MAX_ID: usize = 64
+    MAX_PATH: usize = 512
+    MAX_REL: usize = 256
+    MAX_DEPTH: usize = 16
+    MAX_LIST_BUF: usize = 16384
+    MAX_IO_BUF: usize = 16384
+    MAX_DIGEST_ENTRIES: usize = 256
+
+    MODE_TYPE_MASK: usize = 0o170000
+    MODE_CHR: usize = 0o020000
+    MODE_DIR: usize = 0o040000
+    MODE_REG: usize = 0o100000
+    MODE_LNK: usize = 0o120000
+    MODE_LNK_FULL: usize = 0o120777
+    MODE_PERM_MASK: usize = 0o777
+
+    ERR_PERM: i32 = 1
+    ERR_NOENT: i32 = 2
+    ERR_EIO: i32 = 5
+    ERR_EACCES: i32 = 13
+    ERR_EEXIST: i32 = 17
+    ERR_NOTDIR: i32 = 20
+    ERR_EISDIR: i32 = 21
+    ERR_INVAL: i32 = 22
+    ERR_NOSPC: i32 = 28
+    ERR_NAMETOOLONG: i32 = 36
+    ERR_ELOOP: i32 = 40
+
+    BYTE_NUL: u8 = 0
+    BYTE_LF: u8 = 10
+    BYTE_COMMA: u8 = 44
+    BYTE_DOT: u8 = 46
+    BYTE_SLASH: u8 = 47
+    BYTE_ZERO: u8 = 48
+    BYTE_COLON: u8 = 58
+    BYTE_BACKSLASH: u8 = 92
+    BYTE_PIPE: u8 = 124
+)
+
+struct Workspace {
+    id: [64]u8,
+    id_len: usize,
+    base_dir: [512]u8,
+    base_len: usize,
+    upper_dir: [512]u8,
+    upper_len: usize,
+    work_dir: [512]u8,
+    work_len: usize,
+    merged_dir: [512]u8,
+    merged_len: usize,
+    active: bool,
+}
+
+func WsId(ws: &Workspace) -> str {
+    return ws.id[0..ws.id_len].as_str()
+}
+
+func WsBaseDir(ws: &Workspace) -> str {
+    return ws.base_dir[0..ws.base_len].as_str()
+}
+
+func WsUpperDir(ws: &Workspace) -> str {
+    return ws.upper_dir[0..ws.upper_len].as_str()
+}
+
+func WsWorkDir(ws: &Workspace) -> str {
+    return ws.work_dir[0..ws.work_len].as_str()
+}
+
+func WsMergedDir(ws: &Workspace) -> str {
+    return ws.merged_dir[0..ws.merged_len].as_str()
+}
+
+// EscapeOverlayOpt escapes ':', ',', and '\' with a leading backslash for safe
+// use in Linux overlayfs lowerdir=/upperdir=/workdir= mount option strings.
+func EscapeOverlayOpt(s: str, mut out: []mut u8) -> !usize {
+    let raw = s.bytes()
+    var pos: usize = 0
+    for i in 0..raw.len {
+        let b = raw[i]
+        guard b != BYTE_NUL else {
+            fail ERR_INVAL
+        }
+        if b == BYTE_COLON || b == BYTE_COMMA || b == BYTE_BACKSLASH {
+            guard out.len - pos >= 2 else {
+                fail ERR_NOSPC
+            }
+            out[pos] = BYTE_BACKSLASH
+            out[pos + 1] = b
+            pos += 2
+        } else {
+            guard pos < out.len else {
+                fail ERR_NOSPC
+            }
+            out[pos] = b
+            pos += 1
+        }
+    }
+    return pos
+}
+
+func isValidId(id: []u8) -> bool {
+    if id.len == 0 || id.len > MAX_ID {
+        return false
+    }
+    if id.len == 1 && id[0] == BYTE_DOT {
+        return false
+    }
+    if id.len == 2 && id[0] == BYTE_DOT && id[1] == BYTE_DOT {
+        return false
+    }
+    for i in 0..id.len {
+        let b = id[i]
+        if b == BYTE_NUL || b == BYTE_SLASH || b == BYTE_BACKSLASH {
+            return false
+        }
+    }
+    return true
+}
+
+func shouldIgnoreRel(rel: []u8) -> bool {
+    if rel.len == 0 {
+        return false
+    }
+    var i: usize = 0
+    while i < rel.len {
+        let sstart = i
+        while i < rel.len && rel[i] != BYTE_SLASH {
+            i += 1
+        }
+        let seg = rel[sstart..i].as_str()
+        if seg == ".git" || seg == ".cells" || seg == ".eusocia" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func copyTrimmedPath(src: str, mut dst: []mut u8) -> !usize {
+    let raw = src.bytes()
+    guard raw.len > 0 else {
+        fail ERR_INVAL
+    }
+    for i in 0..raw.len {
+        guard raw[i] != BYTE_NUL else {
+            fail ERR_INVAL
+        }
+    }
+    var end = raw.len
+    while end > 1 && raw[end - 1] == BYTE_SLASH {
+        end -= 1
+    }
+    guard end <= dst.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..end {
+        dst[i] = raw[i]
+    }
+    return end
+}
+
+func appendSeg(mut buf: []mut u8, dirEnd: usize, seg: []u8) -> !usize {
+    var pos = dirEnd
+    if pos > 0 && buf[pos - 1] != BYTE_SLASH {
+        guard pos < buf.len else {
+            fail ERR_NAMETOOLONG
+        }
+        buf[pos] = BYTE_SLASH
+        pos += 1
+    }
+    guard seg.len <= buf.len - pos else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..seg.len {
+        buf[pos + i] = seg[i]
+    }
+    return pos + seg.len
+}
+
+func popSeg(buf: []u8, rootEnd: usize, curEnd: usize) -> usize {
+    var pos = curEnd
+    while pos > rootEnd && buf[pos - 1] != BYTE_SLASH {
+        pos -= 1
+    }
+    if pos > rootEnd && buf[pos - 1] == BYTE_SLASH {
+        pos -= 1
+    }
+    if pos < rootEnd {
+        return rootEnd
+    }
+    return pos
+}
+
+func joinPath(a: []u8, b: []u8, mut out: []mut u8) -> !usize {
+    guard a.len <= out.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..a.len {
+        out[i] = a[i]
+    }
+    return appendSeg(out, a.len, b)?
+}
+
+// lstatMode returns mode bits without following a symlink at path.
+func lstatMode(path: str) -> !usize uses /fs:ro {
+    var lbuf: [MAX_PATH]u8
+    let lr = fs.readlink(path, lbuf)
+    if lr.err == 0 {
+        return MODE_LNK_FULL
+    }
+    if lr.err != ERR_INVAL {
+        fail lr.err
+    }
+    return fs.mode(path)?
+}
+
+func isSymlinkPath(path: str) -> bool uses /fs:ro {
+    var lbuf: [MAX_PATH]u8
+    let lr = fs.readlink(path, lbuf)
+    return lr.err == 0
+}
+
+func copyFileWithMode(src: str, dst: str) -> !void uses /fs:rw {
+    let mode = lstatMode(src)?
+    guard (mode & MODE_TYPE_MASK) == MODE_REG else {
+        fail ERR_INVAL
+    }
+    let inFd = fs.open_ro(src)?
+    defer fs.close(inFd)
+    let _ul = fs.unlink_checked(dst)
+    let outFd = fs.open_excl(dst, 0o600)?
+    defer fs.close(outFd)
+    var buf: [MAX_IO_BUF]u8
+    var off: u64 = 0u64
+    while true {
+        let n = fs.pread(inFd, off, buf)?
+        if n == 0 {
+            break
+        }
+        let wrote = fs.pwrite(outFd, off, buf[0..n])?
+        off += wrote as u64
+    }
+    let perm = mode & MODE_PERM_MASK
+    if perm != 0 {
+        let _ch = fs.chmod(dst, perm)
+    }
+}
+
+func readDirPartial(path: str, mut list: []mut u8) -> !usize uses /fs:ro {
+    for i in 0..list.len {
+        list[i] = 0u8
+    }
+    let res = fs.list(path, list)
+    if res.err == 0 {
+        return res.val
+    }
+    if res.err != ERR_NOSPC {
+        fail res.err
+    }
+    var valid: usize = 0
+    while valid + 20 <= list.len {
+        let reclen = (list[valid + 16] as usize) | ((list[valid + 17] as usize) << 8)
+        if reclen < 20 || reclen > list.len - valid {
+            break
+        }
+        valid += reclen
+    }
+    if valid == 0 {
+        fail res.err
+    }
+    return valid
+}
+
+// CopyTree recursively copies src to dst without following symlinks, preserving
+// file modes and recreating symlinks verbatim.
+func CopyTree(src: str, dst: str) -> !void uses /fs:rw {
+    var srcBuf: [MAX_PATH]u8
+    var dstBuf: [MAX_PATH]u8
+    var linkBuf: [MAX_PATH]u8
+    let srcRootEnd = copyTrimmedPath(src, srcBuf)?
+    let dstRootEnd = copyTrimmedPath(dst, dstBuf)?
+    let srcRoot = srcBuf[0..srcRootEnd].as_str()
+    let dstRoot = dstBuf[0..dstRootEnd].as_str()
+
+    let rootLink = fs.readlink(srcRoot, linkBuf)
+    if rootLink.err == 0 {
+        guard rootLink.val < linkBuf.len else {
+            fail ERR_NAMETOOLONG
+        }
+        let _ul = fs.unlink_checked(dstRoot)
+        fs.symlink(linkBuf[0..rootLink.val].as_str(), dstRoot)?
+        return
+    }
+    let rootMode = lstatMode(srcRoot)?
+    if (rootMode & MODE_TYPE_MASK) != MODE_DIR {
+        copyFileWithMode(srcRoot, dstRoot)?
+        return
+    }
+    fs.mkdir_all(dstRoot)?
+
+    var list: [MAX_LIST_BUF]u8
+    var skip: [17]usize
+    for i in 0..17 {
+        skip[i] = 0
+    }
+    var srcEnd = srcRootEnd
+    var dstEnd = dstRootEnd
+    var depth: usize = 0
+
+    while true {
+        let n = fs.list(srcBuf[0..srcEnd].as_str(), list)?
+        var it: sfs.DirIter
+        sfs.DirStart(&mut it, list[0..n])
+        var idx: usize = 0
+        var descended = false
+        while true {
+            let next = sfs.DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+            if idx < skip[depth] {
+                idx += 1
+                continue
+            }
+            let childSrcEnd = appendSeg(srcBuf, srcEnd, entry.name)?
+            let childDstEnd = appendSeg(dstBuf, dstEnd, entry.name)?
+            let childSrc = srcBuf[0..childSrcEnd].as_str()
+            let childDst = dstBuf[0..childDstEnd].as_str()
+
+            let tryLink = fs.readlink(childSrc, linkBuf)
+            if tryLink.err == 0 {
+                guard tryLink.val < linkBuf.len else {
+                    fail ERR_NAMETOOLONG
+                }
+                let _ul = fs.unlink_checked(childDst)
+                fs.symlink(linkBuf[0..tryLink.val].as_str(), childDst)?
+                idx += 1
+                continue
+            }
+            let cmode = lstatMode(childSrc)?
+            let ctype = cmode & MODE_TYPE_MASK
+            if ctype == MODE_DIR {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_ELOOP
+                }
+                fs.mkdir_all(childDst)?
+                let perm = cmode & MODE_PERM_MASK
+                if perm != 0 && !isSymlinkPath(childDst) {
+                    let _ch = fs.chmod(childDst, perm)
+                }
+                skip[depth] = idx + 1
+                depth += 1
+                skip[depth] = 0
+                srcEnd = childSrcEnd
+                dstEnd = childDstEnd
+                descended = true
+                break
+            } else if ctype == MODE_REG {
+                copyFileWithMode(childSrc, childDst)?
+            }
+            idx += 1
+        }
+        if descended {
+            continue
+        }
+        if depth == 0 {
+            return
+        }
+        srcEnd = popSeg(srcBuf, srcRootEnd, srcEnd)
+        dstEnd = popSeg(dstBuf, dstRootEnd, dstEnd)
+        depth -= 1
+    }
+}
+
+// RemoveTree recursively removes directories, regular files, and symlinks
+// beneath root without ever following or chmodding symlinks.
+// Handles 0000-permission kernel overlayfs workdir/work directories by
+// chmodding only verified non-symlink directories to 0700 before retrying.
+// Complexity: O(number of entries under root), NOT O(1).
+func RemoveTree(root: str) -> !void uses /fs:rw {
+    if root.len == 0 {
+        return
+    }
+    var cur: [MAX_PATH]u8
+    let rootEnd = copyTrimmedPath(root, cur)?
+    let rootStr = cur[0..rootEnd].as_str()
+
+    // If root itself is a symlink, remove only the link and never chmod it.
+    if isSymlinkPath(rootStr) {
+        let rm = fs.unlink_checked(rootStr)
+        if rm.err == 0 || rm.err == ERR_NOENT {
+            return
+        }
+        fail rm.err
+    }
+    let first = fs.unlink_checked(rootStr)
+    if first.err == 0 || first.err == ERR_NOENT {
+        return
+    }
+    if first.err != ERR_EISDIR && first.err != ERR_PERM {
+        fail first.err
+    }
+
+    var list: [MAX_LIST_BUF]u8
+    var end = rootEnd
+    var depth: usize = 0
+
+    while true {
+        let dirStr = cur[0..end].as_str()
+        var nres = readDirPartial(dirStr, list)
+        if nres.err == ERR_EACCES || nres.err == ERR_PERM {
+            if !isSymlinkPath(dirStr) {
+                let _ch = fs.chmod(dirStr, 0o700)
+                nres = readDirPartial(dirStr, list)
+            }
+        }
+        let count = nres?
+        var it: sfs.DirIter
+        sfs.DirStart(&mut it, list[0..count])
+        var descended = false
+        var sawEntry = false
+        while true {
+            let next = sfs.DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+            sawEntry = true
+            let childEnd = appendSeg(cur, end, entry.name)?
+            let childPath = cur[0..childEnd].as_str()
+
+            if entry.kind == sfs.EntryKind.Symlink || isSymlinkPath(childPath) {
+                fs.unlink_checked(childPath)?
+                continue
+            }
+            if entry.kind == sfs.EntryKind.Dir {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_ELOOP
+                }
+                end = childEnd
+                depth += 1
+                descended = true
+                break
+            }
+            let rm = fs.unlink_checked(childPath)
+            if rm.err == 0 {
+                continue
+            }
+            if rm.err == ERR_EISDIR || rm.err == ERR_PERM {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_ELOOP
+                }
+                end = childEnd
+                depth += 1
+                descended = true
+                break
+            }
+            if rm.err == ERR_EACCES {
+                if !isSymlinkPath(childPath) {
+                    let _ch = fs.chmod(childPath, 0o600)
+                }
+                fs.unlink_checked(childPath)?
+                continue
+            }
+            fail rm.err
+        }
+        if descended {
+            continue
+        }
+        if !sawEntry {
+            let rmr = fs.rmdir(cur[0..end].as_str())
+            if rmr.err != 0 {
+                if !isSymlinkPath(cur[0..end].as_str()) {
+                    let _ch = fs.chmod(cur[0..end].as_str(), 0o700)
+                }
+                fs.rmdir(cur[0..end].as_str())?
+            }
+            if depth == 0 {
+                return
+            }
+            end = popSeg(cur, rootEnd, end)
+            depth -= 1
+        }
+    }
+}
+
+// Create initializes a fresh workspace directory layout under <state_dir>/<id>
+// with upper/, work/, and merged/ subdirectories referencing base_dir.
+func Create(base_dir: str, state_dir: str, id: str) -> !Workspace uses /fs:rw {
+    guard isValidId(id.bytes()) else {
+        fail ERR_INVAL
+    }
+    var ws = Workspace.{  }
+    let blen = copyTrimmedPath(base_dir, ws.base_dir)?
+    let bmode = lstatMode(ws.base_dir[0..blen].as_str())?
+    guard (bmode & MODE_TYPE_MASK) == MODE_DIR else {
+        fail ERR_NOTDIR
+    }
+    ws.base_len = blen
+
+    let idBytes = id.bytes()
+    for i in 0..idBytes.len {
+        ws.id[i] = idBytes[i]
+    }
+    ws.id_len = idBytes.len
+
+    var stBuf: [MAX_PATH]u8
+    let stLen = copyTrimmedPath(state_dir, stBuf)?
+    var wsRoot: [MAX_PATH]u8
+    let wsRootLen = joinPath(stBuf[0..stLen], idBytes, wsRoot)?
+
+    ws.upper_len = joinPath(wsRoot[0..wsRootLen], b"upper", ws.upper_dir)?
+    ws.work_len = joinPath(wsRoot[0..wsRootLen], b"work", ws.work_dir)?
+    ws.merged_len = joinPath(wsRoot[0..wsRootLen], b"merged", ws.merged_dir)?
+
+    fs.mkdir_all(ws.upper_dir[0..ws.upper_len].as_str())?
+    fs.mkdir_all(ws.work_dir[0..ws.work_len].as_str())?
+    fs.mkdir_all(ws.merged_dir[0..ws.merged_len].as_str())?
+
+    ws.active = true
+    return ws
+}
+
+// Branch creates a new workspace sharing parent's base_dir and copies parent's
+// upper layer into the new workspace's upper_dir.
+func Branch(parent: &Workspace, state_dir: str, new_id: str) -> !Workspace uses /fs:rw {
+    guard parent.active else {
+        fail ERR_INVAL
+    }
+    var child = Create(WsBaseDir(parent), state_dir, new_id)?
+    let cr = CopyTree(WsUpperDir(parent), WsUpperDir(&child))
+    if cr.err != 0 {
+        let _ig = Destroy(&mut child)
+        fail cr.err
+    }
+    return child
+}
+
+// Destroy recursively removes a workspace's upper, work, merged, and parent
+// state directory using RemoveTree (O(entries), NOT O(1)) and marks it inactive.
+func Destroy(ws: &mut Workspace) -> !void uses /fs:rw {
+    if !ws.active && ws.upper_len == 0 && ws.work_len == 0 && ws.merged_len == 0 {
+        return
+    }
+    if ws.merged_len > 0 {
+        RemoveTree(WsMergedDir(ws))?
+    }
+    if ws.work_len > 0 {
+        RemoveTree(WsWorkDir(ws))?
+    }
+    if ws.upper_len > 0 {
+        let ulen = ws.upper_len
+        RemoveTree(WsUpperDir(ws))?
+        var parentEnd = ulen
+        while parentEnd > 1 && ws.upper_dir[parentEnd - 1] != BYTE_SLASH {
+            parentEnd -= 1
+        }
+        if parentEnd > 1 {
+            parentEnd -= 1
+            let _rm = fs.rmdir(ws.upper_dir[0..parentEnd].as_str())
+        }
+    }
+    ws.active = false
+}
+
+// ── Deterministic TreeDigest ─────────────────────────────────────────────────
+
+struct DigestEntry {
+    rel: [MAX_REL]u8,
+    rel_len: usize,
+}
+
+func cmpBytes(a: []u8, b: []u8) -> i32 {
+    var n = a.len
+    if b.len < n {
+        n = b.len
+    }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+func appendOctal(v: usize, mut dst: []mut u8) -> usize {
+    var tmp: [16]u8
+    var n: usize = 0
+    var x = v
+    if x == 0 {
+        dst[0] = BYTE_ZERO
+        return 1
+    }
+    while x > 0 {
+        tmp[n] = BYTE_ZERO + ((x & 7) as u8)
+        n += 1
+        x = x >> 3
+    }
+    for i in 0..n {
+        dst[i] = tmp[n - 1 - i]
+    }
+    return n
+}
+
+func collectRelEntries(root: []u8, mut rels: []mut DigestEntry) -> !usize uses /fs:ro {
+    var cur: [MAX_PATH]u8
+    var relBuf: [MAX_REL]u8
+    if root.len > cur.len {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..root.len {
+        cur[i] = root[i]
+    }
+    let rootEnd = root.len
+    var end = rootEnd
+    var relEnd: usize = 0
+    var count: usize = 0
+    var depth: usize = 0
+    var skip: [17]usize
+    for i in 0..17 {
+        skip[i] = 0
+    }
+    var list: [MAX_LIST_BUF]u8
+
+    while true {
+        let n = fs.list(cur[0..end].as_str(), list)?
+        var it: sfs.DirIter
+        sfs.DirStart(&mut it, list[0..n])
+        var idx: usize = 0
+        var descended = false
+        while true {
+            let next = sfs.DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+            if idx < skip[depth] {
+                idx += 1
+                continue
+            }
+            let childRelEnd = appendSeg(relBuf, relEnd, entry.name)?
+            let childRel = relBuf[0..childRelEnd]
+            if shouldIgnoreRel(childRel) {
+                idx += 1
+                continue
+            }
+            guard count < rels.len else {
+                fail ERR_NOSPC
+            }
+            for k in 0..childRelEnd {
+                rels[count].rel[k] = childRel[k]
+            }
+            rels[count].rel_len = childRelEnd
+            count += 1
+
+            let childPathEnd = appendSeg(cur, end, entry.name)?
+            let childPath = cur[0..childPathEnd].as_str()
+            if !isSymlinkPath(childPath) {
+                let mr = lstatMode(childPath)
+                if mr.err == 0 && (mr.val & MODE_TYPE_MASK) == MODE_DIR {
+                    guard depth < MAX_DEPTH else {
+                        fail ERR_ELOOP
+                    }
+                    skip[depth] = idx + 1
+                    depth += 1
+                    skip[depth] = 0
+                    end = childPathEnd
+                    relEnd = childRelEnd
+                    descended = true
+                    break
+                }
+            }
+            idx += 1
+        }
+        if descended {
+            continue
+        }
+        if depth == 0 {
+            break
+        }
+        end = popSeg(cur, rootEnd, end)
+        relEnd = popSeg(relBuf, 0, relEnd)
+        depth -= 1
+    }
+    return count
+}
+
+func sha256FileBytes(path: str, mut out32: []mut u8) -> !void uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var buf: [MAX_IO_BUF]u8
+    var off: u64 = 0u64
+    while true {
+        let n = fs.pread(fd, off, buf)?
+        if n == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, buf[0..n])
+        off += n as u64
+    }
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        out32[i] = dig.bytes[i]
+    }
+}
+
+// TreeDigest computes a deterministic SHA-256 digest (32 raw bytes written to
+// sha_out) over sorted relative entries in root, ignoring .git/.cells/.eusocia.
+func TreeDigest(root: str, mut sha_out: []mut u8) -> !void uses /fs:ro {
+    guard sha_out.len >= 32 else {
+        fail ERR_INVAL
+    }
+    var rootBuf: [MAX_PATH]u8
+    let rootLen = copyTrimmedPath(root, rootBuf)?
+    let rmode = lstatMode(rootBuf[0..rootLen].as_str())?
+    guard (rmode & MODE_TYPE_MASK) == MODE_DIR else {
+        fail ERR_NOTDIR
+    }
+    var entries: [MAX_DIGEST_ENTRIES]DigestEntry
+    let count = collectRelEntries(rootBuf[0..rootLen], entries)?
+
+    // Insertion sort by relative path bytes for deterministic hashing.
+    for i in 1..count {
+        let key = entries[i]
+        var j = i
+        while j > 0 && cmpBytes(entries[j - 1].rel[0..entries[j - 1].rel_len], key.rel[0..key.rel_len]) > 0 {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = key
+    }
+
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    var pathBuf: [MAX_PATH]u8
+    var linkBuf: [MAX_PATH]u8
+    var octBuf: [16]u8
+    var rawHash: [32]u8
+    var hexHash: [64]u8
+    let pipe = b"|"
+    let nl = b"\n"
+
+    for i in 0..count {
+        let rel = entries[i].rel[0..entries[i].rel_len]
+        let plen = joinPath(rootBuf[0..rootLen], rel, pathBuf)?
+        let pstr = pathBuf[0..plen].as_str()
+        let lr = fs.readlink(pstr, linkBuf)
+        if lr.err == 0 {
+            crypto.Sha256Update(&mut st, b"L|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, pipe)
+            crypto.Sha256Update(&mut st, linkBuf[0..lr.val])
+            crypto.Sha256Update(&mut st, nl)
+            continue
+        }
+        let m = lstatMode(pstr)?
+        let ftype = m & MODE_TYPE_MASK
+        let perm = m & MODE_PERM_MASK
+        let olen = appendOctal(perm, octBuf)
+        if ftype == MODE_DIR {
+            crypto.Sha256Update(&mut st, b"D|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, pipe)
+            crypto.Sha256Update(&mut st, octBuf[0..olen])
+            crypto.Sha256Update(&mut st, nl)
+        } else if ftype == MODE_REG {
+            sha256FileBytes(pstr, rawHash)?
+            let hlen = hex.Encode(rawHash, hexHash)
+            if hlen.err != 0 {
+                fail ERR_EIO
+            }
+            crypto.Sha256Update(&mut st, b"F|")
+            crypto.Sha256Update(&mut st, rel)
+            crypto.Sha256Update(&mut st, pipe)
+            crypto.Sha256Update(&mut st, octBuf[0..olen])
+            crypto.Sha256Update(&mut st, pipe)
+            crypto.Sha256Update(&mut st, hexHash[0..hlen.val])
+            crypto.Sha256Update(&mut st, nl)
+        }
+    }
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        sha_out[i] = dig.bytes[i]
+    }
+}
+
+test "EscapeOverlayOpt escapes colon, comma, and backslash" {
+    var out: [64]u8
+    let n = EscapeOverlayOpt("/a:b,c\\d", out)?
+    assert(out[0..n].as_str() == "/a\\:b\\,c\\\\d")
+    assert(EscapeOverlayOpt("/plain/path", out)? == 11)
+    assert(EscapeOverlayOpt("a\x00b", out).err == ERR_INVAL)
+    var tiny: [2]u8
+    assert(EscapeOverlayOpt("a:b", tiny).err == ERR_NOSPC)
+}

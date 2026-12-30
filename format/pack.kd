@@ -1,0 +1,664 @@
+// pkg format — zero-allocation CELLBIN\x01 directory packer.
+// Streams file payloads and TOC JSON to temporary files with zero heap allocations.
+pkg format
+
+import std.crypto
+import std.fs as stdfs
+import std.hex
+import std.json
+import std.text
+
+const (
+    PACK_MAX_ENTRIES: usize = 1024
+    PACK_PATHS_CAP: usize = 65536
+    PACK_TARGETS_CAP: usize = 16384
+    PACK_LIST_CAP: usize = 16384
+    PACK_CHUNK_CAP: usize = 16384
+    PACK_JSON_CAP: usize = 16384
+    PACK_PATH_BUF_CAP: usize = 4096
+)
+
+struct PackScratch {
+    paths: [65536]u8,
+    paths_used: usize,
+    targets: [16384]u8,
+    targets_used: usize,
+    path_off: [1024]u32,
+    path_len: [1024]u16,
+    target_off: [1024]u32,
+    target_len: [1024]u16,
+    kind: [1024]u8,
+    mode: [1024]u32,
+    offset: [1024]u64,
+    packed_len: [1024]u64,
+    raw_len: [1024]u64,
+    sha256: [1024][32]u8,
+    has_sha: [1024]bool,
+    order: [1024]usize,
+    count: usize,
+    dir_list: [16384]u8,
+    chunk: [16384]u8,
+    json_buf: [16384]u8,
+    page0: [4096]u8,
+    rel_buf: [4096]u8,
+    full_buf: [4096]u8,
+    link_buf: [4096]u8,
+    tmp_path: [4096]u8,
+    pay_path: [4096]u8,
+    toc_path: [4096]u8,
+    parent_buf: [4096]u8,
+}
+
+var g_pack: PackScratch
+
+func packReset() {
+    g_pack.paths_used = 0
+    g_pack.targets_used = 0
+    g_pack.count = 0
+}
+
+func packAddEntry(kind: u8, rel: []u8, mode: u32, target: []u8) -> !usize {
+    guard g_pack.count < PACK_MAX_ENTRIES else {
+        fail ERR_FBIG
+    }
+    guard rel.len <= 65535 && rel.len <= PACK_PATHS_CAP - g_pack.paths_used else {
+        fail ERR_NOSPC
+    }
+    guard target.len <= 65535 && target.len <= PACK_TARGETS_CAP - g_pack.targets_used else {
+        fail ERR_NOSPC
+    }
+    let idx = g_pack.count
+    let poff = g_pack.paths_used
+    for i in 0..rel.len {
+        g_pack.paths[poff + i] = rel[i]
+    }
+    g_pack.path_off[idx] = poff as u32
+    g_pack.path_len[idx] = rel.len as u16
+    g_pack.paths_used = poff + rel.len
+
+    let toff = g_pack.targets_used
+    for i in 0..target.len {
+        g_pack.targets[toff + i] = target[i]
+    }
+    g_pack.target_off[idx] = toff as u32
+    g_pack.target_len[idx] = target.len as u16
+    g_pack.targets_used = toff + target.len
+
+    g_pack.kind[idx] = kind
+    g_pack.mode[idx] = mode & 0o777
+    g_pack.offset[idx] = 0
+    g_pack.packed_len[idx] = 0
+    g_pack.raw_len[idx] = 0
+    g_pack.has_sha[idx] = false
+    g_pack.order[idx] = idx
+    g_pack.count = idx + 1
+    return idx
+}
+
+func packEntryPath(idx: usize) -> []u8 {
+    let off = g_pack.path_off[idx] as usize
+    let n = g_pack.path_len[idx] as usize
+    return g_pack.paths[off..off + n]
+}
+
+func packEntryTarget(idx: usize) -> []u8 {
+    let off = g_pack.target_off[idx] as usize
+    let n = g_pack.target_len[idx] as usize
+    return g_pack.targets[off..off + n]
+}
+
+func isGitPath(rel: []u8) -> bool {
+    if BytesEqual(rel, b".git") {
+        return true
+    }
+    if rel.len > 5 && BytesEqual(rel[0..5], b".git/") {
+        return true
+    }
+    return false
+}
+
+func joinPath(mut dst: []mut u8, base: []u8, name: []u8) -> !usize {
+    var pos: usize = 0
+    guard base.len <= dst.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..base.len {
+        dst[i] = base[i]
+    }
+    pos = base.len
+    if pos > 0 && dst[pos - 1] != 47 {
+        guard pos < dst.len else {
+            fail ERR_NAMETOOLONG
+        }
+        dst[pos] = 47
+        pos += 1
+    }
+    guard name.len <= dst.len - pos else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..name.len {
+        dst[pos + i] = name[i]
+    }
+    return pos + name.len
+}
+
+func writeAllAt(fd: i32, mut off: u64, data: []u8) -> !u64 uses /fs:rw {
+    var written: usize = 0
+    while written < data.len {
+        let n = fs.pwrite(fd, off, data[written..data.len])?
+        guard n > 0 else {
+            fail ERR_IO
+        }
+        written += n
+        off += n as u64
+    }
+    return off
+}
+
+func collectDirRecursive(src_root: []u8, rel_prefix: []u8, depth: usize) -> !void uses /fs:ro {
+    guard depth <= 24 else {
+        fail ERR_NAMETOOLONG
+    }
+    var cur_full: [4096]u8
+    var cur_len: usize = 0
+    if rel_prefix.len == 0 {
+        guard src_root.len <= cur_full.len else {
+            fail ERR_NAMETOOLONG
+        }
+        for i in 0..src_root.len {
+            cur_full[i] = src_root[i]
+        }
+        cur_len = src_root.len
+    } else {
+        cur_len = joinPath(cur_full[..], src_root, rel_prefix)?
+    }
+
+    var local_list: [16384]u8
+    let list_len = fs.list(str.from_bytes(cur_full[0..cur_len]), local_list[..])?
+    var it: stdfs.DirIter
+    stdfs.DirStart(&mut it, local_list[0..list_len])
+
+    while true {
+        let maybe_ent = stdfs.DirNext(&mut it)
+        if maybe_ent.is_none() {
+            break
+        }
+        let ent = maybe_ent.unwrap_or(stdfs.DirEntry.{ name: b"", kind: stdfs.EntryKind.Unknown })
+        if ent.name.len == 0 {
+            continue
+        }
+
+        var child_rel: [4096]u8
+        var child_rel_len: usize = 0
+        if rel_prefix.len == 0 {
+            guard ent.name.len <= child_rel.len else {
+                fail ERR_NAMETOOLONG
+            }
+            for i in 0..ent.name.len {
+                child_rel[i] = ent.name[i]
+            }
+            child_rel_len = ent.name.len
+        } else {
+            child_rel_len = joinPath(child_rel[..], rel_prefix, ent.name)?
+        }
+        let crel = child_rel[0..child_rel_len]
+        if isGitPath(crel) {
+            continue
+        }
+
+        let cfull_len = joinPath(g_pack.full_buf[..], src_root, crel)?
+        let cfull = str.from_bytes(g_pack.full_buf[0..cfull_len])
+
+        let mres = fs.mode(cfull)
+        var raw_mode: usize = 0o644
+        var ek = ent.kind
+        if mres.err == 0 {
+            raw_mode = mres.val
+            let ftype = raw_mode & 0o170000
+            if ftype == 0o120000 {
+                ek = stdfs.EntryKind.Symlink
+            } else if ftype == 0o040000 {
+                ek = stdfs.EntryKind.Dir
+            } else if ftype == 0o100000 {
+                ek = stdfs.EntryKind.File
+            }
+        }
+
+        match ek {
+            stdfs.EntryKind.Dir => {
+                packAddEntry(ENTRY_DIR, crel, (raw_mode & 0o777) as u32, b"")?
+                collectDirRecursive(src_root, crel, depth + 1)?
+            },
+            stdfs.EntryKind.Symlink => {
+                let ln = fs.readlink(cfull, g_pack.link_buf[..])?
+                packAddEntry(ENTRY_SYMLINK, crel, (raw_mode & 0o777) as u32, g_pack.link_buf[0..ln])?
+            },
+            stdfs.EntryKind.File => {
+                packAddEntry(ENTRY_FILE, crel, (raw_mode & 0o777) as u32, b"")?
+            },
+            _ => {
+                // Skip special device/FIFO/socket nodes cleanly.
+            },
+        }
+    }
+}
+
+func sortRangeByPath(start: usize, end: usize) {
+    if end <= start + 1 {
+        return
+    }
+    for i in start + 1..end {
+        let key = g_pack.order[i]
+        var j = i
+        while j > start {
+            let prev = g_pack.order[j - 1]
+            if !bytesLess(packEntryPath(key), packEntryPath(prev)) {
+                break
+            }
+            g_pack.order[j] = prev
+            j -= 1
+        }
+        g_pack.order[j] = key
+    }
+}
+
+func copyFileChunked(src_fd: i32, dst_fd: i32, mut dst_off: u64, mut raw_len_out: &mut u64, mut digest_out: &mut [32]u8) -> !u64 uses /fs:rw {
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var src_off: u64 = 0
+    while true {
+        let n = fs.pread(src_fd, src_off, g_pack.chunk[..])?
+        if n == 0 {
+            break
+        }
+        crypto.Sha256Update(&mut st, g_pack.chunk[0..n])
+        dst_off = writeAllAt(dst_fd, dst_off, g_pack.chunk[0..n])?
+        src_off += n as u64
+    }
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        digest_out[i] = dig.bytes[i]
+    }
+    *raw_len_out = src_off
+    return dst_off
+}
+
+func appendSuffix(mut dst: []mut u8, base: []u8, suffix: []u8) -> !usize {
+    guard base.len + suffix.len <= dst.len else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..base.len {
+        dst[i] = base[i]
+    }
+    for i in 0..suffix.len {
+        dst[base.len + i] = suffix[i]
+    }
+    return base.len + suffix.len
+}
+
+func copyParentDir(path: []u8, mut dst: []mut u8) -> usize {
+    var last_slash: i64 = -1
+    for i in 0..path.len {
+        if path[i] == 47 {
+            last_slash = i as i64
+        }
+    }
+    if last_slash <= 0 {
+        return 0
+    }
+    let n = min(last_slash as usize, dst.len)
+    for i in 0..n {
+        dst[i] = path[i]
+    }
+    return n
+}
+
+func baseName(path: []u8) -> []u8 {
+    var start: usize = 0
+    for i in 0..path.len {
+        if path[i] == 47 {
+            start = i + 1
+        }
+    }
+    return path[start..path.len]
+}
+
+// PackDir seals src_dir into a deterministic page-aligned CELLBIN\x01 artifact at out_path.
+// Uses streaming temp files and static scratch storage (zero heap allocations).
+func PackDir(
+    src_dir: str,
+    out_path: str,
+    name: str,
+    kind: str,
+    profile_name: str,
+    compress: bool,
+    hugepage: bool,
+    is_delta: bool,
+    base_abi_hash: []u8,
+    whiteouts: []str,
+) -> !CellHeader uses /fs:rw {
+    guard stdfs.IsDir(src_dir) else {
+        fail ERR_NOTDIR
+    }
+    let prof = BuiltinProfile(profile_name)?
+
+    var kind_bytes = text.TrimAscii(kind.bytes())
+    if kind_bytes.len == 0 {
+        if is_delta {
+            kind_bytes = b"cellpack"
+        } else {
+            kind_bytes = b"cell"
+        }
+    }
+    let is_cellpack = is_delta || eqLowerAscii(kind_bytes, b"cellpack")
+    guard is_cellpack || eqLowerAscii(kind_bytes, b"cell") else {
+        fail ERR_INVAL
+    }
+
+    var name_bytes = text.TrimAscii(name.bytes())
+    if name_bytes.len == 0 {
+        name_bytes = baseName(src_dir.bytes())
+    }
+
+    var abi_hash: [32]u8
+    if base_abi_hash.len == 32 {
+        for i in 0..32 {
+            abi_hash[i] = base_abi_hash[i]
+        }
+    } else if base_abi_hash.len == 0 {
+        ComputeBaseABIHash("linux", "amd64", "linux-musl-static/v1", abi_hash[..])?
+    } else {
+        fail ERR_INVAL
+    }
+
+    // Strip trailing slashes from src_dir for clean joining.
+    var src_bytes = src_dir.bytes()
+    var src_len = src_bytes.len
+    while src_len > 1 && src_bytes[src_len - 1] == 47 {
+        src_len -= 1
+    }
+    let clean_src = src_bytes[0..src_len]
+
+    packReset()
+    collectDirRecursive(clean_src, b"", 0)?
+    let fs_count = g_pack.count
+    sortRangeByPath(0, fs_count)
+
+    // Append cleaned whiteout entries in sorted order after FS entries (matches v0.5.0).
+    for i in 0..whiteouts.len {
+        let raw_wh = whiteouts[i].bytes()
+        let cleaned = CleanRelPath(raw_wh, g_pack.rel_buf[..])
+        if cleaned.err == 0 {
+            packAddEntry(ENTRY_WHITEOUT, g_pack.rel_buf[0..cleaned.val], 0, b"")?
+        }
+    }
+    sortRangeByPath(fs_count, g_pack.count)
+
+    // Prepare output parent dir & temporary paths.
+    let out_bytes = out_path.bytes()
+    let parent_len = copyParentDir(out_bytes, g_pack.parent_buf[..])
+    if parent_len > 0 {
+        fs.mkdir_all(str.from_bytes(g_pack.parent_buf[0..parent_len]))?
+    }
+    let tmp_len = appendSuffix(g_pack.tmp_path[..], out_bytes, b".tmp")?
+    let pay_len = appendSuffix(g_pack.pay_path[..], out_bytes, b".pay.tmp")?
+    let toc_len = appendSuffix(g_pack.toc_path[..], out_bytes, b".toc.tmp")?
+    let tmp_path_s = str.from_bytes(g_pack.tmp_path[0..tmp_len])
+    let pay_path_s = str.from_bytes(g_pack.pay_path[0..pay_len])
+    let toc_path_s = str.from_bytes(g_pack.toc_path[0..toc_len])
+
+    fs.unlink(tmp_path_s)
+    fs.unlink(pay_path_s)
+    fs.unlink(toc_path_s)
+    errdefer fs.unlink(tmp_path_s)
+    errdefer fs.unlink(pay_path_s)
+    errdefer fs.unlink(toc_path_s)
+
+    let pay_fd = fs.open_rw(pay_path_s)?
+    fs.truncate(pay_fd, 0)?
+    var pay_off: u64 = 0
+    var total_raw: u64 = 0
+
+    // Stream file payloads into temporary payload file and compute per-file SHA-256.
+    for i in 0..g_pack.count {
+        let idx = g_pack.order[i]
+        if g_pack.kind[idx] != ENTRY_FILE {
+            continue
+        }
+        let full_len = joinPath(g_pack.full_buf[..], clean_src, packEntryPath(idx))?
+        let src_fd = fs.open_ro(str.from_bytes(g_pack.full_buf[0..full_len]))?
+        let start_off = pay_off
+        var file_raw: u64 = 0
+        var file_dig: [32]u8
+        let next_off = copyFileChunked(src_fd, pay_fd, start_off, &mut file_raw, &mut file_dig)
+        fs.close(src_fd)
+        if next_off.err != 0 {
+            fs.close(pay_fd)
+            fail next_off.err
+        }
+        pay_off = next_off.val
+        let max_u64: u64 = 18446744073709551615
+        if total_raw > max_u64 - file_raw {
+            fs.close(pay_fd)
+            fail ERR_OVERFLOW
+        }
+        total_raw += file_raw
+        g_pack.offset[idx] = start_off
+        g_pack.packed_len[idx] = file_raw
+        g_pack.raw_len[idx] = file_raw
+        g_pack.has_sha[idx] = true
+        for k in 0..32 {
+            g_pack.sha256[idx][k] = file_dig[k]
+        }
+    }
+    fs.close(pay_fd)
+
+    if prof.max_disk_bytes > 0 && total_raw > (prof.max_disk_bytes as u64) {
+        fail ERR_FBIG
+    }
+
+    // Compute Merkle root and stream TOC JSON to temporary TOC file.
+    let toc_fd = fs.open_rw(toc_path_s)?
+    fs.truncate(toc_fd, 0)?
+    var toc_off: u64 = 0
+    toc_off = writeAllAt(toc_fd, toc_off, b"[")?
+
+    var merkle_st: crypto.Sha256State
+    MerkleInit(&mut merkle_st)
+    var sha_pref: [71]u8
+    let sha_tag = b"sha256:"
+    for k in 0..7 {
+        sha_pref[k] = sha_tag[k]
+    }
+
+    for i in 0..g_pack.count {
+        let idx = g_pack.order[i]
+        let p = packEntryPath(idx)
+        let tgt = packEntryTarget(idx)
+        let knd = g_pack.kind[idx]
+        var sha_slice: []u8 = b""
+        if g_pack.has_sha[idx] {
+            let hn = hex.Encode(g_pack.sha256[idx][..], sha_pref[7..71])
+            if hn.err != 0 {
+                fs.close(toc_fd)
+                fail ERR_IO
+            }
+            sha_slice = sha_pref[0..71]
+        }
+
+        MerkleAddEntry(&mut merkle_st, knd, p, g_pack.mode[idx], g_pack.raw_len[idx], sha_slice, tgt)
+
+        if i > 0 {
+            toc_off = writeAllAt(toc_fd, toc_off, b",")?
+        }
+        var w = json.JsonInit(PACK_JSON_CAP)
+        json.ObjBegin(&mut w, g_pack.json_buf[..])
+        json.Key(&mut w, g_pack.json_buf[..], b"path")
+        json.StrVal(&mut w, g_pack.json_buf[..], p)
+        json.Key(&mut w, g_pack.json_buf[..], b"kind")
+        json.StrVal(&mut w, g_pack.json_buf[..], EntryKindName(knd).bytes())
+        json.Key(&mut w, g_pack.json_buf[..], b"mode")
+        json.U64Val(&mut w, g_pack.json_buf[..], g_pack.mode[idx] as u64)
+        if tgt.len > 0 {
+            json.Key(&mut w, g_pack.json_buf[..], b"target")
+            json.StrVal(&mut w, g_pack.json_buf[..], tgt)
+        }
+        json.Key(&mut w, g_pack.json_buf[..], b"offset")
+        json.U64Val(&mut w, g_pack.json_buf[..], g_pack.offset[idx])
+        json.Key(&mut w, g_pack.json_buf[..], b"packed_len")
+        json.U64Val(&mut w, g_pack.json_buf[..], g_pack.packed_len[idx])
+        json.Key(&mut w, g_pack.json_buf[..], b"raw_len")
+        json.U64Val(&mut w, g_pack.json_buf[..], g_pack.raw_len[idx])
+        if sha_slice.len > 0 {
+            json.Key(&mut w, g_pack.json_buf[..], b"sha256")
+            json.StrVal(&mut w, g_pack.json_buf[..], sha_slice)
+        }
+        json.ObjEnd(&mut w, g_pack.json_buf[..])
+        let entry_json = json.JsonText(&w, g_pack.json_buf[..])
+        if entry_json.err != 0 {
+            fs.close(toc_fd)
+            fail ERR_NOSPC
+        }
+        toc_off = writeAllAt(toc_fd, toc_off, entry_json.val)?
+    }
+    toc_off = writeAllAt(toc_fd, toc_off, b"]")?
+    fs.close(toc_fd)
+
+    var merkle_root: [32]u8
+    MerkleFinish(&mut merkle_st, merkle_root[..])?
+
+    // Build manifest JSON.
+    var mw = json.JsonInit(PACK_JSON_CAP)
+    json.ObjBegin(&mut mw, g_pack.json_buf[..])
+    json.Key(&mut mw, g_pack.json_buf[..], b"name")
+    json.StrVal(&mut mw, g_pack.json_buf[..], name_bytes)
+    json.Key(&mut mw, g_pack.json_buf[..], b"kind")
+    if is_cellpack {
+        json.StrVal(&mut mw, g_pack.json_buf[..], b"cellpack")
+    } else {
+        json.StrVal(&mut mw, g_pack.json_buf[..], b"cell")
+    }
+    json.Key(&mut mw, g_pack.json_buf[..], b"goos")
+    json.StrVal(&mut mw, g_pack.json_buf[..], b"linux")
+    json.Key(&mut mw, g_pack.json_buf[..], b"goarch")
+    json.StrVal(&mut mw, g_pack.json_buf[..], b"amd64")
+    json.Key(&mut mw, g_pack.json_buf[..], b"abi")
+    json.StrVal(&mut mw, g_pack.json_buf[..], b"linux-musl-static/v1")
+    json.Key(&mut mw, g_pack.json_buf[..], b"profile")
+    json.ObjBegin(&mut mw, g_pack.json_buf[..])
+    json.Key(&mut mw, g_pack.json_buf[..], b"name")
+    json.StrVal(&mut mw, g_pack.json_buf[..], prof.name.bytes())
+    json.Key(&mut mw, g_pack.json_buf[..], b"max_ram_bytes")
+    json.I64Val(&mut mw, g_pack.json_buf[..], prof.max_ram_bytes)
+    json.Key(&mut mw, g_pack.json_buf[..], b"max_disk_bytes")
+    json.I64Val(&mut mw, g_pack.json_buf[..], prof.max_disk_bytes)
+    json.Key(&mut mw, g_pack.json_buf[..], b"max_cpu_millis")
+    json.I64Val(&mut mw, g_pack.json_buf[..], prof.max_cpu_millis)
+    json.Key(&mut mw, g_pack.json_buf[..], b"max_pids")
+    json.I64Val(&mut mw, g_pack.json_buf[..], prof.max_pids)
+    json.ObjEnd(&mut mw, g_pack.json_buf[..])
+    json.Key(&mut mw, g_pack.json_buf[..], b"created_at")
+    json.StrVal(&mut mw, g_pack.json_buf[..], b"1970-01-01T00:00:00Z")
+    json.Key(&mut mw, g_pack.json_buf[..], b"entry_count")
+    json.U64Val(&mut mw, g_pack.json_buf[..], g_pack.count as u64)
+    json.Key(&mut mw, g_pack.json_buf[..], b"packed_bytes")
+    json.U64Val(&mut mw, g_pack.json_buf[..], pay_off)
+    json.ObjEnd(&mut mw, g_pack.json_buf[..])
+
+    let man_res = json.JsonText(&mw, g_pack.json_buf[..])
+    if man_res.err != 0 {
+        fail ERR_NOSPC
+    }
+    let manifest_bytes = man_res.val
+
+    // Compute aligned section offsets.
+    // Note: std.flate is inflate-only, so payloads are stored raw (FLAG_GZIP left clear
+    // when uncompressed, matching v0.5.0 Go format.go per-entry semantics).
+    let _want_compress = compress
+    var align: u64 = HEADER_SIZE as u64
+    var flags: u32 = 0
+    if is_cellpack {
+        flags |= FLAG_CELLPACK_DELTA
+    }
+    if hugepage {
+        align = HUGEPAGE_SIZE
+        flags |= FLAG_HUGEPAGE_ALIGNED
+    }
+
+    let manifest_offset: u64 = HEADER_SIZE as u64
+    let manifest_length: u64 = manifest_bytes.len as u64
+    let toc_offset: u64 = manifest_offset + manifest_length
+    let toc_size: u64 = toc_off
+    let raw_payload_start: u64 = toc_offset + toc_size
+    let payload_offset: u64 = AlignUp(raw_payload_start, align)?
+
+    var hdr: CellHeader
+    hdr.version = FORMAT_VERSION
+    hdr.flags = flags
+    hdr.alignment = align
+    hdr.manifest_offset = manifest_offset
+    hdr.manifest_length = manifest_length
+    hdr.entry_toc_offset = toc_offset
+    hdr.entry_toc_size = toc_size
+    hdr.entry_count = g_pack.count as u64
+    hdr.payload_offset = payload_offset
+    hdr.payload_length = pay_off
+    hdr.unpacked_bytes = total_raw
+    hdr.merkle_root = merkle_root
+    hdr.base_abi_hash = abi_hash
+
+    EncodeHeader(&hdr, g_pack.page0[..])?
+
+    // Assemble final output atomically: page0 + manifest + TOC + zero padding + payload.
+    let out_fd = fs.open_rw(tmp_path_s)?
+    fs.truncate(out_fd, 0)?
+    var out_off: u64 = 0
+    out_off = writeAllAt(out_fd, out_off, g_pack.page0[..])?
+    out_off = writeAllAt(out_fd, out_off, manifest_bytes)?
+
+    // Stream TOC temp file.
+    let r_toc = fs.open_ro(toc_path_s)?
+    var r_off: u64 = 0
+    while true {
+        let n = fs.pread(r_toc, r_off, g_pack.chunk[..])?
+        if n == 0 {
+            break
+        }
+        out_off = writeAllAt(out_fd, out_off, g_pack.chunk[0..n])?
+        r_off += n as u64
+    }
+    fs.close(r_toc)
+
+    // Zero-pad up to payload_offset.
+    if payload_offset > out_off {
+        for i in 0..PACK_CHUNK_CAP {
+            g_pack.chunk[i] = 0
+        }
+        var rem = payload_offset - out_off
+        while rem > 0 {
+            let step = min(rem, PACK_CHUNK_CAP as u64) as usize
+            out_off = writeAllAt(out_fd, out_off, g_pack.chunk[0..step])?
+            rem -= step as u64
+        }
+    }
+
+    // Stream payload temp file.
+    let r_pay = fs.open_ro(pay_path_s)?
+    r_off = 0
+    while true {
+        let n = fs.pread(r_pay, r_off, g_pack.chunk[..])?
+        if n == 0 {
+            break
+        }
+        out_off = writeAllAt(out_fd, out_off, g_pack.chunk[0..n])?
+        r_off += n as u64
+    }
+    fs.close(r_pay)
+    fs.close(out_fd)
+
+    fs.unlink(pay_path_s)
+    fs.unlink(toc_path_s)
+    fs.rename(tmp_path_s, out_path)?
+    return hdr
+}
