@@ -1,4 +1,4 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.7.1 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.8.0 (pure-Kuda).
 pkg main
 
 import (
@@ -677,7 +677,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.7.1 (pure-Kuda)")
+        println("cells 0.8.0 (pure-Kuda)")
         return 0
     }
     if cmd == "doctor" {
