@@ -5,15 +5,16 @@
 // and static busybox are all verified present on the host.
 pkg runtime
 
-import cells.wire
+import (
+    cells.wire
+    std.crypto
+    std.hex
+)
 
 const (
     VM_REQ_HDR_LEN: usize = 144
     VM_REQ_MAX: usize = 2192
     VM_DEFAULT_PATH: str = "/bin:/usr/bin"
-    VM_CACHE_DIR: str = "/tmp/cells-vm-cache"
-    VM_CACHE_INITRD: str = "/tmp/cells-vm-cache/initramfs-v2.cpio"
-    VM_CACHE_STAMP: str = "/tmp/cells-vm-cache/initramfs-v2.stamp"
 )
 
 var g_vm_hdr_buf: [16]u8
@@ -367,19 +368,64 @@ func vmSockReadExact(fd: i32, mut dst: []mut u8, timeout_ms: u32) -> !void uses 
     }
 }
 
-func vmAbsPath(p: str, mut dst: []mut u8) -> str uses /proc:exec {
+func vmAbsPath(p: str, mut dst: []mut u8) -> !str uses /proc:exec {
     if p.len == 0 { return "" }
     let pb = p.bytes()
     if pb[0] == 47u8 {
+        guard pb.len <= dst.len else { fail ERR_INVAL }
         let n = vmCopy(dst, pb)
         return str.from_bytes(dst[0..n])
     }
     let cwd = proc.cell_here(g_vm_cwd[..])
     if cwd.len > 0 {
+        guard cwd.len + 1 + pb.len <= dst.len else { fail ERR_INVAL }
         return vmJoin(cwd, p, dst)
     }
+    guard pb.len <= dst.len else { fail ERR_INVAL }
     let n = vmCopy(dst, pb)
     return str.from_bytes(dst[0..n])
+}
+
+func vmCacheDir(mut dst: []mut u8) -> str uses /env:ro {
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 {
+        return vmJoin(xdg, "cells/vm", dst)
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        return vmJoin(home, ".cache/cells/vm", dst)
+    }
+    var nb: [24]u8
+    let nn = vmPutU64Dec(nb[..], os.pid() as u64)
+    var p = vmCopyStr(dst, "/tmp/cells-vm-cache-")
+    p += vmCopy(dst[p..dst.len], nb[0..nn])
+    return str.from_bytes(dst[0..p])
+}
+
+func vmHashFileInto(st: &mut crypto.Sha256State, path: str) -> !void uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var off: u64 = 0u64
+    while true {
+        let rn = fs.pread(fd, off, g_vm_cpio_copy[..])?
+        if rn == 0 { break }
+        crypto.Sha256Update(st, g_vm_cpio_copy[0..rn])
+        off += rn as u64
+    }
+}
+
+func vmComputeInitrdStamp(init_bin: str, bb_bin: str, mut hex_out: []mut u8) -> !usize uses /fs:ro {
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"cells-initrd-v2\x00")
+    vmHashFileInto(&mut st, init_bin)?
+    crypto.Sha256Update(&mut st, b"\x00")
+    vmHashFileInto(&mut st, bb_bin)?
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, hex_out)
+    if hn.err != 0 { fail ERR_IO }
+    return hn.val
 }
 
 func vmValidVirtfsPath(p: str) -> bool {
@@ -523,17 +569,24 @@ func ExecKVMCell(
     let init_bin = str.from_bytes(g_vm_init_bin[0..init_n])
     let bb_bin = str.from_bytes(g_vm_bb_bin[0..bn])
 
-    let _ = fs.mkdir_all(VM_CACHE_DIR)
+    var cache_dir_b: [512]u8
+    var initrd_b: [640]u8
+    var stamp_b: [640]u8
+    var tmp_initrd_b: [704]u8
+    let cache_dir = vmCacheDir(cache_dir_b[..])
+    fs.mkdir_all(cache_dir)?
+    let _ = fs.chmod(cache_dir, 0o700)
+    let initrd_path = vmJoin(cache_dir, "initramfs-v2.cpio", initrd_b[..])
+    let stamp_path = vmJoin(cache_dir, "initramfs-v2.stamp", stamp_b[..])
+
     let init_sz = vmFileSize(init_bin)
     let bb_sz = vmFileSize(bb_bin)
     var want_stamp: [64]u8
-    var wst_p = vmPutU64Dec(want_stamp[..], init_sz)
-    if wst_p < want_stamp.len { want_stamp[wst_p] = 58u8; wst_p += 1 }
-    wst_p += vmPutU64Dec(want_stamp[wst_p..want_stamp.len], bb_sz)
+    let wst_p = vmComputeInitrdStamp(init_bin, bb_bin, want_stamp[..])?
     var have_stamp: [64]u8
     var have_n: usize = 0
-    if fs.exists(VM_CACHE_STAMP) {
-        let sfd = fs.open_ro(VM_CACHE_STAMP)
+    if fs.exists(stamp_path) {
+        let sfd = fs.open_ro(stamp_path)
         if sfd.err == 0 && sfd.val >= 0 {
             have_n = fs.pread(sfd.val, 0u64, have_stamp[..]) ?? 0usize
             fs.close(sfd.val)
@@ -545,31 +598,49 @@ func ExecKVMCell(
             if have_stamp[i] != want_stamp[i] { stamp_ok = false; break }
         }
     }
-    if !fs.exists(VM_CACHE_INITRD) || !stamp_ok || vmFileSize(VM_CACHE_INITRD) < init_sz + bb_sz {
-        let tmp_initrd = "/tmp/cells-vm-cache/initramfs-v2.cpio.tmp"
-        BuildGuestInitramfs(init_bin, bb_bin, tmp_initrd)?
-        let _ = fs.rename(tmp_initrd, VM_CACHE_INITRD)
-        let _ = fs.write_file(VM_CACHE_STAMP, want_stamp[0..wst_p])
+    let t0 = clock.mono_ns()
+    var nb: [24]u8
+    let nn = vmPutU64Dec(nb[..], t0)
+    if !fs.exists(initrd_path) || !stamp_ok || vmFileSize(initrd_path) < init_sz + bb_sz {
+        var pid_b: [24]u8
+        let pn = vmPutU64Dec(pid_b[..], os.pid() as u64)
+        var tp = vmCopyStr(tmp_initrd_b[..], initrd_path)
+        tp += vmCopyStr(tmp_initrd_b[tp..tmp_initrd_b.len], ".tmp.")
+        tp += vmCopy(tmp_initrd_b[tp..tmp_initrd_b.len], pid_b[0..pn])
+        tp += vmCopyStr(tmp_initrd_b[tp..tmp_initrd_b.len], ".")
+        tp += vmCopy(tmp_initrd_b[tp..tmp_initrd_b.len], nb[0..nn])
+        let tmp_initrd = str.from_bytes(tmp_initrd_b[0..tp])
+        let br = BuildGuestInitramfs(init_bin, bb_bin, tmp_initrd)
+        if br.err != 0 {
+            fs.unlink(tmp_initrd)
+            fail br.err
+        }
+        let rr = fs.rename(tmp_initrd, initrd_path)
+        if rr.err != 0 {
+            fs.unlink(tmp_initrd)
+            fail rr.err
+        }
+        fs.write_file(stamp_path, want_stamp[0..wst_p])?
     }
 
     var abs_ws = ""
     if spec.mount_workspace && spec.workspace_dir.len > 0 {
-        abs_ws = vmAbsPath(spec.workspace_dir, g_vm_ws_abs[..])
+        abs_ws = vmAbsPath(spec.workspace_dir, g_vm_ws_abs[..])?
         if !vmValidVirtfsPath(abs_ws) { fail ERR_INVAL }
     }
     var abs_tc = ""
     if spec.kuda_toolchain_dir.len > 0 {
-        abs_tc = vmAbsPath(spec.kuda_toolchain_dir, g_vm_tc_abs[..])
+        abs_tc = vmAbsPath(spec.kuda_toolchain_dir, g_vm_tc_abs[..])?
         if !vmValidVirtfsPath(abs_tc) { fail ERR_INVAL }
     }
     var abs_mod = ""
     if spec.kuda_mod_cache_dir.len > 0 {
-        abs_mod = vmAbsPath(spec.kuda_mod_cache_dir, g_vm_mod_abs[..])
+        abs_mod = vmAbsPath(spec.kuda_mod_cache_dir, g_vm_mod_abs[..])?
         if !vmValidVirtfsPath(abs_mod) { fail ERR_INVAL }
     }
 
     var mem_mb: u64 = 128u64
-    if spec.limits.memory_bytes >= 134217728 {
+    if spec.limits.memory_bytes > 0 {
         mem_mb = (spec.limits.memory_bytes as u64) / 1048576u64
         if mem_mb < 128u64 { mem_mb = 128u64 }
         if mem_mb > 2048u64 { mem_mb = 2048u64 }
@@ -580,10 +651,6 @@ func ExecKVMCell(
     }
     let mem_n = vmPutU64Dec(g_vm_mem_arg[..], mem_mb)
     let mem_arg = str.from_bytes(g_vm_mem_arg[0..mem_n])
-
-    let t0 = clock.mono_ns()
-    var nb: [24]u8
-    let nn = vmPutU64Dec(nb[..], t0)
     var sp = vmCopyStr(g_vm_sock_path[..], "/tmp/cells-vm-")
     sp += vmCopy(g_vm_sock_path[sp..g_vm_sock_path.len], nb[0..nn])
     sp += vmCopyStr(g_vm_sock_path[sp..g_vm_sock_path.len], ".sock")
@@ -629,7 +696,7 @@ func ExecKVMCell(
     qargs[ac] = "-kernel"; ac += 1
     qargs[ac] = kernel_path; ac += 1
     qargs[ac] = "-initrd"; ac += 1
-    qargs[ac] = VM_CACHE_INITRD; ac += 1
+    qargs[ac] = initrd_path; ac += 1
     qargs[ac] = "-append"; ac += 1
     qargs[ac] = "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"; ac += 1
     qargs[ac] = "-chardev"; ac += 1
@@ -741,7 +808,11 @@ func ExecKVMCell(
     // 3. Stream CRPC_STDOUT_CHUNK payloads until CRPC_EXEC_EXIT.
     var read_timeout: u32 = 30000u32
     if spec.limits.timeout_ms > 0 {
-        read_timeout = (spec.limits.timeout_ms + 5000) as u32
+        if spec.limits.timeout_ms >= 3600000 {
+            read_timeout = 3605000u32
+        } else {
+            read_timeout = (spec.limits.timeout_ms + 5000) as u32
+        }
     }
     var out_pos: usize = 0
     while true {

@@ -89,11 +89,10 @@ func wsValidName(name: str) -> bool {
     return true
 }
 
-func wsStateDir(mut dst: []mut u8) -> str uses /env:ro {
+func wsStateDir(mut dst: []mut u8) -> str uses /env:ro, /proc:exec {
     let ev = os.env("CELLS_STATE_DIR") ?? ""
     if ev.len > 0 {
-        let n = wsCopyStr(dst, ev)
-        return str.from_bytes(dst[0..n])
+        return wsAbsPath(ev, dst)
     }
     let home = os.env("HOME") ?? ""
     if home.len > 0 {
@@ -173,17 +172,41 @@ func wsReadMetaBase(ws_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
     while end < rn && g_ws_meta_buf[end] != 10u8 && g_ws_meta_buf[end] != 13u8 {
         end += 1
     }
-    if end <= start { return 0 }
+    if end <= start || (end - start) > dst.len { return 0 }
     return wsCopyStr(dst, g_ws_meta_buf[start..end].as_str())
 }
 
 func wsMaterializeStage(base_dir: str, upper_dir: str, stage_dir: str) -> !void uses /fs:rw {
-    workspace.CopyTree(base_dir, stage_dir)?
+    var tmp_b: [768]u8
+    var tp = wsCopyStr(tmp_b[..], stage_dir)
+    tp += wsCopyStr(tmp_b[tp..tmp_b.len], ".tmp")
+    let stage_tmp = str.from_bytes(tmp_b[0..tp])
+    if fs.exists(stage_tmp) {
+        let _ = workspace.RemoveTree(stage_tmp)
+    }
+    let cp = workspace.CopyTree(base_dir, stage_tmp)
+    if cp.err != 0 {
+        let _ = workspace.RemoveTree(stage_tmp)
+        fail cp.err
+    }
     if fs.exists(upper_dir) {
         let dr = workspace.DiffOverlayUpper(base_dir, upper_dir, g_changes[..])
-        if dr.err == 0 && dr.val > 0 {
-            let _ = workspace.ApplyPatch(stage_dir, upper_dir, g_changes[0..dr.val])?
+        if dr.err != 0 {
+            let _ = workspace.RemoveTree(stage_tmp)
+            fail dr.err
         }
+        if dr.val > 0 {
+            let ap = workspace.ApplyPatch(stage_tmp, upper_dir, g_changes[0..dr.val])
+            if ap.err != 0 {
+                let _ = workspace.RemoveTree(stage_tmp)
+                fail ap.err
+            }
+        }
+    }
+    let rn = fs.rename(stage_tmp, stage_dir)
+    if rn.err != 0 {
+        let _ = workspace.RemoveTree(stage_tmp)
+        fail rn.err
     }
 }
 
@@ -288,7 +311,7 @@ func cmdWsCreate(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
     return 0
 }
 
-func cmdWsList() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /env:ro {
+func cmdWsList() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /env:ro {
     let state_dir = wsStateDir(g_ws_state_buf[..])
     if !fs.exists(state_dir) {
         return 0
@@ -320,7 +343,7 @@ func cmdWsList() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /env:ro {
     return 0
 }
 
-func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /env:ro {
+func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
     guard argc - start == 2 else {
         eprintln("cells ws branch: usage: ws branch <src> <dst>")
         return 2
@@ -346,16 +369,30 @@ func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
         eprintln("cells ws branch: destination workspace '{}' already exists", dst_name)
         return 1
     }
-    let base_dir = base_b[0..bn].as_str()
+    let src_base_dir = base_b[0..bn].as_str()
+    var src_local_b: [704]u8
+    var dst_local_b: [704]u8
+    let src_local_base = wsJoin(src_dir, "base", src_local_b[..])
+    var eff_base_dir = src_base_dir
     var src_ws = workspace.Workspace.{  }
     src_ws.active = true
-    src_ws.base_len = wsCopyStr(src_ws.base_dir[..], base_dir)
+    src_ws.base_len = wsCopyStr(src_ws.base_dir[..], src_base_dir)
     var su_b: [704]u8
     src_ws.upper_len = wsCopyStr(src_ws.upper_dir[..], wsJoin(src_dir, "upper", su_b[..]))
     let br = workspace.Branch(&src_ws, state_dir, dst_name)
     if br.err != 0 {
         eprintln("cells ws branch: failed (errno {})", br.err)
         return 1
+    }
+    if src_base_dir == src_local_base {
+        let dst_local_base = wsJoin(dst_dir, "base", dst_local_b[..])
+        let cb = workspace.CopyTree(src_local_base, dst_local_base)
+        if cb.err != 0 {
+            let _ = workspace.RemoveTree(dst_dir)
+            eprintln("cells ws branch: failed copying local base (errno {})", cb.err)
+            return 1
+        }
+        eff_base_dir = dst_local_base
     }
     var src_st_b: [704]u8
     var dst_st_b: [704]u8
@@ -371,13 +408,13 @@ func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
     }
     var tmp_b: [704]u8
     let _ = fs.mkdir_all(wsJoin(dst_dir, "tmp", tmp_b[..]))
-    let wm = wsWriteMeta(dst_dir, base_dir)
+    let wm = wsWriteMeta(dst_dir, eff_base_dir)
     if wm.err != 0 {
         let _ = workspace.RemoveTree(dst_dir)
         eprintln("cells ws branch: failed writing meta (errno {})", wm.err)
         return 1
     }
-    println("branched {} -> {} base={}", src_name, dst_name, base_dir)
+    println("branched {} -> {} base={}", src_name, dst_name, eff_base_dir)
     return 0
 }
 
@@ -575,7 +612,8 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         }
         spec_ws = stage_dir
     } else if fs.exists(stage_dir) {
-        spec_ws = stage_dir
+        eprintln("cells ws run: workspace '{}' is staged for Tier-2 KVM; use --tier=2 (or branch before running Tier-1)", ws_name)
+        return 125
     } else {
         spec_up = upper_dir
         spec_wk = work_dir
@@ -615,7 +653,7 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
     return rr.val.exit_code
 }
 
-func cmdWsDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /env:ro {
+func cmdWsDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /env:ro {
     guard argc - start == 1 else {
         eprintln("cells ws diff: usage: ws diff <name>")
         return 2
@@ -638,15 +676,23 @@ func cmdWsDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:
     }
     let base_dir = base_b[0..bn].as_str()
     let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
-    var dr = workspace.DiffOverlayUpper(base_dir, wsJoin(ws_dir, "upper", up_b[..]), g_changes[..])
+    var dr_n: usize = 0
     if fs.exists(stage_dir) {
-        dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        let dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws diff: failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    } else {
+        let dr = workspace.DiffOverlayUpper(base_dir, wsJoin(ws_dir, "upper", up_b[..]), g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws diff: failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
     }
-    if dr.err != 0 {
-        eprintln("cells ws diff: failed (errno {})", dr.err)
-        return 1
-    }
-    wsPrintChanges(dr.val)
+    wsPrintChanges(dr_n)
     return 0
 }
 
@@ -678,16 +724,24 @@ func cmdWsApply(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr
     let upper_dir = wsJoin(ws_dir, "upper", up_b[..])
 
     var src_dir = upper_dir
-    var dr = workspace.DiffOverlayUpper(base_dir, upper_dir, g_changes[..])
+    var dr_n: usize = 0
     if fs.exists(stage_dir) {
         src_dir = stage_dir
-        dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        let dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws apply: diff failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    } else {
+        let dr = workspace.DiffOverlayUpper(base_dir, upper_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws apply: diff failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
     }
-    if dr.err != 0 {
-        eprintln("cells ws apply: diff failed (errno {})", dr.err)
-        return 1
-    }
-    let ar = workspace.ApplyPatch(target_dir, src_dir, g_changes[0..dr.val])
+    let ar = workspace.ApplyPatch(target_dir, src_dir, g_changes[0..dr_n])
     if ar.err != 0 {
         eprintln("cells ws apply: patch failed (errno {})", ar.err)
         return 1
@@ -696,7 +750,7 @@ func cmdWsApply(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr
     return 0
 }
 
-func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /env:ro {
+func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
     guard argc - start == 1 else {
         eprintln("cells ws rm: usage: ws rm <name>")
         return 2

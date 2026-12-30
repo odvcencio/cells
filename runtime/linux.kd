@@ -8,6 +8,7 @@ pkg runtime
 import (
     cells.seccomp
     cells.wire
+    cells.workspace
 )
 
 // landlockRightsForABI clamps write rights to what the running kernel supports.
@@ -236,41 +237,44 @@ func envHasPrefix(envs: []str, prefix: str) -> bool {
     return false
 }
 
-func shimAddExtraRO(req: &mut wire.CellExecReq, path: str) uses /proc:exec {
+func shimAddExtraRO(req: &mut wire.CellExecReq, path: str) -> !void uses /proc:exec {
     if path.len == 0 { return }
     let idx = req.extra_ro_count as usize
-    if idx >= wire.CELL_MAX_MOUNTS { return }
+    guard idx < wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
     var abs_b: [512]u8
     let abs_p = shimAbsPath(path, abs_b[..])
     let off = wire.ReqIntern(req, abs_p)
-    if off != 0u16 {
-        req.extra_ro_off[idx] = off
-        req.extra_ro_count = (idx + 1) as u16
-    }
+    guard off != 0u16 else { fail ERR_EOVERFLOW }
+    req.extra_ro_off[idx] = off
+    req.extra_ro_count = (idx + 1) as u16
 }
 
-func shimAddExtraRW(req: &mut wire.CellExecReq, path: str) uses /proc:exec {
+func shimAddExtraRW(req: &mut wire.CellExecReq, path: str) -> !void uses /proc:exec {
     if path.len == 0 { return }
     let idx = req.extra_rw_count as usize
-    if idx >= wire.CELL_MAX_MOUNTS { return }
+    guard idx < wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
     var abs_b: [512]u8
     let abs_p = shimAbsPath(path, abs_b[..])
     let off = wire.ReqIntern(req, abs_p)
-    if off != 0u16 {
-        req.extra_rw_off[idx] = off
-        req.extra_rw_count = (idx + 1) as u16
-    }
+    guard off != 0u16 else { fail ERR_EOVERFLOW }
+    req.extra_rw_off[idx] = off
+    req.extra_rw_count = (idx + 1) as u16
 }
 
-func shimAddEnv(req: &mut wire.CellExecReq, entry: str) {
+func shimAddEnv(req: &mut wire.CellExecReq, entry: str) -> !void {
     if entry.len == 0 { return }
     let idx = req.envc as usize
-    if idx >= wire.CELL_MAX_ENVS { return }
+    guard idx < wire.CELL_MAX_ENVS else { fail ERR_EOVERFLOW }
     let off = wire.ReqIntern(req, entry)
-    if off != 0u16 {
-        req.envp_off[idx] = off
-        req.envc = (idx + 1) as u16
-    }
+    guard off != 0u16 else { fail ERR_EOVERFLOW }
+    req.envp_off[idx] = off
+    req.envc = (idx + 1) as u16
+}
+
+func shimMustIntern(req: &mut wire.CellExecReq, s: str) -> !u16 {
+    let off = wire.ReqIntern(req, s)
+    guard off != 0u16 else { fail ERR_EOVERFLOW }
+    return off
 }
 
 // ExecViaShim executes spec through the zero-alloc cells-shim binary using
@@ -291,14 +295,19 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     var temp_dir = ""
     if spec.temp_dir.len > 0 {
         temp_dir = shimAbsPath(spec.temp_dir, tmp_b[..])
-        let _ = fs.mkdir_all(temp_dir)
+        fs.mkdir_all(temp_dir)?
     } else {
+        var pid_b: [24]u8
         var nb: [24]u8
+        let pn = shimPutU64Dec(pid_b[..], os.pid() as u64)
         let nn = shimPutU64Dec(nb[..], clock.mono_ns())
         var p = shimCopyStr(tmp_b[..], "/tmp/cells-run-")
+        p += shimCopyStr(tmp_b[p..tmp_b.len], str.from_bytes(pid_b[0..pn]))
+        p += shimCopyStr(tmp_b[p..tmp_b.len], "-")
         p += shimCopyStr(tmp_b[p..tmp_b.len], str.from_bytes(nb[0..nn]))
         temp_dir = str.from_bytes(tmp_b[0..p])
         fs.mkdir_all(temp_dir)?
+        let _ = fs.chmod(temp_dir, 0o700)
         created_tmp = true
     }
     var out_b: [640]u8
@@ -307,7 +316,7 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     defer {
         fs.unlink(out_path)
         if created_tmp {
-            let _ = fs.rmdir(temp_dir)
+            let _ = workspace.RemoveTree(temp_dir)
         }
     }
 
@@ -350,50 +359,52 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
         let abs_up = shimAbsPath(spec.upper_dir, up_b[..])
         let abs_wk = shimAbsPath(spec.work_dir, wk_b[..])
         let abs_mg = shimAbsPath(spec.merged_dir, mg_b[..])
-        let _ = fs.mkdir_all(abs_up)
-        let _ = fs.mkdir_all(abs_wk)
-        let _ = fs.mkdir_all(abs_mg)
-        req.base_dir_off = wire.ReqIntern(&mut req, abs_base)
-        req.upper_dir_off = wire.ReqIntern(&mut req, abs_up)
-        req.work_dir_off = wire.ReqIntern(&mut req, abs_wk)
-        req.merged_dir_off = wire.ReqIntern(&mut req, abs_mg)
+        fs.mkdir_all(abs_up)?
+        fs.mkdir_all(abs_wk)?
+        fs.mkdir_all(abs_mg)?
+        req.base_dir_off = shimMustIntern(&mut req, abs_base)?
+        req.upper_dir_off = shimMustIntern(&mut req, abs_up)?
+        req.work_dir_off = shimMustIntern(&mut req, abs_wk)?
+        req.merged_dir_off = shimMustIntern(&mut req, abs_mg)?
     } else if spec.workspace_dir.len > 0 {
         let abs_mg = shimAbsPath(spec.workspace_dir, mg_b[..])
-        req.merged_dir_off = wire.ReqIntern(&mut req, abs_mg)
+        req.merged_dir_off = shimMustIntern(&mut req, abs_mg)?
     }
-    req.temp_dir_off = wire.ReqIntern(&mut req, temp_dir)
-    req.workspace_rel_off = wire.ReqIntern(&mut req, out_path)
+    req.temp_dir_off = shimMustIntern(&mut req, temp_dir)?
+    req.workspace_rel_off = shimMustIntern(&mut req, out_path)?
 
-    for i in 0..spec.extra_ro.len {
-        shimAddExtraRO(&mut req, spec.extra_ro[i])
-    }
+    var need_ro: usize = spec.extra_ro.len
+    if abs_tc.len > 0 { need_ro += 1 }
+    if abs_mod.len > 0 { need_ro += 1 }
+    guard need_ro <= wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
     if abs_tc.len > 0 {
-        shimAddExtraRO(&mut req, abs_tc)
+        shimAddExtraRO(&mut req, abs_tc)?
     }
     if abs_mod.len > 0 {
-        shimAddExtraRO(&mut req, abs_mod)
+        shimAddExtraRO(&mut req, abs_mod)?
+    }
+    for i in 0..spec.extra_ro.len {
+        shimAddExtraRO(&mut req, spec.extra_ro[i])?
     }
     for i in 0..spec.extra_rw.len {
-        shimAddExtraRW(&mut req, spec.extra_rw[i])
+        shimAddExtraRW(&mut req, spec.extra_rw[i])?
     }
 
     let eff_bin = resolveExecBin(spec.bin, abs_tc, bin_b[..])
     var ac: usize = 0
-    let a0 = wire.ReqIntern(&mut req, eff_bin)
-    if a0 == 0u16 { fail ERR_INVAL }
+    let a0 = shimMustIntern(&mut req, eff_bin)?
     req.argv_off[ac] = a0
     ac += 1
     for i in 0..spec.args.len {
-        if ac >= wire.CELL_MAX_ARGS { break }
-        let ao = wire.ReqIntern(&mut req, spec.args[i])
-        if ao == 0u16 { fail ERR_INVAL }
+        guard ac < wire.CELL_MAX_ARGS else { fail ERR_EOVERFLOW }
+        let ao = shimMustIntern(&mut req, spec.args[i])?
         req.argv_off[ac] = ao
         ac += 1
     }
     req.argc = ac as u16
 
     for i in 0..spec.env.len {
-        shimAddEnv(&mut req, spec.env[i])
+        shimAddEnv(&mut req, spec.env[i])?
     }
     if !envHasPrefix(spec.env, "PATH=") {
         if abs_tc.len > 0 {
@@ -401,9 +412,9 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
             var pp = shimCopyStr(pb[..], "PATH=")
             pp += shimCopyStr(pb[pp..pb.len], abs_tc)
             pp += shimCopyStr(pb[pp..pb.len], ":/usr/local/bin:/usr/bin:/bin")
-            shimAddEnv(&mut req, str.from_bytes(pb[0..pp]))
+            shimAddEnv(&mut req, str.from_bytes(pb[0..pp]))?
         } else {
-            shimAddEnv(&mut req, "PATH=/usr/local/bin:/usr/bin:/bin")
+            shimAddEnv(&mut req, "PATH=/usr/local/bin:/usr/bin:/bin")?
         }
     }
     if !envHasPrefix(spec.env, "HOME=") && abs_tc.len > 0 {
@@ -415,23 +426,31 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
         let kcache = shimJoinPath(hdir, ".cache/kuda", kcache_b[..])
         let kbdir = shimJoinPath(kcache, "build", kb_b[..])
         let kmod_link = shimJoinPath(kcache, "mod", kmod_b[..])
-        let _ = fs.mkdir_all(kbdir)
+        fs.mkdir_all(kbdir)?
         if abs_mod.len > 0 && !fs.exists(kmod_link) {
-            let _ = fs.symlink(abs_mod, kmod_link)
+            fs.symlink(abs_mod, kmod_link)?
         }
         var he_b: [704]u8
         var hp = shimCopyStr(he_b[..], "HOME=")
         hp += shimCopyStr(he_b[hp..he_b.len], hdir)
-        shimAddEnv(&mut req, str.from_bytes(he_b[0..hp]))
+        shimAddEnv(&mut req, str.from_bytes(he_b[0..hp]))?
     }
     if !envHasPrefix(spec.env, "TMPDIR=") {
         var te_b: [640]u8
         var tp = shimCopyStr(te_b[..], "TMPDIR=")
         tp += shimCopyStr(te_b[tp..te_b.len], temp_dir)
-        shimAddEnv(&mut req, str.from_bytes(te_b[0..tp]))
+        shimAddEnv(&mut req, str.from_bytes(te_b[0..tp]))?
     }
 
-    let resp = LaunchShim(shim_path, &req)?
+    var shim_timeout: u64 = 35000u64
+    if spec.limits.timeout_ms > 0 {
+        if spec.limits.timeout_ms >= 3600000 {
+            shim_timeout = 3605000u64
+        } else {
+            shim_timeout = (spec.limits.timeout_ms + 5000) as u64
+        }
+    }
+    let resp = LaunchShimTimeout(shim_path, &req, shim_timeout)?
     let fd = fs.open_ro(out_path)
     if fd.err == 0 && fd.val >= 0 {
         defer fs.close(fd.val)
@@ -488,11 +507,16 @@ func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize)
         fail ERR_PERM
     }
 
-    if target_tier >= TIER_HARDENED && (spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.mount_workspace) {
-        var shim_chk: [512]u8
-        if FindCellsShimBin(shim_chk[..]) > 0 {
-            return ExecViaShim(spec, stdout_buf, stdout_len)
+    let needs_shim = spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.mount_workspace
+    if needs_shim {
+        if target_tier < TIER_HARDENED {
+            fail ERR_EOPNOTSUPP
         }
+        var shim_chk: [512]u8
+        if FindCellsShimBin(shim_chk[..]) == 0 {
+            fail ERR_NOENT
+        }
+        return ExecViaShim(spec, stdout_buf, stdout_len)
     }
 
     let start_ns = clock.mono_ns()
@@ -572,9 +596,9 @@ func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize)
     }
 }
 
-// LaunchShim delegates a cell execution request to dist/cells-shim using the
-// binary CELLREQ1 / CELLRSP1 wire protocol over stdin/stdout pipes.
-func LaunchShim(shim_path: str, req: &wire.CellExecReq) -> !wire.CellExecResp uses /fs:rw, /proc:exec, /clock:ro {
+// LaunchShimTimeout delegates a cell execution request to cells-shim with an
+// explicit timeout in milliseconds.
+func LaunchShimTimeout(shim_path: str, req: &wire.CellExecReq, timeout_ms: u64) -> !wire.CellExecResp uses /fs:rw, /proc:exec, /clock:ro {
     guard shim_path.len > 0 else {
         fail ERR_INVAL
     }
@@ -587,9 +611,15 @@ func LaunchShim(shim_path: str, req: &wire.CellExecReq) -> !wire.CellExecResp us
     var resp_buf: [64]u8
     var resp_len: usize = 0
     var empty_args: [0]str
-    let rc = proc.run(shim_path, empty_args[..], req_buf[..], resp_buf[..], &mut resp_len, 30000)?
+    let rc = proc.run(shim_path, empty_args[..], req_buf[..], resp_buf[..], &mut resp_len, timeout_ms)?
     if rc != 0 && resp_len == 0 {
         fail ERR_IO
     }
     return wire.DecodeResp(resp_buf[0..resp_len])?
+}
+
+// LaunchShim delegates a cell execution request to dist/cells-shim using the
+// binary CELLREQ1 / CELLRSP1 wire protocol over stdin/stdout pipes.
+func LaunchShim(shim_path: str, req: &wire.CellExecReq) -> !wire.CellExecResp uses /fs:rw, /proc:exec, /clock:ro {
+    return LaunchShimTimeout(shim_path, req, 30000u64)
 }
