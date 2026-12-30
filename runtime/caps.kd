@@ -25,7 +25,7 @@ func detectArch() -> str {
 // IMPORTANT: Presence of /dev/kvm alone NEVER raises max_tier to TIER_DEDICATED_VM
 // or sets multi_tenant_safe = true. Tier-2 hardware VM isolation is only claimed
 // when a verified live guest runner is actually enabled and proven ready.
-func DetectCapabilities() -> Capabilities uses /fs:ro, /proc:exec {
+func DetectCapabilities() -> Capabilities uses /fs:rw, /proc:exec, /env:ro {
     let host_os = detectHostOS()
     let arch = detectArch()
 
@@ -124,12 +124,26 @@ func DetectCapabilities() -> Capabilities uses /fs:ro, /proc:exec {
         c.multi_tenant_safe = false
     }
 
-    // Never promote /dev/kvm existence alone to Tier-2 or multi_tenant_safe.
-    if has_kvm {
-        c.unavailable_reason = "tier-2 linux-kvm experimental: /dev/kvm exists, but verified live guest runner is not enabled"
-    } else {
-        c.unavailable_reason = "tier-2 linux-kvm unavailable: /dev/kvm not found and verified live guest runner is not enabled"
+    // Check verified live Tier-2 KVM microVM runner (requires KVM RW + QEMU + kernel + guest-init + busybox).
+    var vm_k: [512]u8
+    var vm_q: [512]u8
+    var vm_i: [512]u8
+    var vm_b: [512]u8
+    let (vm_ok, _, _, _, _, vm_reason) = DetectTier2Live(vm_k[..], vm_q[..], vm_i[..], vm_b[..])
+    if vm_ok {
+        c.guest_kernel = true
+        c.dedicated_guest = true
+        c.multi_tenant_safe = true
+        c.max_tier = TIER_DEDICATED_VM
+        c.backend = "linux-kvm"
+        c.trust_boundary = "hardware-vm"
+        c.hypervisor = "qemu"
+        c.unavailable_reason = ""
+        return c
     }
+
+    // Never promote /dev/kvm existence alone to Tier-2 or multi_tenant_safe.
+    c.unavailable_reason = vm_reason
     return c
 }
 

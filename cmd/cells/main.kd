@@ -76,7 +76,7 @@ func printUsage() uses /io/stdout:wo {
         """)
 }
 
-func cmdDoctor(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec {
+func cmdDoctor(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
     var as_json = false
     for i in start..argc {
         let arg = os.argv(i)
@@ -149,7 +149,7 @@ func cmdBackends(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
     return 0
 }
 
-func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
     var tier = runtime.TIER_HARDENED
     var min_tier = runtime.TIER_WORKSPACE
     var net_mode = runtime.NET_NONE
@@ -601,7 +601,7 @@ func cmdOCIImport(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stde
 }
 
 @budget(threads = 1)
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
     let argc = os.argc()
     if argc < 2 {
         printUsage()

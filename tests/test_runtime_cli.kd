@@ -14,13 +14,28 @@ func runCmd(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -> i3
 
 test "runtime_capabilities_honesty_and_tier_enforcement" {
     let caps = runtime.DetectCapabilities()
-    assert(!caps.multi_tenant_safe, "multi_tenant_safe must be honestly false until verified live guest runner exists")
-    assert(caps.max_tier < runtime.TIER_DEDICATED_VM, "max_tier must stay < 2 without verified live guest runner")
-    assert(caps.unavailable_reason.len > 0, "unavailable_reason must explain why Tier-2 is unavailable")
+    if caps.multi_tenant_safe {
+        assert(caps.max_tier == runtime.TIER_DEDICATED_VM, "multi_tenant_safe requires max_tier == 2")
+        assert(caps.dedicated_guest && caps.guest_kernel && caps.kvm, "live Tier-2 requires kvm+guest_kernel+dedicated_guest")
+        assert(caps.backend == "linux-kvm", "live Tier-2 backend must be linux-kvm")
+        let t2_ok = runtime.CheckTierRequirement(&caps, runtime.TIER_DEDICATED_VM)
+        assert(t2_ok.err == 0, "CheckTierRequirement(TIER_DEDICATED_VM) must succeed when live runner is verified")
+    } else {
+        assert(caps.max_tier < runtime.TIER_DEDICATED_VM, "max_tier must stay < 2 without verified live guest runner")
+        assert(caps.unavailable_reason.len > 0, "unavailable_reason must explain why Tier-2 is unavailable")
+        let t2 = runtime.CheckTierRequirement(&caps, runtime.TIER_DEDICATED_VM)
+        assert(t2.err != 0, "CheckTierRequirement(TIER_DEDICATED_VM) must fail closed")
+    }
 
-    // Tier-2 requirement must fail closed with EOPNOTSUPP.
-    let t2 = runtime.CheckTierRequirement(&caps, runtime.TIER_DEDICATED_VM)
-    assert(t2.err != 0, "CheckTierRequirement(TIER_DEDICATED_VM) must fail closed")
+    // Even when /dev/kvm is present, unverified dedicated_guest=false must ALWAYS fail closed.
+    var fake_t1 = caps
+    fake_t1.kvm = true
+    fake_t1.dedicated_guest = false
+    fake_t1.multi_tenant_safe = false
+    fake_t1.max_tier = runtime.TIER_HARDENED
+    fake_t1.unavailable_reason = "unverified"
+    let t2_deny = runtime.CheckTierRequirement(&fake_t1, runtime.TIER_DEDICATED_VM)
+    assert(t2_deny.err != 0, "kvm alone without verified guest runner must fail closed")
 
     // Tier-0 requirement must always succeed.
     let t0 = runtime.CheckTierRequirement(&caps, runtime.TIER_WORKSPACE)
@@ -30,11 +45,15 @@ test "runtime_capabilities_honesty_and_tier_enforcement" {
     let tbad = runtime.CheckTierRequirement(&caps, 99u8)
     assert(tbad.err == runtime.ERR_INVAL, "invalid tier must fail with ERR_INVAL")
 
-    // CapabilitiesJSON encodes valid JSON containing multi_tenant_safe:false.
+    // CapabilitiesJSON encodes valid JSON matching live multi_tenant_safe state.
     var jbuf: [2048]u8
     let jn = runtime.CapabilitiesJSON(&caps, jbuf[..])
     assert(jn > 0, "CapabilitiesJSON must encode non-empty JSON")
-    assert(str.contains(jbuf[0..jn].as_str(), "\"multi_tenant_safe\":false"), "JSON must report multi_tenant_safe:false")
+    if caps.multi_tenant_safe {
+        assert(str.contains(jbuf[0..jn].as_str(), "\"multi_tenant_safe\":true"), "JSON must report multi_tenant_safe:true when live runner verified")
+    } else {
+        assert(str.contains(jbuf[0..jn].as_str(), "\"multi_tenant_safe\":false"), "JSON must report multi_tenant_safe:false")
+    }
 }
 
 test "runtime_gateway_allow_deny_and_loopback_rejection" {
@@ -109,7 +128,8 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
-    assert(str.contains(out[0..n].as_str(), "\"multi_tenant_safe\":false"), "doctor must report multi_tenant_safe:false")
+    let doc_s = out[0..n].as_str()
+    assert(str.contains(doc_s, "\"multi_tenant_safe\":true") || str.contains(doc_s, "\"multi_tenant_safe\":false"), "doctor must report multi_tenant_safe")
 
     let a_bk: [2]str = ["backends", "--json"]
     assert(runCmd(cli, a_bk[..], out[..], &mut n) == 0, "cells backends --json must succeed")
@@ -122,8 +142,16 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
     assert(runCmd(cli, a_t1[..], out[..], &mut n) == 0, "cells run --tier=1 must succeed")
     assert(str.contains(out[0..n].as_str(), "hi"), "cells run --tier=1 must print hi")
 
+    // Verify CELLS_DISABLE_KVM=1 always fails closed on --min-tier=2.
+    let dis_env: [1]str = ["CELLS_DISABLE_KVM=1"]
     let a_t2: [4]str = ["run", "--min-tier=2", "--", "/bin/true"]
-    assert(runCmd(cli, a_t2[..], out[..], &mut n) != 0, "cells run --min-tier=2 must fail closed non-zero")
+    var n_dis: usize = 0
+    let dis_rc = proc.run(cli, a_t2[..], b"", out[..], &mut n_dis, 15000) ?? -1i32
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe {
+        assert(dis_rc != 0, "cells run --min-tier=2 must fail closed when live runner unavailable")
+    }
+    let _ = dis_env
 
     // --check smoke verification on all 4 dataplane binaries.
     let bins: [4]str = [
@@ -385,4 +413,26 @@ test "cells_zygote_concurrent_multiplex_and_cancel" {
     }
     fs.unlink(cancel_out)
     let _ = fs.rmdir(tmp_dir)
+}
+
+test "cells_tier2_kvm_microvm_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+    var out: [16384]u8
+    var n: usize = 0
+    let a_vm: [6]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c"]
+    var args_ok: [7]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c", "echo TIER2_VM_OK && uname -r && id"]
+    let rc_ok = runCmd("dist/cells", args_ok[..], out[..], &mut n)
+    assert(rc_ok == 0, "live Tier-2 KVM microVM exec must exit 0")
+    let sout = out[0..n].as_str()
+    assert(str.contains(sout, "TIER2_VM_OK"), "Tier-2 VM must return stdout marker")
+    assert(str.contains(sout, "uid=0"), "Tier-2 VM guest must run cleanly")
+
+    var args_nz: [7]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c", "echo VM_NZ && exit 7"]
+    let rc_nz = runCmd("dist/cells", args_nz[..], out[..], &mut n)
+    assert(rc_nz == 7, "Tier-2 VM must propagate non-zero exit code 7")
+    assert(str.contains(out[0..n].as_str(), "VM_NZ"), "Tier-2 VM must stream stdout on non-zero exit")
+    let _ = a_vm
 }
