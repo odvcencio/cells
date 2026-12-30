@@ -28,6 +28,11 @@ const (
     ERR_AGAIN: i32 = 11
     ERR_INVAL: i32 = 22
     ERR_NOSYS: i32 = 38
+
+    POLLIN: u16 = 1
+    POLLERR: u16 = 8
+    POLLHUP: u16 = 16
+    POLLNVAL: u16 = 32
 )
 
 struct ZygoteSlot {
@@ -46,6 +51,10 @@ var g_argv: [32]str
 var g_envp: [32]str
 var g_slots: [64]ZygoteSlot
 var g_active_count: usize
+var g_poll_fds: [1]i32
+var g_poll_ev: [1]u16
+var g_poll_out: [1]u16
+var g_stdin_eof: bool
 
 // Returns bytes read, or 0 on clean EOF at frame boundary.
 func readFrameOrEOF(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
@@ -259,22 +268,66 @@ func handleCancel(req_id: u64) uses /fs:rw, /clock:ro, /proc:exec, /proc/fork:ct
     let _ = sendResp(req_id, 125, 0, wire.STEP_OK, ERR_NOENT, 0u64)
 }
 
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl {
+@budget(threads = 1)
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /net:rw {
     if os.argc() >= 2 && os.argv(1) == "--check" {
         println("CELLS_ZYGOTE_OK")
         return 0
     }
 
     g_active_count = 0
-    while true {
+    g_stdin_eof = false
+    g_poll_fds[0] = 0i32
+    g_poll_ev[0] = POLLIN
+    g_poll_out[0] = 0u16
+    var idle_spins: usize = 0
+
+    while !g_stdin_eof || g_active_count > 0 {
+        let before = g_active_count
         reapCompleted()
+        if g_active_count != before {
+            idle_spins = 0
+        }
+        if g_stdin_eof {
+            if g_active_count == 0 {
+                break
+            }
+            clock.sleep_ms(1)
+            continue
+        }
+
+        var poll_ms: u32 = 50u32
+        if g_active_count > 0 {
+            if idle_spins < 200 {
+                poll_ms = 0u32
+                idle_spins += 1
+            } else {
+                poll_ms = 1u32
+            }
+        }
+        g_poll_out[0] = 0u16
+        let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], poll_ms)
+        if pr.err != 0 || pr.val == 0 {
+            continue
+        }
+        let rev = g_poll_out[0]
+        if (rev & POLLIN) == 0u16 {
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0u16 {
+                g_stdin_eof = true
+            }
+            continue
+        }
+        idle_spins = 0
+
         let nres = readFrameOrEOF(0, g_req_buf[..])
         if nres.err != 0 {
             eprintln("cells-zygote: read failed (errno {})", nres.err)
-            break
+            g_stdin_eof = true
+            continue
         }
         if nres.val == 0 {
-            break
+            g_stdin_eof = true
+            continue
         }
 
         let dr = wire.DecodeReq(g_req_buf[..], &mut g_req)
@@ -367,17 +420,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             start_ns: t0,
         }
         g_active_count += 1
-        var spin: usize = 0
-        while g_slots[slot_idx].active {
-            reapCompleted()
-            if g_slots[slot_idx].active {
-                if spin < 2000 {
-                    spin += 1
-                } else {
-                    clock.sleep_ms(1)
-                }
-            }
-        }
+        continue
     }
 
     while g_active_count > 0 {
