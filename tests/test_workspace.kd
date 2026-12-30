@@ -1,0 +1,203 @@
+pkg tests
+
+import (
+    cells.workspace
+    std.fs as stdfs
+)
+
+func makeWsTempDir(mut buf: []mut u8, tag: str) -> str uses /fs:rw {
+    let pid = os.pid()
+    let path = format(buf, "/tmp/cells-test-ws-{tag}-{pid}").unwrap_or("/tmp/cells-test-ws")
+    let _ = stdfs.RemoveAll(path)
+    let _ = fs.mkdir_all(path)
+    return path
+}
+
+func bytesEqWs(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func setChangePathLocal(ch: &mut workspace.Change, rel: []u8) {
+    for i in 0..rel.len {
+        ch.path[i] = rel[i]
+    }
+    ch.path_len = rel.len
+}
+
+test "workspace_escape_overlay_opt" {
+    var out: [128]u8
+    let n1 = workspace.EscapeOverlayOpt("/a:b,c\\d", out[..])
+    assert(n1.err == 0)
+    assert(out[0..n1.val].as_str() == "/a\\:b\\,c\\\\d", "must escape :, ,, and \\")
+
+    let n2 = workspace.EscapeOverlayOpt("", out[..])
+    assert(n2.err == 0 && n2.val == 0, "empty string escapes to empty")
+
+    let n3 = workspace.EscapeOverlayOpt("bad\x00path", out[..])
+    assert(n3.err != 0, "NUL byte must be rejected")
+
+    var tiny: [2]u8
+    let n4 = workspace.EscapeOverlayOpt("a:b", tiny[..])
+    assert(n4.err != 0, "tiny output buffer must fail")
+}
+
+test "workspace_create_branch_isolation_and_destroy" {
+    var rbuf_b: [256]u8
+    let root = makeWsTempDir(rbuf_b[..], "branch")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+    }
+
+    var b_base: [512]u8
+    var b_state: [512]u8
+    var pbuf: [512]u8
+    let base = format(b_base[..], "{root}/base").unwrap_or("")
+    let state = format(b_state[..], "{root}/state").unwrap_or("")
+    assert(fs.mkdir_all(base).err == 0)
+    assert(fs.mkdir_all(state).err == 0)
+    let base_file = format(pbuf[..], "{base}/orig.txt").unwrap_or("")
+    assert(fs.write_file(base_file, b"original").err == 0)
+
+    var ws1 = workspace.Create(base, state, "ws1").unwrap_or(workspace.Workspace.{  })
+    assert(ws1.active, "Create must activate workspace")
+
+    let ws1_file = format(pbuf[..], "{}/from_ws1.txt", workspace.WsUpperDir(&ws1)).unwrap_or("")
+    assert(fs.write_file(ws1_file, b"v1").err == 0)
+
+    var ws2 = workspace.Branch(&ws1, state, "ws2").unwrap_or(workspace.Workspace.{  })
+    assert(ws2.active, "Branch must activate child workspace")
+
+    // Child sees parent's upper file, and mutating child does not leak to base or parent.
+    let ws2_inherited = format(pbuf[..], "{}/from_ws1.txt", workspace.WsUpperDir(&ws2)).unwrap_or("")
+    assert(fs.exists(ws2_inherited), "Branch must inherit parent upper layer")
+    let ws2_new = format(pbuf[..], "{}/only_in_ws2.txt", workspace.WsUpperDir(&ws2)).unwrap_or("")
+    assert(fs.write_file(ws2_new, b"child-only").err == 0)
+
+    let base_leak = format(pbuf[..], "{base}/only_in_ws2.txt").unwrap_or("")
+    let ws1_leak = format(pbuf[..], "{}/only_in_ws2.txt", workspace.WsUpperDir(&ws1)).unwrap_or("")
+    assert(!fs.exists(base_leak), "branch write must not leak to base")
+    assert(!fs.exists(ws1_leak), "branch write must not leak to parent upper")
+
+    let ws2_upper = workspace.WsUpperDir(&ws2)
+    assert(workspace.Destroy(&mut ws2).err == 0, "Destroy ws2 must succeed")
+    assert(!ws2.active && !fs.exists(ws2_upper), "Destroy must clean up directory")
+    assert(workspace.Destroy(&mut ws1).err == 0, "Destroy ws1 must succeed")
+    assert(!ws1.active, "Destroy must mark inactive")
+}
+
+test "workspace_diff_apply_patch_and_security_rejections" {
+    var rbuf_d: [256]u8
+    let root = makeWsTempDir(rbuf_d[..], "diff")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+    }
+
+    var b_base: [512]u8
+    var b_upper: [512]u8
+    var b_target: [512]u8
+    var pbuf: [512]u8
+    let base = format(b_base[..], "{root}/base").unwrap_or("")
+    let upper = format(b_upper[..], "{root}/upper").unwrap_or("")
+    let target = format(b_target[..], "{root}/target").unwrap_or("")
+    assert(fs.mkdir_all(base).err == 0)
+    assert(fs.mkdir_all(upper).err == 0)
+    assert(fs.mkdir_all(target).err == 0)
+
+    // Base has keep.txt, mod.txt (0644), del.txt, mode-tool (0644).
+    assert(fs.write_file(format(pbuf[..], "{base}/keep.txt").unwrap_or(""), b"same").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/mod.txt").unwrap_or(""), b"before").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/del.txt").unwrap_or(""), b"gone").err == 0)
+    let base_mode_f = format(pbuf[..], "{base}/mode-tool").unwrap_or("")
+    assert(fs.write_file(base_mode_f, b"echo hi").err == 0)
+    let _ = fs.chmod(base_mode_f, 0o644)
+
+    // Upper mirrors keep.txt, modifies mod.txt, deletes del.txt, adds add.txt,
+    // chmods mode-tool to 0755, and adds symlink link.txt -> add.txt.
+    assert(fs.write_file(format(pbuf[..], "{upper}/keep.txt").unwrap_or(""), b"same").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{upper}/mod.txt").unwrap_or(""), b"after").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{upper}/add.txt").unwrap_or(""), b"newfile").err == 0)
+    let upper_mode_f = format(pbuf[..], "{upper}/mode-tool").unwrap_or("")
+    assert(fs.write_file(upper_mode_f, b"echo hi").err == 0)
+    let _ = fs.chmod(upper_mode_f, 0o755)
+    assert(fs.symlink("add.txt", format(pbuf[..], "{upper}/link.txt").unwrap_or("")).err == 0)
+
+    // Copy base to target so ApplyPatch updates target cleanly.
+    assert(workspace.CopyTree(base, target).err == 0)
+
+    var changes: [32]workspace.Change
+    let diff_n = workspace.DiffDirs(base, upper, changes[..])
+    assert(diff_n.err == 0, "DiffDirs must succeed")
+    var saw_add = false
+    var saw_mod = false
+    var saw_del = false
+    var saw_link = false
+    var saw_mode = false
+    for i in 0..diff_n.val {
+        let ch = &changes[i]
+        let p = ch.path[0..ch.path_len].as_str()
+        if p == "add.txt" && ch.kind == workspace.CHANGE_ADD {
+            saw_add = true
+        }
+        if p == "mod.txt" && ch.kind == workspace.CHANGE_MOD {
+            saw_mod = true
+        }
+        if p == "del.txt" && ch.kind == workspace.CHANGE_DEL {
+            saw_del = true
+        }
+        if p == "link.txt" && ch.kind == workspace.CHANGE_ADD && ch.is_symlink {
+            saw_link = true
+        }
+        if p == "mode-tool" && ch.kind == workspace.CHANGE_MOD && ch.mode == 0o755u32 {
+            saw_mode = true
+        }
+    }
+    assert(saw_add, "DiffDirs must detect added file")
+    assert(saw_mod, "DiffDirs must detect modified file")
+    assert(saw_del, "DiffDirs must detect deleted file")
+    assert(saw_link, "DiffDirs must detect symlink")
+    assert(saw_mode, "DiffDirs must detect mode change")
+
+    // ApplyPatch applies cleanly.
+    let applied = workspace.ApplyPatch(target, upper, changes[0..diff_n.val])
+    assert(applied.err == 0 && applied.val == diff_n.val, "ApplyPatch must apply all changes")
+    assert(fs.exists(format(pbuf[..], "{target}/add.txt").unwrap_or("")), "add.txt must exist")
+    assert(!fs.exists(format(pbuf[..], "{target}/del.txt").unwrap_or("")), "del.txt must be deleted")
+
+    // TreeDigest determinism: identical trees produce identical 32-byte digests.
+    var d1: [32]u8
+    var d2: [32]u8
+    assert(workspace.TreeDigest(upper, d1[..]).err == 0)
+    assert(workspace.TreeDigest(target, d2[..]).err == 0)
+    assert(bytesEqWs(d1[..], d2[..]), "TreeDigest must be deterministic and match after ApplyPatch")
+
+    // ApplyPatch rejects ".." path traversal.
+    var bad_trav: [1]workspace.Change
+    bad_trav[0].kind = workspace.CHANGE_ADD
+    bad_trav[0].mode = 0o644u32
+    bad_trav[0].is_symlink = false
+    setChangePathLocal(&mut bad_trav[0], b"../escape.txt")
+    let r_trav = workspace.ApplyPatch(target, upper, bad_trav[..])
+    assert(r_trav.err != 0, "ApplyPatch must reject .. traversal")
+
+    // ApplyPatch rejects symlink parent escape.
+    let outside = format(pbuf[..], "{root}/outside").unwrap_or("")
+    assert(fs.mkdir_all(outside).err == 0)
+    let sym_dir = format(pbuf[..], "{target}/esc").unwrap_or("")
+    assert(fs.symlink(outside, sym_dir).err == 0)
+    var bad_sym: [1]workspace.Change
+    bad_sym[0].kind = workspace.CHANGE_ADD
+    bad_sym[0].mode = 0o644u32
+    bad_sym[0].is_symlink = false
+    setChangePathLocal(&mut bad_sym[0], b"esc/pwn.txt")
+    let r_sym = workspace.ApplyPatch(target, upper, bad_sym[..])
+    assert(r_sym.err != 0, "ApplyPatch must reject symlink parent escape")
+    assert(!fs.exists(format(pbuf[..], "{outside}/pwn.txt").unwrap_or("")), "escape target must not be created")
+}

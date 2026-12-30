@@ -10,16 +10,29 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Vet & Test (race)
+  kuda:
+    name: Build, Zero-Alloc Facts & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Check out Kuda compiler
+        uses: actions/checkout@v4
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet
-        run: go vet ./...
-      - name: Test
-        run: go test -race -count=1 ./...
+          repository: odvcencio/kuda
+          ref: main
+          path: .ci-kuda
+      - name: Bootstrap Kuda
+        working-directory: .ci-kuda
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.20.0/kuda-selfhost-linux-amd64.tar.gz -o /tmp/kuda-seed.tgz
+          tar xzf /tmp/kuda-seed.tgz -C /tmp kuda-selfhost-linux-amd64/bin/kuda
+          /tmp/kuda-selfhost-linux-amd64/bin/kuda build --bundle kudac/standalone/native.libs -o /tmp/kuda-ci kudac/standalone
+      - name: Build, audit --facts, and test cells
+        env:
+          KUDA_BIN: /tmp/kuda-ci
+        run: |
+          set -euo pipefail
+          /tmp/kuda-ci run build.kd -- build
+          /tmp/kuda-ci run build.kd -- facts
+          /tmp/kuda-ci run build.kd -- test

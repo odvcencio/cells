@@ -1,0 +1,420 @@
+// cap9p.server — stateless, zero-allocation 9P2000.L request dispatcher over
+// cap9p.Vfs (built on std.plan9).
+pkg cap9p
+
+import std.plan9 as p9
+
+func mapErrno(e: i32) -> u32 {
+    if e <= 0 {
+        return ERRNO_EIO
+    }
+    return e as u32
+}
+
+func isWriteOpenFlags(flags: u32) -> bool {
+    let acc = flags & 3u32
+    if acc == p9.P9_DOTL_WRONLY || acc == p9.P9_DOTL_RDWR {
+        return true
+    }
+    let extra = p9.P9_DOTL_CREATE | p9.P9_DOTL_TRUNC | p9.P9_DOTL_APPEND
+    return (flags & extra) != 0u32
+}
+
+func handleAttach(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:ro {
+    let att = p9.DecodeTattach(req)
+    if att.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let aname = p9.AttachAname(req, &att.val)
+    var want_rw = false
+    if aname.len == 0 || aname.as_str() == "/" || aname.as_str() == "base" || aname.as_str() == "ro" {
+        want_rw = false
+    } else if aname.as_str() == "workspace" || aname.as_str() == "rw" {
+        if vfs.work_len == 0 {
+            return p9.EncodeRlerror(resp, tag, ERRNO_ENOENT)?
+        }
+        want_rw = true
+    } else {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    var root_str = vfs.base_root[0..vfs.base_len].as_str()
+    if want_rw {
+        root_str = vfs.work_root[0..vfs.work_len].as_str()
+    }
+    let mres = LstatMode(root_str)
+    if mres.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(mres.err))?
+    }
+    if (mres.val & MODE_TYPE_MASK) != MODE_DIR {
+        return p9.EncodeRlerror(resp, tag, ERRNO_ENOTDIR)?
+    }
+    var qpath: u64 = 1u64
+    if want_rw {
+        qpath = 2u64
+    }
+    let qid = p9.P9Qid.{ qtype: p9.P9_QTDIR, version: 0u32, path: qpath }
+    let ins = p9.FidInsert(&mut vfs.fids, att.val.fid, qid, 1u8, qpath, b"")
+    if ins.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
+    }
+    vfs.fid_rw[ins.val] = want_rw
+    return p9.EncodeRattach(resp, tag, qid)?
+}
+
+func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:ro {
+    let w = p9.DecodeTwalk(req)
+    if w.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let src_slot = p9.FidFind(&vfs.fids, w.val.fid) ?? MAX_FIDS
+    if src_slot >= MAX_FIDS {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    let rw = vfs.fid_rw[src_slot]
+    let root_str = RootForSlot(vfs, src_slot)
+
+    // Zero-length walk clones the fid to newfid.
+    if w.val.nwname == 0 {
+        if w.val.newfid != w.val.fid {
+            let base = p9.FidPath(&vfs.fids, src_slot)
+            let qid = vfs.fids.Slots[src_slot].Qid
+            let kind = vfs.fids.Slots[src_slot].Kind
+            let nid = vfs.fids.Slots[src_slot].NodeId
+            let ins = p9.FidInsert(&mut vfs.fids, w.val.newfid, qid, kind, nid, base)
+            if ins.err != 0 {
+                return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
+            }
+            vfs.fid_rw[ins.val] = rw
+        }
+        var empty: [0]p9.P9Qid
+        return p9.EncodeRwalk(resp, tag, empty[..])?
+    }
+
+    var cur_rel: [MAX_REL]u8
+    let base = p9.FidPath(&vfs.fids, src_slot)
+    var cur_len = base.len
+    for i in 0..cur_len {
+        cur_rel[i] = base[i]
+    }
+    var qids: [16]p9.P9Qid
+    var nwqid: usize = 0
+    var last_qid = vfs.fids.Slots[src_slot].Qid
+    var last_dir = p9.P9IsDir(last_qid)
+    var next_rel: [MAX_REL]u8
+    var host_buf: [MAX_PATH]u8
+
+    for i in 0..w.val.nwname {
+        let seg = p9.WalkName(req, &w.val, i)
+        if !ValidateSegment(seg) {
+            if nwqid == 0 {
+                return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+            }
+            break
+        }
+        let nr = JoinRel(cur_rel[0..cur_len], seg, next_rel)
+        if nr.err != 0 {
+            if nwqid == 0 {
+                return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+            }
+            break
+        }
+        let hp = ResolveHostPath(root_str, next_rel[0..nr.val], host_buf)
+        if hp.err != 0 {
+            if nwqid == 0 {
+                return p9.EncodeRlerror(resp, tag, mapErrno(hp.err))?
+            }
+            break
+        }
+        let mres = LstatMode(host_buf[0..hp.val].as_str())
+        if mres.err != 0 {
+            if nwqid == 0 {
+                return p9.EncodeRlerror(resp, tag, mapErrno(mres.err))?
+            }
+            break
+        }
+        let is_dir = (mres.val & MODE_TYPE_MASK) == MODE_DIR
+        let qid = MakeQid(next_rel[0..nr.val], is_dir)
+        qids[nwqid] = qid
+        nwqid += 1
+        last_qid = qid
+        last_dir = is_dir
+        cur_len = nr.val
+        for j in 0..cur_len {
+            cur_rel[j] = next_rel[j]
+        }
+    }
+
+    if nwqid == w.val.nwname {
+        var walk_kind: u8 = 0u8
+        if last_dir {
+            walk_kind = 1u8
+        }
+        if w.val.newfid == w.val.fid {
+            vfs.fids.Slots[src_slot].Qid = last_qid
+            vfs.fids.Slots[src_slot].Kind = walk_kind
+            vfs.fids.Slots[src_slot].NodeId = last_qid.path
+            vfs.fids.Slots[src_slot].PathLen = cur_len
+            for j in 0..cur_len {
+                vfs.fids.Slots[src_slot].Path[j] = cur_rel[j]
+            }
+        } else {
+            let ins = p9.FidInsert(&mut vfs.fids, w.val.newfid, last_qid, walk_kind, last_qid.path, cur_rel[0..cur_len])
+            if ins.err != 0 {
+                return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
+            }
+            vfs.fid_rw[ins.val] = rw
+        }
+    }
+    return p9.EncodeRwalk(resp, tag, qids[0..nwqid])?
+}
+
+func handleLopen(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw {
+    let lo = p9.DecodeTlopen(req)
+    if lo.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let slot = p9.FidFind(&vfs.fids, lo.val.fid) ?? MAX_FIDS
+    if slot >= MAX_FIDS {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    let writable = IsSlotWritable(vfs, slot)
+    let want_write = isWriteOpenFlags(lo.val.flags)
+    if !writable && want_write {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EROFS)?
+    }
+    let is_dir = p9.P9IsDir(vfs.fids.Slots[slot].Qid)
+    if is_dir && want_write {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EISDIR)?
+    }
+    var host_buf: [MAX_PATH]u8
+    let hp = ResolveHostPath(RootForSlot(vfs, slot), p9.FidPath(&vfs.fids, slot), host_buf)
+    if hp.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(hp.err))?
+    }
+    let hpath = host_buf[0..hp.val].as_str()
+    let mres = LstatMode(hpath)
+    if mres.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(mres.err))?
+    }
+    if (mres.val & MODE_TYPE_MASK) == MODE_LNK {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    if !is_dir && writable && (lo.val.flags & p9.P9_DOTL_TRUNC) != 0u32 {
+        let fd = fs.open_rw(hpath)
+        if fd.err != 0 {
+            return p9.EncodeRlerror(resp, tag, mapErrno(fd.err))?
+        }
+        let tr = fs.truncate(fd.val, 0u64)
+        fs.close(fd.val)
+        if tr.err != 0 {
+            return p9.EncodeRlerror(resp, tag, mapErrno(tr.err))?
+        }
+    }
+    vfs.fids.Slots[slot].Open = true
+    vfs.fids.Slots[slot].Mode = lo.val.flags
+    var iounit: u32 = 4096u32
+    if vfs.msize > 24u32 {
+        iounit = vfs.msize - 24u32
+    }
+    return p9.EncodeRlopen(resp, tag, vfs.fids.Slots[slot].Qid, iounit)?
+}
+
+func handleGetattr(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:ro {
+    let ga = p9.DecodeTgetattr(req)
+    if ga.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let slot = p9.FidFind(&vfs.fids, ga.val.fid) ?? MAX_FIDS
+    if slot >= MAX_FIDS {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    var host_buf: [MAX_PATH]u8
+    let hp = ResolveHostPath(RootForSlot(vfs, slot), p9.FidPath(&vfs.fids, slot), host_buf)
+    if hp.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(hp.err))?
+    }
+    let hpath = host_buf[0..hp.val].as_str()
+    let mres = LstatMode(hpath)
+    if mres.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(mres.err))?
+    }
+    let ftype = mres.val & MODE_TYPE_MASK
+    var size: u64 = 0u64
+    if ftype == MODE_REG {
+        let fd = fs.open_ro(hpath)
+        if fd.err == 0 {
+            let sz = fs.fsize(fd.val)
+            fs.close(fd.val)
+            if sz.err == 0 {
+                size = sz.val
+            }
+        }
+    }
+    var nlink: u64 = 1u64
+    if ftype == MODE_DIR {
+        nlink = 2u64
+    }
+    let attr = p9.Attr.{
+        valid: p9.P9_GETATTR_BASIC,
+        qid: vfs.fids.Slots[slot].Qid,
+        mode: mres.val as u32,
+        nlink: nlink,
+        size: size,
+        blksize: 4096u64,
+        blocks: (size + 511u64) / 512u64,
+    }
+    return p9.EncodeRgetattr(resp, tag, &attr)?
+}
+
+func handleRead(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:ro {
+    let rd = p9.DecodeTread(req)
+    if rd.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let slot = p9.FidFind(&vfs.fids, rd.val.fid) ?? MAX_FIDS
+    if slot >= MAX_FIDS {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    if !vfs.fids.Slots[slot].Open {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    if (vfs.fids.Slots[slot].Mode & 3u32) == p9.P9_DOTL_WRONLY {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    if p9.P9IsDir(vfs.fids.Slots[slot].Qid) {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EISDIR)?
+    }
+    var host_buf: [MAX_PATH]u8
+    let hp = ResolveHostPath(RootForSlot(vfs, slot), p9.FidPath(&vfs.fids, slot), host_buf)
+    if hp.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(hp.err))?
+    }
+    let hpath = host_buf[0..hp.val].as_str()
+    let mres = LstatMode(hpath)
+    if mres.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(mres.err))?
+    }
+    if (mres.val & MODE_TYPE_MASK) == MODE_LNK {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    let fd = fs.open_ro(hpath)
+    if fd.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(fd.err))?
+    }
+    defer fs.close(fd.val)
+    var max_data = MAX_IO_BUF
+    if resp.len > 11 && resp.len - 11 < max_data {
+        max_data = resp.len - 11
+    }
+    var take = rd.val.count as usize
+    if take > max_data {
+        take = max_data
+    }
+    var io_buf: [MAX_IO_BUF]u8
+    let n = fs.pread(fd.val, rd.val.offset, io_buf[0..take])
+    if n.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(n.err))?
+    }
+    return p9.EncodeRread(resp, tag, io_buf[0..n.val])?
+}
+
+func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw {
+    let wr = p9.DecodeTwrite(req)
+    if wr.err != 0 {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+    }
+    let slot = p9.FidFind(&vfs.fids, wr.val.fid) ?? MAX_FIDS
+    if slot >= MAX_FIDS {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    if !IsSlotWritable(vfs, slot) {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EROFS)?
+    }
+    if !vfs.fids.Slots[slot].Open {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    let acc = vfs.fids.Slots[slot].Mode & 3u32
+    if acc != p9.P9_DOTL_WRONLY && acc != p9.P9_DOTL_RDWR {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    if p9.P9IsDir(vfs.fids.Slots[slot].Qid) {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EISDIR)?
+    }
+    var host_buf: [MAX_PATH]u8
+    let hp = ResolveHostPath(RootForSlot(vfs, slot), p9.FidPath(&vfs.fids, slot), host_buf)
+    if hp.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(hp.err))?
+    }
+    let hpath = host_buf[0..hp.val].as_str()
+    let mres = LstatMode(hpath)
+    if mres.err == 0 && (mres.val & MODE_TYPE_MASK) == MODE_LNK {
+        return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    let fd = fs.open_rw(hpath)
+    if fd.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(fd.err))?
+    }
+    defer fs.close(fd.val)
+    let data = p9.WriteData(req, &wr.val)
+    let wrote = fs.pwrite(fd.val, wr.val.offset, data)
+    if wrote.err != 0 {
+        return p9.EncodeRlerror(resp, tag, mapErrno(wrote.err))?
+    }
+    return p9.EncodeRwrite(resp, tag, wrote.val as u32)?
+}
+
+// HandleFrame dispatches a single 9P2000.L request frame against vfs and writes
+// the response frame into resp. Enforces RO vs RW roots, canonical path checks,
+// and symlink-escape rejection.
+func HandleFrame(vfs: &mut Vfs, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw {
+    let hdr = p9.ParseHeader(req)?
+    let tag = hdr.tag
+    if hdr.msg_type == p9.P9_TVERSION {
+        let ver = p9.DecodeVersion(req)
+        if ver.err != 0 {
+            return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+        }
+        var m = ver.val.msize
+        if m > p9.P9_DEFAULT_MSIZE {
+            m = p9.P9_DEFAULT_MSIZE
+        }
+        if m < 256u32 {
+            m = 256u32
+        }
+        vfs.msize = m
+        Reset(vfs)
+        return p9.EncodeRversion(resp, tag, m, p9.P9_PROTO_9P2000L.bytes())?
+    }
+    if hdr.msg_type == p9.P9_TATTACH {
+        return handleAttach(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TWALK {
+        return handleWalk(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TLOPEN {
+        return handleLopen(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TGETATTR {
+        return handleGetattr(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TREAD {
+        return handleRead(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TWRITE {
+        return handleWrite(vfs, tag, req, resp)?
+    }
+    if hdr.msg_type == p9.P9_TCLUNK {
+        let fid = p9.DecodeTclunk(req)
+        if fid.err != 0 {
+            return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+        }
+        let slot = p9.FidFind(&vfs.fids, fid.val) ?? MAX_FIDS
+        if slot >= MAX_FIDS {
+            return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+        }
+        let _removed = p9.FidRemove(&mut vfs.fids, fid.val)
+        vfs.fid_rw[slot] = false
+        return p9.EncodeRclunk(resp, tag)?
+    }
+    return p9.EncodeRlerror(resp, tag, ERRNO_ENOSYS)?
+}

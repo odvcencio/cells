@@ -1,65 +1,72 @@
-# Cells (`github.com/odvcencio/cells`)
+# Cells (`github.com/odvcencio/cells` `v0.6.0`)
 
-**Cells** is a lightweight, zero-daemon, cross-platform micro-runtime and sealed artifact toolchain for autonomous code editing and verification — directly inspired by **`llm.asm`** (direct Linux syscalls, static no-libc child init, fixed-offset page/hugepage-aligned binary layouts) and M31's **`eos`** runtime (single static `CGO_ENABLED=0` Go binary, late multi-backend lowering, sealed `.cell` / `.cellpack` bundles checked by `BaseABIHash`, fail-closed hardware envelopes, warm zygote staging, O(1) CoW rollback, and tiered local-first escalation).
+**Cells** is a 100% pure-Kuda, zero-daemon, zero-allocation micro-runtime and sealed artifact toolchain for autonomous code editing and sandboxed verification.
 
-## Cross-Platform Backends (`cells doctor` / `cells backends`)
+Version `0.6.0` unifies the control plane, sealed binary format, seccomp-BPF builder, CoW workspace diff/patch engine, `9P2000.L` capability server, egress allowlist gateway, OCI layout verifier, and all four dataplane binaries into pure Kuda (`edition = "2026"`).
 
-| Platform | Backend | Max Tier | Trust Boundary | Isolation Primitives |
+## Honest Support Matrix (`cells doctor` / `cells backends`)
+
+| Platform | Backend | Max Tier | Trust Boundary | Status & Isolation Primitives |
 |---|---|---|---|---|
-| **Linux** (`amd64`/`arm64`) | `linux-ns` | `1` (`Hardened`) | `shared-kernel` | Direct Go syscalls (`CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID \| CLONE_NEWUTS \| CLONE_NEWIPC \| CLONE_NEWNET`), minimal child init (`PR_SET_NO_NEW_PRIVS`, rootfs `pivot_root`), unprivileged kernel `overlay` (`O(changed)` diff + O(1) rollback), Landlock ABI 1-3 write/refer/truncate confinement |
-| **Linux Tier-2 VM** (`amd64`/`arm64`) | `linux-kvm` | `2` (`DedicatedVM`) | `hardware-vm` (`multi_tenant_safe=true`) | Dedicated KVM microVM via Firecracker or Cloud Hypervisor (`--no-api` / `virtio-fs` / `vsock`, NICs omitted on `--network none`) |
-| **macOS** (`darwin/arm64`/`amd64`) | `darwin-sandbox` | `0` (`Workspace`) | `workspace` | APFS CoW clones (`cp -cR` + fallback) + Seatbelt SBPL network & write confinement (`sandbox-exec`, fails closed if absent) |
-| **macOS Tier-2 VM** (`darwin/arm64`) | `darwin-vz` | `2` (`DedicatedVM`) | `hardware-vm` (`multi_tenant_safe=true`) | Apple `Virtualization.framework` Linux guest via `vfkit` or `cells-vz-helper` (`virtio-fs` workspace share, `virtio-net` omitted on `none`) |
-| **Windows** (`amd64`/`arm64`) | `windows-job` | `0` (`Workspace`) | `workspace` | CoW workspace + Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `wsl.exe` Linux bridge probe |
-| **Any OS Fallback** | `host-cow` | `0` (`Workspace`) | `workspace` | Portable CoW workspace snapshot + deterministic `Diff()` / `ApplyPatch()` / O(1) rollback |
+| **Linux** (`amd64`/`arm64`) | `linux-ns` | `1` (`Hardened`) | `shared-kernel` | **Real**: namespaces, overlayfs (escaped lowerdir/upperdir/workdir), Landlock ABI confinement, installed cBPF seccomp (`52` insns `NET_NONE`/`NET_GATEWAY`, `54` insns `NET_HOST`), `multi_tenant_safe = false` |
+| **Linux Tier-2 VM** (`amd64`/`arm64`) | `linux-kvm` | `2` (`DedicatedVM`) | `hardware-vm` | **Experimental**: honestly unavailable until a verified live guest runner is enabled; `/dev/kvm` presence alone never promotes `max_tier` or `multi_tenant_safe` |
+| **macOS** (`darwin/arm64`/`amd64`) | `darwin-sandbox` | `0` (`Workspace`) | `workspace` | **Tier-0**: APFS/CoW workspace + Seatbelt (`sandbox-exec`); `darwin-vz` Tier-2 honestly marked experimental |
+| **Windows** (`amd64`/`arm64`) | `windows-job` | `0` (`Workspace`) | `workspace` | **Tier-0**: CoW workspace + Job Objects; Tier-2 dedicated VM unavailable |
 
-## Honest Isolation Limits & Multi-Tenant Cloud Path
+Requesting `--min-tier=2` (or `TIER_DEDICATED_VM`) fails closed with `EOPNOTSUPP` when no verified live guest runner is ready. Cells never silently downgrades isolation tiers.
 
-- **Trusted / semi-trusted local agents (`Tier 0` / `Tier 1`, `trust_boundary: workspace` or `shared-kernel`)**: `linux-ns` (user namespaces + network namespaces + overlayfs + Landlock) prevents swarm workers or build scripts from mutating your host tree or exfiltrating over the network, while keeping sub-10ms cold start. Because all workers still share the host OS kernel, `Capabilities.MultiTenantSafe` is honestly reported as `false`.
-- **Untrusted / hosted multi-tenant burst cells (`Tier 2`, `--multi-tenant`, `trust_boundary: hardware-vm`)**: Pass `--multi-tenant` (or `Spec{MinimumTier: TierDedicatedVM}`) whenever untrusted tenant code runs (for example `eusocia run --cloud`). `cells` refuses to downgrade and fails closed with the exact missing prerequisite (`UnavailableReason`) unless `linux-kvm` or `darwin-vz` is ready.
-- **macOS long-term path**: `darwin-sandbox` uses Seatbelt (`sandbox-exec`, treated as legacy by Apple) and stays honestly at `Tier 0` (`Workspace`). Configuring `darwin-vz` provides an optional `Virtualization.framework` Linux guest VM with Linux toolchains and hardware VM isolation (`MaxTier: 2`).
+## Wire Protocols & Format ABI Compatibility
 
-### Tier-2 Hardware VM Environment Configuration
+### `CELLBIN\x01` v1 Sealed Artifacts (`format/`)
+Fixed `4096`-byte page-0 header (`152` populated bytes, little-endian) with 4 KiB page alignment (or 2 MiB `FLAG_HUGEPAGE_ALIGNED`), per-entry SHA-256 verification, deterministic Merkle root, domain-separated `BaseContentHash`, and `BaseABIHash` delta matching:
 
-- **Linux (`linux-kvm`)**:
-  - `CELLS_VM_HYPERVISOR`: `auto` (prefers `cloud-hypervisor`, then `firecracker`), `cloud-hypervisor`, or `firecracker`
-  - `CELLS_VM_BINARY`: explicit path to hypervisor binary (optional if in `PATH`)
-  - `CELLS_VM_KERNEL`: path to uncompressed guest Linux kernel (`vmlinux`)
-  - `CELLS_VM_ROOTFS`: path to guest ext4 root filesystem image
-  - `CELLS_VM_VIRTIOFSD`, `CELLS_VM_VCPUS` (default `2`), `CELLS_VM_MEM_MIB` (default `1024`)
-- **macOS (`darwin-vz`)**:
-  - `CELLS_VZ_HELPER_KIND`: `auto` (prefers `vfkit`, then `cells-vz-helper`), `vfkit`, or `cells-vz-helper`
-  - `CELLS_VZ_HELPER`: explicit path to helper binary (optional if in `PATH`)
-  - `CELLS_VZ_KERNEL`: path to guest Linux kernel `Image`
-  - `CELLS_VZ_INITRD`: optional path to initramfs
-  - `CELLS_VZ_ROOTFS`: path to guest disk image
-  - `CELLS_VZ_VCPUS` (default `2`), `CELLS_VZ_MEM_MIB` (default `1024`)
+- `[0..8)` magic `"CELLBIN\x01"`
+- `[8..12)` `version` (`1`), `[12..16)` `flags` (`FLAG_GZIP=1`, `FLAG_CELLPACK_DELTA=2`, `FLAG_HUGEPAGE_ALIGNED=4`)
+- `[16..24)` `alignment`, `[24..32)` `manifest_offset`, `[32..40)` `manifest_length`
+- `[40..48)` `entry_toc_offset`, `[48..56)` `entry_toc_size` *(matches `v0.5.0` wire encoder/decoder and `cellbin_vfs` ABI byte-for-byte)*
+- `[56..64)` `entry_count`, `[64..72)` `payload_offset`, `[72..80)` `payload_length`, `[80..88)` `unpacked_bytes`
+- `[88..120)` `merkle_root` (`[32]u8`), `[120..152)` `base_abi_hash` (`[32]u8`)
 
-## Quick Start
+### `CELLREQ1` / `CELLRSP1` (`wire/`)
+- `CELLREQ1`: flat `3840`-byte request (`magic = 0x315145524C4C4543`) with NUL-safe string table interning (`strtab` at offset `256`, capacity `3584`).
+- `CELLRSP1`: flat `64`-byte response (`magic = 0x315053524C4C4543`) carrying exit status, init step/errno diagnostics, timing, and RSS/CPU usage.
 
-```bash
-go install github.com/odvcencio/cells/cmd/cells@latest
+### Unified Streaming `CELLRPC1` (`wire/`)
+- Magic `0x43505243` (`"CRPC"` LE), version `1`, `16`-byte `CrpcFrameHdr`, `24`-byte `CrpcExecExit`.
+- Five frame types: `CRPC_HELLO_READY` (`1`), `CRPC_EXEC_REQ` (`2`), `CRPC_STDOUT_CHUNK` (`3`), `CRPC_STDERR_CHUNK` (`4`), `CRPC_EXEC_EXIT` (`5`).
 
-cells doctor --json
-cells backends
-cells pack --profile dev ./my-toolchain ./toolchain.cell
-cells inspect ./toolchain.cell
-cells verify ./toolchain.cell
-cells oci export ./toolchain.cell ./oci-layout
-cells run --dir ./repo --network none -- "go test ./..."
-cells run --dir ./repo --multi-tenant -- "go test ./..."
-cells bench --dir ./repo --iterations 5
+### `9P2000.L` Capability VFS (`cap9p/`)
+- Stateless dispatcher over a bounded 64-fid table supporting `Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tgetattr`, `Tread`, `Twrite` (`EROFS` on read-only base), and `Tclunk` with strict root-jailed path and symlink-escape rejection.
+
+## Build, Facts Audit, and Test
+
+```text
+kuda run build.kd -- build
+kuda run build.kd -- facts
+kuda test tests/test_format.kd
+kuda run tests/test_seccomp.kd
+kuda test tests/test_workspace.kd
+kuda test tests/test_wire_cap9p.kd
+kuda test tests/test_runtime_cli.kd
 ```
 
-## What's New in `v0.5.0`
+`tests/test_seccomp.kd` uses `pkg main` with `@budget(threads = 1)` for its live kernel `proc.fork()` + `proc.cell_seccomp` tests.
 
-All new packages stay `CGO_ENABLED=0` across `linux`, `darwin`, and `windows`, embed pure C23 sources compiled on demand when `ftlc` is present (resolved via `$FTLC`, `PATH`, `~/.ftlc/bin/ftlc`, or `~/.local/bin/ftlc`), and fall back cleanly when `ftlc` is absent or `CELLS_DATAPLANE_OFF=1`.
+## CLI Quick Start
 
-- **`dataplane/` — Zero-Alloc C23 `ftlc` Data Plane**: Optional Linux x86-64 accelerator embedding `cells-zygote`, `cells-shim`, `cells-cellmount`, and `cells-guest-init` (`dataplane/c23/`), verified with `ftlc -std=gnu23 -O3 -Wall -Wextra -Werror --facts` (`0 / 66` heap-allocating functions, `59.9 KiB` combined static ELFs vs `13.55 MiB` Go self-reexec binaries). `linux-ns` and `ZygotePool` automatically route spawns over an ephemeral `PR_SET_PDEATHSIG(SIGKILL)`-bound `AF_UNIX` `SOCK_SEQPACKET` zygote with 3-fd `SCM_RIGHTS` stdio and `CELL_FLAG_CANCEL_REQ` cancellation (`6.34 ms` Tier-1 spawn `p50`, `716 cells/s` 8-way parallel burst, `1.22 MiB` child RSS + `36 KiB` zygote RSS; `58.6 µs` zero-copy 32 MiB `CELLBIN\x01` `mmap` attach with `0 B` unpacked disk writes).
-- **`cap9p/` — Plan 9 `9P2000.L` Synthetic Capability Server & Zero-Copy `CELLBIN\x01` `mmap` VFS**: `CGO_ENABLED=0` Go `9P2000.L` wire client plus zero-alloc C23 `cap9p` / `cellbin_mmap` daemons serving `/ctl`, `/clock` (freeze/advance), `/env`, `/net/allowlist` (egress policy matching `gateway.go`), and `/pkg/*` (vectored zero-copy `writev` directly from page-aligned `CELLBIN\x01` `mmap` pages, `36.35 KiB` server state, bidirectional wire parity with `format.Verify`).
-- **`seccomp/` — 52-Instruction cBPF Syscall Capability Filter**: Pure-Go and C23 `seccomp(SECCOMP_SET_MODE_FILTER | TSYNC)` builder with 52/52 exact instruction-level bytecode parity, blocking 20 dangerous, post-pivot, and raw-network syscalls (`EPERM`/`ENOSYS`) in a confined child while allowing `AF_UNIX`, `getpid`, and `clock_gettime` (`0 / 52` heap allocations).
-- **`overlayfs` Colon-Path Lowerdir Fix**: Fixes `runtime.go` rootfs cache directory naming (`sha256-<hex>` instead of `sha256:<hex>`) and adds `escapeOverlayPath` (`\:`, `\,`, `\\`) in both Go and C23 `mount_overlay` so sealed `.cell` `pivot_root` mounts and workspaces containing `:` work reliably (`runtime_rootfs_colon_test.go`).
+```text
+dist/cells version
+dist/cells doctor --json
+dist/cells backends --json
+dist/cells run --tier=0 -- /bin/echo hi
+dist/cells run --tier=1 -- /bin/echo hi
+dist/cells pack --profile dev ./my-toolchain ./toolchain.cell
+dist/cells inspect --json ./toolchain.cell
+dist/cells verify ./toolchain.cell
+dist/cells unpack ./toolchain.cell ./out-dir
+dist/cells diff ./base-dir ./upper-dir
+dist/cells apply ./target-dir ./base-dir ./upper-dir
+dist/cells oci-import ./oci-layout ./image.cell
+```
 
-## Eusocia Integration
-
-`github.com/odvcencio/cells/eusociacell` implements `eusocia.CellRuntime` (`github.com/odvcencio/eusocia`) so `.eus` pipelines and Buckley swarms execute `cell` nodes directly on the host without Docker or external container daemons.
+All four dataplane binaries (`cells-shim`, `cells-zygote`, `cells-guest-init`, `cells-cellmount`) support `--check` for self-verification and are audited for zero heap allocations via `kuda run build.kd -- facts`.

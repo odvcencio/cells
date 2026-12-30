@@ -1,0 +1,507 @@
+// pkg runtime — safe OCI image layout reader with SHA-256 blob verification,
+// entry and byte budgets, .wh. whiteout validation, and symlink escape refusal.
+pkg runtime
+
+import (
+    std.crypto
+    std.flate
+    std.hex
+    std.json
+    std.path
+    std.tar
+)
+
+const (
+    MAX_OCI_ENTRIES: usize = 100000
+    MAX_OCI_BYTES: u64 = 536870912
+    MAX_OCI_MANIFEST_BYTES: usize = 1048576
+)
+
+// OCILayoutSummary records verified counts and the primary config digest.
+struct OCILayoutSummary {
+    manifest_count: usize,
+    layer_count: usize,
+    entry_count: usize,
+    total_bytes: u64,
+    config_digest: [64]u8,
+    digest_verified: bool,
+}
+
+func ociAppendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    if pos + src.len > dst.len {
+        fail ERR_EOVERFLOW
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func isLowerHex64(s: []u8) -> bool {
+    if s.len != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let c = s[i]
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+// ValidateDigestHex validates a "sha256:<64 lowercase hex>" OCI digest and
+// returns the 64-byte hex portion, or none if malformed.
+func ValidateDigestHex(digest: []u8) -> ?[]u8 {
+    if digest.len != 71 {
+        return none
+    }
+    let prefix = b"sha256:"
+    for i in 0..7 {
+        if digest[i] != prefix[i] {
+            return none
+        }
+    }
+    let hex_part = digest[7..71]
+    if !isLowerHex64(hex_part) || !hex.IsValid(hex_part) {
+        return none
+    }
+    return some(hex_part)
+}
+
+func buildBlobPath(layout_dir: str, hex64: []u8, mut out: []mut u8) -> !str {
+    guard isLowerHex64(hex64) else {
+        fail ERR_INVAL
+    }
+    let base = layout_dir.bytes()
+    guard base.len > 0 else {
+        fail ERR_INVAL
+    }
+    var p = ociAppendBytes(out, 0, base)?
+    if base[base.len - 1] != 47 {
+        p = ociAppendBytes(out, p, b"/")?
+    }
+    p = ociAppendBytes(out, p, b"blobs/sha256/")?
+    p = ociAppendBytes(out, p, hex64)?
+    return out[0..p].as_str()
+}
+
+func buildLayoutFile(layout_dir: str, rel: []u8, mut out: []mut u8) -> !str {
+    let base = layout_dir.bytes()
+    guard base.len > 0 else {
+        fail ERR_INVAL
+    }
+    var p = ociAppendBytes(out, 0, base)?
+    if base[base.len - 1] != 47 {
+        p = ociAppendBytes(out, p, b"/")?
+    }
+    p = ociAppendBytes(out, p, rel)?
+    return out[0..p].as_str()
+}
+
+// VerifyBlobDigest streams blob_path through SHA-256 and checks expected_hex64
+// in constant time. Also rejects files exceeding remaining_budget.
+func VerifyBlobDigest(blob_path: str, expected_hex64: []u8, remaining_budget: u64) -> !u64 uses /fs:ro {
+    guard isLowerHex64(expected_hex64) else {
+        fail ERR_INVAL
+    }
+    let fd = fs.open_ro(blob_path)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    if fsize > remaining_budget {
+        fail ERR_EFBIG
+    }
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var chunk: [16384]u8
+    var total: u64 = 0
+    while true {
+        let n = fs.read_fd(fd, chunk[..])?
+        if n == 0 {
+            break
+        }
+        total += n as u64
+        if total > remaining_budget {
+            fail ERR_EFBIG
+        }
+        crypto.Sha256Update(&mut st, chunk[0..n])
+    }
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut digest)
+    var got_hex: [64]u8
+    let enc_res = hex.Encode(digest.bytes[..], got_hex[..])
+    match enc_res {
+        Result.Ok(n) => {
+            if n != 64 {
+                fail ERR_IO
+            }
+        },
+        _ => {
+            fail ERR_IO
+        },
+    }
+    if !crypto.ConstTimeEq(got_hex[..], expected_hex64) {
+        fail ERR_PERM
+    }
+    return total
+}
+
+// ValidateWhiteout checks OCI/overlayfs .wh. whiteout entries.
+// Returns true for non-whiteout safe paths and valid .wh.<name> / .wh..wh..opq
+// entries; returns false for malformed or escaping whiteouts.
+func ValidateWhiteout(entry_path: []u8) -> bool {
+    if !path.IsSafeRel(entry_path) {
+        return false
+    }
+    let base = path.Basename(entry_path)
+    if base.len < 4 {
+        return true
+    }
+    if !(base[0] == 46 && base[1] == 119 && base[2] == 104 && base[3] == 46) {
+        return true
+    }
+    // Opaque directory marker is strictly ".wh..wh..opq".
+    if base == b".wh..wh..opq" {
+        return true
+    }
+    let target = base[4..base.len]
+    // Reject empty targets, ".", "..", and any nested ".wh." control names.
+    if target.len == 0 || target == b"." || target == b".." {
+        return false
+    }
+    if target.len >= 4 && target[0] == 46 && target[1] == 119 && target[2] == 104 && target[3] == 46 {
+        return false
+    }
+    for i in 0..target.len {
+        if target[i] == 47 || target[i] == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func checkTarEntry(r: &tar.Reader, entry_count: &mut usize, total_bytes: &mut u64) -> !void {
+    if *entry_count >= MAX_OCI_ENTRIES {
+        fail ERR_EFBIG
+    }
+    *entry_count += 1
+    let p = tar.Path(r)
+    match tar.CheckPath(p) {
+        Result.Ok => {},
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    guard ValidateWhiteout(p) else {
+        fail ERR_INVAL
+    }
+    if r.kind == tar.Kind.Link {
+        let target = tar.Target(r)
+        guard tar.Inside(p, target) else {
+            fail ERR_PERM
+        }
+    }
+    if r.size > MAX_OCI_BYTES || r.size > MAX_OCI_BYTES - *total_bytes {
+        fail ERR_EFBIG
+    }
+    *total_bytes += r.size
+}
+
+// ValidateTarStream parses an uncompressed tar stream, enforcing entry/byte
+// budgets, .wh. whiteout validity, and symlink containment inside the root.
+func ValidateTarStream(tar_bytes: []u8, entry_count: &mut usize, total_bytes: &mut u64) -> !void {
+    var r: tar.Reader
+    tar.Start(&mut r)
+    var at: usize = 0
+    while at < tar_bytes.len {
+        let step_res = tar.Next(&mut r, tar_bytes[at..tar_bytes.len])
+        var step: tar.Step
+        match step_res {
+            Result.Ok(s) => {
+                step = s
+            },
+            _ => {
+                fail ERR_INVAL
+            },
+        }
+        at += step.used
+        if step.event == tar.Event.Entry {
+            checkTarEntry(&r, entry_count, total_bytes)?
+        } else if step.event == tar.Event.End {
+            break
+        } else if step.event == tar.Event.More && step.used == 0 {
+            fail ERR_INVAL
+        }
+    }
+    match tar.Finish(&r) {
+        Result.Ok(_) => {},
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+}
+
+// ValidateGzipTarLayer streams a gzip-compressed OCI layer through std.flate
+// and std.tar while strictly enforcing MAX_OCI_BYTES and MAX_OCI_ENTRIES.
+func ValidateGzipTarLayer(gz_bytes: []u8, entry_count: &mut usize, total_bytes: &mut u64) -> !void {
+    var z: flate.Reader
+    flate.StartGzip(&mut z)
+    var t: tar.Reader
+    tar.Start(&mut t)
+    var at: usize = 0
+    var decomp_bytes: u64 = 0
+    while true {
+        let step_res = flate.Next(&mut z, gz_bytes[at..gz_bytes.len])
+        var used: usize = 0
+        match step_res {
+            Result.Ok(n) => {
+                used = n
+            },
+            _ => {
+                fail ERR_INVAL
+            },
+        }
+        at += used
+        let chunk = flate.Output(&z)
+        if chunk.len > 0 {
+            if chunk.len as u64 > MAX_OCI_BYTES - decomp_bytes {
+                fail ERR_EFBIG
+            }
+            decomp_bytes += chunk.len as u64
+            var c_at: usize = 0
+            while c_at < chunk.len {
+                let ts_res = tar.Next(&mut t, chunk[c_at..chunk.len])
+                var ts: tar.Step
+                match ts_res {
+                    Result.Ok(s) => {
+                        ts = s
+                    },
+                    _ => {
+                        fail ERR_INVAL
+                    },
+                }
+                c_at += ts.used
+                if ts.event == tar.Event.Entry {
+                    checkTarEntry(&t, entry_count, total_bytes)?
+                } else if ts.event == tar.Event.End {
+                    break
+                } else if ts.event == tar.Event.More && ts.used == 0 {
+                    fail ERR_INVAL
+                }
+            }
+        }
+        if chunk.len == 0 && used == 0 {
+            if at == gz_bytes.len {
+                break
+            }
+            fail ERR_INVAL
+        }
+    }
+    match flate.Finish(&z) {
+        Result.Ok(_) => {},
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    match tar.Finish(&t) {
+        Result.Ok(_) => {},
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+}
+
+func readSmallFile(path_s: str, mut dst: []mut u8) -> ![]u8 uses /fs:ro {
+    let fd = fs.open_ro(path_s)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    if fsize > dst.len as u64 {
+        fail ERR_EFBIG
+    }
+    var got: usize = 0
+    while got < dst.len {
+        let n = fs.read_fd(fd, dst[got..dst.len])?
+        if n == 0 {
+            break
+        }
+        got += n
+    }
+    return dst[0..got]
+}
+
+func jsonReadDigestField(obj: []u8, mut out_raw: []mut u8) -> ![]u8 {
+    var span: json.JsonSpan
+    match json.Field(obj, b"digest") {
+        Result.Ok(s) => {
+            span = s
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    let raw = obj[span.start..span.end]
+    match json.UnescapeString(raw, out_raw) {
+        Result.Ok(s) => {
+            return s
+        },
+        _ => {},
+    }
+    fail ERR_INVAL
+}
+
+// ReadOCILayout reads index.json, verifies the referenced manifest SHA-256 blob,
+// verifies the config blob digest, and verifies every layer blob digest within
+// MAX_OCI_BYTES and MAX_OCI_ENTRIES budgets.
+func ReadOCILayout(layout_dir: str, out: &mut OCILayoutSummary) -> !void uses /fs:ro {
+    out.manifest_count = 0
+    out.layer_count = 0
+    out.entry_count = 0
+    out.total_bytes = 0
+    out.digest_verified = false
+    for i in 0..64 {
+        out.config_digest[i] = 0
+    }
+
+    var path_buf: [4096]u8
+    var index_buf: [65536]u8
+    var manifest_buf: [65536]u8
+    var digest_buf: [128]u8
+
+    let index_path = buildLayoutFile(layout_dir, b"index.json", path_buf[..])?
+    let index_data = readSmallFile(index_path, index_buf[..])?
+
+    var m_span: json.JsonSpan
+    match json.Field(index_data, b"manifests") {
+        Result.Ok(s) => {
+            m_span = s
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    var m_iter: json.ArrIter
+    match json.NewArrIter(index_data[m_span.start..m_span.end]) {
+        Result.Ok(it) => {
+            m_iter = it
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+
+    var remaining = MAX_OCI_BYTES
+    var first_manifest_hex: [64]u8
+    var have_manifest = false
+
+    while true {
+        var elem: []u8
+        match m_iter.Next() {
+            Result.Ok(e) => {
+                elem = e
+            },
+            _ => {
+                fail ERR_INVAL
+            },
+        }
+        if elem.len == 0 {
+            break
+        }
+        out.manifest_count += 1
+        let d_raw = jsonReadDigestField(elem, digest_buf[..])?
+        let hex64 = ValidateDigestHex(d_raw) ?? b""
+        guard hex64.len == 64 else {
+            fail ERR_INVAL
+        }
+        let m_path = buildBlobPath(layout_dir, hex64, path_buf[..])?
+        let used = VerifyBlobDigest(m_path, hex64, remaining)?
+        remaining -= used
+        out.total_bytes += used
+        if !have_manifest {
+            for i in 0..64 {
+                first_manifest_hex[i] = hex64[i]
+            }
+            have_manifest = true
+        }
+    }
+
+    guard have_manifest else {
+        fail ERR_INVAL
+    }
+
+    // Read and inspect the first verified manifest.
+    let m_path = buildBlobPath(layout_dir, first_manifest_hex[..], path_buf[..])?
+    let m_data = readSmallFile(m_path, manifest_buf[..])?
+
+    // Verify config blob digest.
+    var cfg_span: json.JsonSpan
+    match json.Field(m_data, b"config") {
+        Result.Ok(s) => {
+            cfg_span = s
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    let cfg_raw = jsonReadDigestField(m_data[cfg_span.start..cfg_span.end], digest_buf[..])?
+    let cfg_hex = ValidateDigestHex(cfg_raw) ?? b""
+    guard cfg_hex.len == 64 else {
+        fail ERR_INVAL
+    }
+    let cfg_path = buildBlobPath(layout_dir, cfg_hex, path_buf[..])?
+    let cfg_used = VerifyBlobDigest(cfg_path, cfg_hex, remaining)?
+    remaining -= cfg_used
+    out.total_bytes += cfg_used
+    for i in 0..64 {
+        out.config_digest[i] = cfg_hex[i]
+    }
+
+    // Verify each layer blob digest within the cumulative byte budget.
+    var l_span: json.JsonSpan
+    match json.Field(m_data, b"layers") {
+        Result.Ok(s) => {
+            l_span = s
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    var l_iter: json.ArrIter
+    match json.NewArrIter(m_data[l_span.start..l_span.end]) {
+        Result.Ok(it) => {
+            l_iter = it
+        },
+        _ => {
+            fail ERR_INVAL
+        },
+    }
+    while true {
+        var elem: []u8
+        match l_iter.Next() {
+            Result.Ok(e) => {
+                elem = e
+            },
+            _ => {
+                fail ERR_INVAL
+            },
+        }
+        if elem.len == 0 {
+            break
+        }
+        if out.layer_count >= MAX_OCI_ENTRIES {
+            fail ERR_EFBIG
+        }
+        out.layer_count += 1
+        let l_raw = jsonReadDigestField(elem, digest_buf[..])?
+        let l_hex = ValidateDigestHex(l_raw) ?? b""
+        guard l_hex.len == 64 else {
+            fail ERR_INVAL
+        }
+        let l_path = buildBlobPath(layout_dir, l_hex, path_buf[..])?
+        let l_used = VerifyBlobDigest(l_path, l_hex, remaining)?
+        remaining -= l_used
+        out.total_bytes += l_used
+    }
+
+    out.digest_verified = true
+}

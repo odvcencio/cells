@@ -1,0 +1,262 @@
+// pkg runtime — Darwin Seatbelt SBPL writer, darwin-vz helper protocol
+// descriptor, Windows Job Object lifecycle descriptor, and portable host-cow
+// execution fallback.
+pkg runtime
+
+import std.json
+
+const (
+    DARWIN_VZ_HELPER_DEFAULT: str = "cells-vz-helper"
+    WINDOWS_JOB_STEP_1: str = "CREATE_SUSPENDED"
+    WINDOWS_JOB_STEP_2: str = "AssignProcessToJobObject"
+    WINDOWS_JOB_STEP_3: str = "ResumeThread"
+)
+
+// DarwinVZDescriptor describes a cells-vz-helper / vfkit guest invocation.
+struct DarwinVZDescriptor {
+    helper_kind: str,
+    helper_path: str,
+    kernel: str,
+    initrd: str,
+    rootfs: str,
+    workspace_dir: str,
+    vcpus: u32,
+    mem_mib: u64,
+    allow_net: bool,
+    protocol: str,
+}
+
+// WindowsJobSpec encodes Win32 Job Object enforcement with mandatory ordering:
+// CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread.
+struct WindowsJobSpec {
+    memory_limit_bytes: u64,
+    max_active_processes: u32,
+    kill_on_job_close: bool,
+    create_suspended: bool,
+    assign_before_resume: bool,
+    step1_create_suspended: str,
+    step2_assign_job: str,
+    step3_resume_thread: str,
+}
+
+func platAppendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    if pos + src.len > dst.len {
+        fail ERR_EOVERFLOW
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func platAppendStr(mut dst: []mut u8, pos: usize, s: str) -> !usize {
+    return platAppendBytes(dst, pos, s.bytes())
+}
+
+// isSafeSeatbeltPath rejects characters that could escape an SBPL string literal.
+func isSafeSeatbeltPath(p: str) -> bool {
+    let raw = p.bytes()
+    if raw.len == 0 {
+        return false
+    }
+    for i in 0..raw.len {
+        let c = raw[i]
+        // Reject NUL, LF, CR, double-quote, and backslash.
+        if c == 0 || c == 10 || c == 13 || c == 34 || c == 92 {
+            return false
+        }
+    }
+    return true
+}
+
+// WriteSeatbeltProfile emits a strict macOS Seatbelt SBPL (version 1) profile
+// confining file writes to workspace_dir and denying network unless allow_net.
+func WriteSeatbeltProfile(workspace_dir: str, allow_net: bool, mut out: []mut u8) -> !usize {
+    guard isSafeSeatbeltPath(workspace_dir) else {
+        fail ERR_INVAL
+    }
+    var p: usize = 0
+    p = platAppendStr(out, p, "(version 1)\n")?
+    p = platAppendStr(out, p, "(deny default)\n")?
+    p = platAppendStr(out, p, "(allow process-exec process-fork signal)\n")?
+    p = platAppendStr(out, p, "(allow sysctl-read mach-lookup)\n")?
+    p = platAppendStr(out, p, "(allow file-read* (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library\") (subpath \"/dev/null\") (subpath \"/dev/urandom\"))\n")?
+    p = platAppendStr(out, p, "(allow file-read* file-write* (subpath \"")?
+    p = platAppendStr(out, p, workspace_dir)?
+    p = platAppendStr(out, p, "\"))\n")?
+    if allow_net {
+        p = platAppendStr(out, p, "(allow network*)\n")?
+    } else {
+        p = platAppendStr(out, p, "(deny network*)\n")?
+    }
+    return p
+}
+
+// CheckDarwinVZHelper refuses cleanly if the cells-vz-helper / vfkit binary is
+// absent so darwin-vz never falls back silently to a weaker sandbox.
+func CheckDarwinVZHelper(helper_path: str) -> !void uses /fs:ro {
+    guard helper_path.len > 0 else {
+        fail ERR_NOENT
+    }
+    guard fs.exists(helper_path) else {
+        fail ERR_EOPNOTSUPP
+    }
+}
+
+// BuildDarwinVZConfig emits the JSON protocol descriptor sent to cells-vz-helper.
+func BuildDarwinVZConfig(d: &DarwinVZDescriptor, mut out: []mut u8) -> !usize {
+    guard d.kernel.len > 0 && d.rootfs.len > 0 else {
+        fail ERR_INVAL
+    }
+    var helper_kind = d.helper_kind
+    if helper_kind.len == 0 {
+        helper_kind = DARWIN_VZ_HELPER_DEFAULT
+    }
+    var proto = d.protocol
+    if proto.len == 0 {
+        proto = CELLRPC_MAGIC
+    }
+    var vcpus = d.vcpus
+    if vcpus == 0 {
+        vcpus = DEFAULT_VM_VCPUS
+    }
+    var mem_mib = d.mem_mib
+    if mem_mib == 0 {
+        mem_mib = DEFAULT_VM_MEM_MIB
+    }
+
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"protocol")
+    json.StrVal(&mut w, out, proto.bytes())
+    json.Key(&mut w, out, b"helper_kind")
+    json.StrVal(&mut w, out, helper_kind.bytes())
+    json.Key(&mut w, out, b"helper_path")
+    json.StrVal(&mut w, out, d.helper_path.bytes())
+    json.Key(&mut w, out, b"kernel")
+    json.StrVal(&mut w, out, d.kernel.bytes())
+    if d.initrd.len > 0 {
+        json.Key(&mut w, out, b"initrd")
+        json.StrVal(&mut w, out, d.initrd.bytes())
+    }
+    json.Key(&mut w, out, b"rootfs")
+    json.StrVal(&mut w, out, d.rootfs.bytes())
+    json.Key(&mut w, out, b"workspace_dir")
+    json.StrVal(&mut w, out, d.workspace_dir.bytes())
+    json.Key(&mut w, out, b"vcpus")
+    json.U64Val(&mut w, out, vcpus as u64)
+    json.Key(&mut w, out, b"mem_mib")
+    json.U64Val(&mut w, out, mem_mib)
+    json.Key(&mut w, out, b"allow_net")
+    json.BoolVal(&mut w, out, d.allow_net)
+    json.ObjEnd(&mut w, out)
+    match json.JsonText(&w, out) {
+        Result.Ok(slice) => {
+            return slice.len
+        },
+        _ => {},
+    }
+    fail ERR_EOVERFLOW
+}
+
+// DefaultWindowsJobSpec builds a Win32 Job Object descriptor that explicitly
+// enforces CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread order
+// so no child thread can execute or fork before job limits attach.
+func DefaultWindowsJobSpec(limits: &Limits) -> WindowsJobSpec {
+    var mem: u64 = DEFAULT_MEMORY_BYTES as u64
+    if limits.memory_bytes > 0 {
+        mem = limits.memory_bytes as u64
+    }
+    var procs: u32 = DEFAULT_MAX_PIDS as u32
+    if limits.max_pids > 0 {
+        if limits.max_pids > 65536 {
+            procs = 65536
+        } else {
+            procs = limits.max_pids as u32
+        }
+    }
+    return WindowsJobSpec.{
+        memory_limit_bytes: mem,
+        max_active_processes: procs,
+        kill_on_job_close: true,
+        create_suspended: true,
+        assign_before_resume: true,
+        step1_create_suspended: WINDOWS_JOB_STEP_1,
+        step2_assign_job: WINDOWS_JOB_STEP_2,
+        step3_resume_thread: WINDOWS_JOB_STEP_3,
+    }
+}
+
+// BuildWindowsJobJSON serializes the ordered Windows Job Object launch descriptor.
+func BuildWindowsJobJSON(spec: &WindowsJobSpec, mut out: []mut u8) -> !usize {
+    guard spec.create_suspended && spec.assign_before_resume else {
+        fail ERR_INVAL
+    }
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"memory_limit_bytes")
+    json.U64Val(&mut w, out, spec.memory_limit_bytes)
+    json.Key(&mut w, out, b"max_active_processes")
+    json.U64Val(&mut w, out, spec.max_active_processes as u64)
+    json.Key(&mut w, out, b"kill_on_job_close")
+    json.BoolVal(&mut w, out, spec.kill_on_job_close)
+    json.Key(&mut w, out, b"create_suspended")
+    json.BoolVal(&mut w, out, spec.create_suspended)
+    json.Key(&mut w, out, b"assign_before_resume")
+    json.BoolVal(&mut w, out, spec.assign_before_resume)
+    json.Key(&mut w, out, b"lifecycle_order")
+    json.ArrBegin(&mut w, out)
+    json.StrVal(&mut w, out, spec.step1_create_suspended.bytes())
+    json.StrVal(&mut w, out, spec.step2_assign_job.bytes())
+    json.StrVal(&mut w, out, spec.step3_resume_thread.bytes())
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    match json.JsonText(&w, out) {
+        Result.Ok(slice) => {
+            return slice.len
+        },
+        _ => {},
+    }
+    fail ERR_EOVERFLOW
+}
+
+// RunPortableHostCow runs a Tier-0 (workspace) command on portable hosts.
+// Fails closed if min_tier exceeds TIER_WORKSPACE.
+func RunPortableHostCow(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunResult uses /fs:rw, /proc:exec, /clock:ro {
+    *stdout_len = 0
+    guard spec.bin.len > 0 && ValidTier(spec.tier) && ValidTier(spec.min_tier) && ValidNetMode(spec.net_mode) else {
+        fail ERR_INVAL
+    }
+    let req_tier = EffectiveTier(spec.tier, spec.min_tier)
+    if req_tier > TIER_WORKSPACE {
+        fail ERR_EOPNOTSUPP
+    }
+    var timeout_ms: i32 = 0
+    if spec.limits.timeout_ms > 0 {
+        if spec.limits.timeout_ms > 2147483647 {
+            timeout_ms = 2147483647
+        } else {
+            timeout_ms = spec.limits.timeout_ms as i32
+        }
+    }
+    let start_ns = clock.mono_ns()
+    let empty_in: [0]u8
+    let rc = proc.run(spec.bin, spec.args, empty_in[..], stdout_buf, stdout_len, timeout_ms)
+    let dur_ns = clock.mono_ns() - start_ns
+    if rc.err != 0 {
+        fail rc.err
+    }
+    var exit_code = rc.val
+    var term_sig: i32 = 0
+    if exit_code >= 128 && exit_code < 256 {
+        term_sig = exit_code - 128
+    }
+    return RunResult.{
+        exit_code: exit_code,
+        term_signal: term_sig,
+        init_step: INIT_STEP_EXEC,
+        init_errno: 0,
+        duration_ns: dur_ns,
+        tier_used: TIER_WORKSPACE,
+    }
+}

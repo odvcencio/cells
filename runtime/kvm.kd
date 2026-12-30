@@ -1,0 +1,446 @@
+// pkg runtime — unified CELLRPC1 configuration builders for Tier-2 KVM
+// microVM backends (Cloud Hypervisor + virtiofsd, Firecracker, QEMU/KVM).
+// Live guest execution remains explicitly gated off until a verified guest
+// runner passes end-to-end attestation.
+pkg runtime
+
+import std.json
+
+const (
+    CELLRPC_MAGIC: str = "CELLRPC1"
+    HYPERVISOR_AUTO: str = "auto"
+    HYPERVISOR_CLOUD_HYPERVISOR: str = "cloud-hypervisor"
+    HYPERVISOR_FIRECRACKER: str = "firecracker"
+    HYPERVISOR_QEMU: str = "qemu"
+    DEFAULT_VM_VCPUS: u32 = 2
+    DEFAULT_VM_MEM_MIB: u64 = 1024
+    DEFAULT_VSOCK_CID: u32 = 3
+    VIRTIO_SERIAL_PORT_NAME: str = "org.cells.rpc.0"
+)
+
+// VMConfig carries unified hypervisor parameters for Tier-2 CELLRPC1 guests.
+struct VMConfig {
+    hypervisor: str,
+    binary: str,
+    kernel: str,
+    initrd: str,
+    rootfs: str,
+    workspace_dir: str,
+    virtiofsd_bin: str,
+    virtiofs_socket: str,
+    vsock_cid: u32,
+    net_mode: i32,
+    vcpus: u32,
+    mem_mib: u64,
+    control_socket: str,
+    serial_socket: str,
+}
+
+// DefaultVMConfig returns baseline non-networked microVM defaults.
+func DefaultVMConfig() -> VMConfig {
+    return VMConfig.{
+        hypervisor: HYPERVISOR_AUTO,
+        binary: "",
+        kernel: "",
+        initrd: "",
+        rootfs: "",
+        workspace_dir: "",
+        virtiofsd_bin: "virtiofsd",
+        virtiofs_socket: "/run/cells/virtiofs.sock",
+        vsock_cid: DEFAULT_VSOCK_CID,
+        net_mode: NET_NONE,
+        vcpus: DEFAULT_VM_VCPUS,
+        mem_mib: DEFAULT_VM_MEM_MIB,
+        control_socket: "/run/cells/cellrpc.sock",
+        serial_socket: "/run/cells/serial.sock",
+    }
+}
+
+// ProbeKVM honestly distinguishes /dev/kvm device presence from verified live
+// guest readiness. It never claims Tier-2 readiness from /dev/kvm alone.
+func ProbeKVM() -> (bool, str) uses /fs:ro {
+    if os.darwin() || os.windows() {
+        return (false, "experimental: KVM is only available on Linux hosts")
+    }
+    if fs.exists("/dev/kvm") {
+        return (true, "experimental: /dev/kvm present, live guest runner not enabled")
+    }
+    return (false, "unavailable: /dev/kvm not found and live guest runner not enabled")
+}
+
+func kvmAppendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    if pos + src.len > dst.len {
+        fail ERR_EOVERFLOW
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func kvmAppendStr(mut dst: []mut u8, pos: usize, s: str) -> !usize {
+    return kvmAppendBytes(dst, pos, s.bytes())
+}
+
+func kvmAppendLine(mut dst: []mut u8, pos: usize, s: str) -> !usize {
+    var p = kvmAppendStr(dst, pos, s)?
+    p = kvmAppendBytes(dst, p, b"\n")?
+    return p
+}
+
+func kvmAppendU64(mut dst: []mut u8, pos: usize, val: u64) -> !usize {
+    var tmp: [20]u8
+    var n: usize = 0
+    var x = val
+    if x == 0 {
+        return kvmAppendBytes(dst, pos, b"0")
+    }
+    while x > 0 {
+        tmp[n] = (48 + (x % 10)) as u8
+        x /= 10
+        n += 1
+    }
+    var p = pos
+    while n > 0 {
+        n -= 1
+        if p >= dst.len {
+            fail ERR_EOVERFLOW
+        }
+        dst[p] = tmp[n]
+        p += 1
+    }
+    return p
+}
+
+func validateVMConfig(cfg: &VMConfig) -> !void {
+    guard cfg.kernel.len > 0 && cfg.rootfs.len > 0 else {
+        fail ERR_INVAL
+    }
+    guard ValidNetMode(cfg.net_mode) else {
+        fail ERR_INVAL
+    }
+    guard cfg.vcpus > 0 && cfg.mem_mib >= 128 else {
+        fail ERR_INVAL
+    }
+    if cfg.hypervisor == HYPERVISOR_CLOUD_HYPERVISOR || cfg.hypervisor == HYPERVISOR_AUTO {
+        guard cfg.virtiofs_socket.len > 0 else {
+            fail ERR_INVAL
+        }
+    }
+}
+
+func effectiveVcpus(cfg: &VMConfig) -> u32 {
+    if cfg.vcpus == 0 {
+        return DEFAULT_VM_VCPUS
+    }
+    return cfg.vcpus
+}
+
+func effectiveMemMiB(cfg: &VMConfig) -> u64 {
+    if cfg.mem_mib == 0 {
+        return DEFAULT_VM_MEM_MIB
+    }
+    return cfg.mem_mib
+}
+
+func effectiveVsockCID(cfg: &VMConfig) -> u32 {
+    if cfg.vsock_cid < 3 {
+        return DEFAULT_VSOCK_CID
+    }
+    return cfg.vsock_cid
+}
+
+func finalizeJSON(w: &json.JsonBuf, out: []u8) -> !usize {
+    let r = json.JsonText(w, out)
+    match r {
+        Result.Ok(slice) => {
+            return slice.len
+        },
+        _ => {},
+    }
+    fail ERR_EOVERFLOW
+}
+
+// BuildVirtiofsdArgs emits newline-delimited argv for the companion virtiofsd
+// process required by Cloud Hypervisor workspace sharing.
+func BuildVirtiofsdArgs(cfg: &VMConfig, mut out: []mut u8) -> !usize {
+    guard cfg.virtiofs_socket.len > 0 && cfg.workspace_dir.len > 0 else {
+        fail ERR_INVAL
+    }
+    var bin = cfg.virtiofsd_bin
+    if bin.len == 0 {
+        bin = "virtiofsd"
+    }
+    var p = kvmAppendLine(out, 0, bin)?
+    p = kvmAppendStr(out, p, "--socket-path=")?
+    p = kvmAppendLine(out, p, cfg.virtiofs_socket)?
+    p = kvmAppendStr(out, p, "--shared-dir=")?
+    p = kvmAppendLine(out, p, cfg.workspace_dir)?
+    p = kvmAppendLine(out, p, "--sandbox=namespace")?
+    p = kvmAppendLine(out, p, "--seccomp=kill")?
+    p = kvmAppendLine(out, p, "--cache=never")?
+    return p
+}
+
+// BuildCloudHypervisorConfig emits a unified CELLRPC1 JSON configuration for
+// Cloud Hypervisor, including explicit virtiofsd socket/daemon settings and
+// omitting NICs on NET_NONE.
+func BuildCloudHypervisorConfig(cfg: &VMConfig, mut out: []mut u8) -> !usize {
+    validateVMConfig(cfg)?
+    let vcpus = effectiveVcpus(cfg)
+    let mem_bytes = effectiveMemMiB(cfg) * 1048576u64
+    let fs_sock = cfg.virtiofs_socket
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+
+    json.Key(&mut w, out, b"protocol")
+    json.StrVal(&mut w, out, CELLRPC_MAGIC.bytes())
+    json.Key(&mut w, out, b"hypervisor")
+    json.StrVal(&mut w, out, HYPERVISOR_CLOUD_HYPERVISOR.bytes())
+
+    json.Key(&mut w, out, b"cpus")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"boot_vcpus")
+    json.U64Val(&mut w, out, vcpus as u64)
+    json.Key(&mut w, out, b"max_vcpus")
+    json.U64Val(&mut w, out, vcpus as u64)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"memory")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"size")
+    json.U64Val(&mut w, out, mem_bytes)
+    json.Key(&mut w, out, b"shared")
+    json.BoolVal(&mut w, out, true)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"payload")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"kernel")
+    json.StrVal(&mut w, out, cfg.kernel.bytes())
+    if cfg.initrd.len > 0 {
+        json.Key(&mut w, out, b"initramfs")
+        json.StrVal(&mut w, out, cfg.initrd.bytes())
+    }
+    json.Key(&mut w, out, b"cmdline")
+    json.StrVal(&mut w, out, b"console=hvc0 root=/dev/vda ro reboot=t panic=-1")
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"disks")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"path")
+    json.StrVal(&mut w, out, cfg.rootfs.bytes())
+    json.Key(&mut w, out, b"readonly")
+    json.BoolVal(&mut w, out, true)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+
+    // Explicit virtiofsd socket wiring for shared workspace access.
+    json.Key(&mut w, out, b"fs")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"tag")
+    json.StrVal(&mut w, out, b"workspace")
+    json.Key(&mut w, out, b"socket")
+    json.StrVal(&mut w, out, fs_sock.bytes())
+    json.Key(&mut w, out, b"num_queues")
+    json.U64Val(&mut w, out, 1)
+    json.Key(&mut w, out, b"queue_size")
+    json.U64Val(&mut w, out, 1024)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"virtiofsd")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"binary")
+    if cfg.virtiofsd_bin.len > 0 {
+        json.StrVal(&mut w, out, cfg.virtiofsd_bin.bytes())
+    } else {
+        json.StrVal(&mut w, out, b"virtiofsd")
+    }
+    json.Key(&mut w, out, b"socket")
+    json.StrVal(&mut w, out, fs_sock.bytes())
+    json.Key(&mut w, out, b"shared_dir")
+    json.StrVal(&mut w, out, cfg.workspace_dir.bytes())
+    json.Key(&mut w, out, b"args")
+    json.ArrBegin(&mut w, out)
+    json.StrVal(&mut w, out, b"--sandbox=namespace")
+    json.StrVal(&mut w, out, b"--seccomp=kill")
+    json.StrVal(&mut w, out, b"--cache=never")
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"vsock")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"cid")
+    json.U64Val(&mut w, out, effectiveVsockCID(cfg) as u64)
+    json.Key(&mut w, out, b"socket")
+    json.StrVal(&mut w, out, cfg.control_socket.bytes())
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"net")
+    json.ArrBegin(&mut w, out)
+    if cfg.net_mode != NET_NONE {
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"mode")
+        json.StrVal(&mut w, out, NetModeName(cfg.net_mode).bytes())
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+
+    json.ObjEnd(&mut w, out)
+    return finalizeJSON(&w, out)
+}
+
+// BuildFirecrackerConfig emits a unified CELLRPC1 JSON configuration for
+// Firecracker microVMs, omitting network-interfaces when net_mode == NET_NONE.
+func BuildFirecrackerConfig(cfg: &VMConfig, mut out: []mut u8) -> !usize {
+    validateVMConfig(cfg)?
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+
+    json.Key(&mut w, out, b"protocol")
+    json.StrVal(&mut w, out, CELLRPC_MAGIC.bytes())
+    json.Key(&mut w, out, b"hypervisor")
+    json.StrVal(&mut w, out, HYPERVISOR_FIRECRACKER.bytes())
+
+    json.Key(&mut w, out, b"boot-source")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"kernel_image_path")
+    json.StrVal(&mut w, out, cfg.kernel.bytes())
+    if cfg.initrd.len > 0 {
+        json.Key(&mut w, out, b"initrd_path")
+        json.StrVal(&mut w, out, cfg.initrd.bytes())
+    }
+    json.Key(&mut w, out, b"boot_args")
+    json.StrVal(&mut w, out, b"console=ttyS0 reboot=k panic=1 pci=off")
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"drives")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"drive_id")
+    json.StrVal(&mut w, out, b"rootfs")
+    json.Key(&mut w, out, b"path_on_host")
+    json.StrVal(&mut w, out, cfg.rootfs.bytes())
+    json.Key(&mut w, out, b"is_root_device")
+    json.BoolVal(&mut w, out, true)
+    json.Key(&mut w, out, b"is_read_only")
+    json.BoolVal(&mut w, out, true)
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"machine-config")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"vcpu_count")
+    json.U64Val(&mut w, out, effectiveVcpus(cfg) as u64)
+    json.Key(&mut w, out, b"mem_size_mib")
+    json.U64Val(&mut w, out, effectiveMemMiB(cfg))
+    json.Key(&mut w, out, b"smt")
+    json.BoolVal(&mut w, out, false)
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"vsock")
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"guest_cid")
+    json.U64Val(&mut w, out, effectiveVsockCID(cfg) as u64)
+    json.Key(&mut w, out, b"uds_path")
+    json.StrVal(&mut w, out, cfg.control_socket.bytes())
+    json.ObjEnd(&mut w, out)
+
+    json.Key(&mut w, out, b"network-interfaces")
+    json.ArrBegin(&mut w, out)
+    if cfg.net_mode != NET_NONE {
+        json.ObjBegin(&mut w, out)
+        json.Key(&mut w, out, b"iface_id")
+        json.StrVal(&mut w, out, b"eth0")
+        json.Key(&mut w, out, b"mode")
+        json.StrVal(&mut w, out, NetModeName(cfg.net_mode).bytes())
+        json.ObjEnd(&mut w, out)
+    }
+    json.ArrEnd(&mut w, out)
+
+    json.ObjEnd(&mut w, out)
+    return finalizeJSON(&w, out)
+}
+
+// BuildQEMUArgs emits newline-delimited QEMU/KVM arguments configured with
+// virtio-serial for CELLRPC1 control transport and -nic none on NET_NONE.
+func BuildQEMUArgs(cfg: &VMConfig, mut out: []mut u8) -> !usize {
+    validateVMConfig(cfg)?
+    var bin = cfg.binary
+    if bin.len == 0 {
+        if os.arm64() {
+            bin = "qemu-system-aarch64"
+        } else {
+            bin = "qemu-system-x86_64"
+        }
+    }
+    var serial_sock = cfg.serial_socket
+    if serial_sock.len == 0 {
+        serial_sock = cfg.control_socket
+    }
+    guard serial_sock.len > 0 else {
+        fail ERR_INVAL
+    }
+
+    var p = kvmAppendLine(out, 0, bin)?
+    p = kvmAppendLine(out, p, "-enable-kvm")?
+    p = kvmAppendLine(out, p, "-cpu")?
+    p = kvmAppendLine(out, p, "host")?
+    p = kvmAppendLine(out, p, "-nographic")?
+    p = kvmAppendLine(out, p, "-no-reboot")?
+    p = kvmAppendLine(out, p, "-smp")?
+    p = kvmAppendU64(out, p, effectiveVcpus(cfg) as u64)?
+    p = kvmAppendBytes(out, p, b"\n")?
+    p = kvmAppendLine(out, p, "-m")?
+    p = kvmAppendU64(out, p, effectiveMemMiB(cfg))?
+    p = kvmAppendBytes(out, p, b"\n")?
+    p = kvmAppendLine(out, p, "-kernel")?
+    p = kvmAppendLine(out, p, cfg.kernel)?
+    if cfg.initrd.len > 0 {
+        p = kvmAppendLine(out, p, "-initrd")?
+        p = kvmAppendLine(out, p, cfg.initrd)?
+    }
+    p = kvmAppendLine(out, p, "-drive")?
+    p = kvmAppendStr(out, p, "file=")?
+    p = kvmAppendStr(out, p, cfg.rootfs)?
+    p = kvmAppendLine(out, p, ",if=virtio,format=raw,readonly=on")?
+
+    // Explicit virtio-serial control channel for CELLRPC1.
+    p = kvmAppendLine(out, p, "-chardev")?
+    p = kvmAppendStr(out, p, "socket,id=cellrpc0,path=")?
+    p = kvmAppendStr(out, p, serial_sock)?
+    p = kvmAppendLine(out, p, ",server=on,wait=off")?
+    p = kvmAppendLine(out, p, "-device")?
+    p = kvmAppendLine(out, p, "virtio-serial-pci,id=virtio-serial0")?
+    p = kvmAppendLine(out, p, "-device")?
+    p = kvmAppendStr(out, p, "virtserialport,bus=virtio-serial0.0,chardev=cellrpc0,name=")?
+    p = kvmAppendLine(out, p, VIRTIO_SERIAL_PORT_NAME)?
+
+    if cfg.net_mode == NET_NONE {
+        p = kvmAppendLine(out, p, "-nic")?
+        p = kvmAppendLine(out, p, "none")?
+    } else {
+        p = kvmAppendLine(out, p, "-netdev")?
+        p = kvmAppendLine(out, p, "user,id=net0")?
+        p = kvmAppendLine(out, p, "-device")?
+        p = kvmAppendLine(out, p, "virtio-net-pci,netdev=net0")?
+    }
+    return p
+}
+
+// BuildCellRPCConfig dispatches to the configured hypervisor's CELLRPC1 builder.
+func BuildCellRPCConfig(cfg: &VMConfig, mut out: []mut u8) -> !usize {
+    if cfg.hypervisor == HYPERVISOR_FIRECRACKER {
+        return BuildFirecrackerConfig(cfg, out)
+    }
+    if cfg.hypervisor == HYPERVISOR_QEMU {
+        return BuildQEMUArgs(cfg, out)
+    }
+    if cfg.hypervisor == HYPERVISOR_CLOUD_HYPERVISOR || cfg.hypervisor == HYPERVISOR_AUTO || cfg.hypervisor.len == 0 {
+        return BuildCloudHypervisorConfig(cfg, out)
+    }
+    fail ERR_INVAL
+}

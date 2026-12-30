@@ -1,0 +1,417 @@
+// pkg runtime — fail-closed egress allowlist HTTP proxy gateway.
+// Rejects empty rule lists, loopback/private/link-local targets (unless
+// explicitly enabled), disallowed hosts/paths/methods (403), and oversized
+// bodies (413).
+pkg runtime
+
+import std.http
+
+const (
+    GATEWAY_MAX_REQ_BYTES: usize = 65536
+    GATEWAY_MAX_RESP_BYTES: usize = 131072
+    GATEWAY_TIMEOUT_MS: i32 = 10000
+    GATEWAY_ACCEPT_TIMEOUT_MS: i32 = 1000
+)
+
+// GatewayRule permits requests matching host, path_prefix, method, and max_bytes.
+// max_bytes == 0 means no per-rule body limit beyond the proxy buffer cap.
+struct GatewayRule {
+    host: str,
+    path_prefix: str,
+    method: str,
+    max_bytes: u64,
+}
+
+func asciiLower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+func asciiEqFold(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if asciiLower(a[i]) != asciiLower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func endsWithFold(s: []u8, suffix: []u8) -> bool {
+    if s.len < suffix.len {
+        return false
+    }
+    return asciiEqFold(s[s.len - suffix.len..s.len], suffix)
+}
+
+func hasPrefixBytes(s: []u8, prefix: []u8) -> bool {
+    if s.len < prefix.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// stripHostPort extracts the bare hostname or bracketed IPv6 literal without :port.
+func stripHostPort(raw: []u8) -> []u8 {
+    if raw.len == 0 {
+        return raw
+    }
+    if raw[0] == 91 {
+        // IPv6 literal [addr] or [addr]:port
+        for i in 1..raw.len {
+            if raw[i] == 93 {
+                return raw[1..i]
+            }
+        }
+        return b""
+    }
+    var colons: usize = 0
+    var last_colon: usize = 0
+    for i in 0..raw.len {
+        if raw[i] == 58 {
+            colons += 1
+            last_colon = i
+        }
+    }
+    if colons == 1 {
+        return raw[0..last_colon]
+    }
+    return raw
+}
+
+// parseIPv4 parses dotted-quad a.b.c.d into 4 octets, returning false otherwise.
+func parseIPv4(h: []u8, out: &mut [4]u8) -> bool {
+    var part: usize = 0
+    var val: u32 = 0
+    var digits: usize = 0
+    for i in 0..h.len {
+        let c = h[i]
+        if c == 46 {
+            if digits == 0 || part >= 3 {
+                return false
+            }
+            out[part] = val as u8
+            part += 1
+            val = 0
+            digits = 0
+        } else if c >= 48 && c <= 57 {
+            val = val * 10 + ((c - 48) as u32)
+            if val > 255 {
+                return false
+            }
+            digits += 1
+        } else {
+            return false
+        }
+    }
+    if digits == 0 || part != 3 {
+        return false
+    }
+    out[3] = val as u8
+    return true
+}
+
+func isPrivateIPv4Octets(o: [4]u8) -> bool {
+    // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if o[0] == 0 || o[0] == 10 || o[0] == 127 {
+        return true
+    }
+    // 100.64.0.0/10 (CGNAT)
+    if o[0] == 100 && o[1] >= 64 && o[1] <= 127 {
+        return true
+    }
+    // 169.254.0.0/16 (link-local / cloud metadata)
+    if o[0] == 169 && o[1] == 254 {
+        return true
+    }
+    // 172.16.0.0/12
+    if o[0] == 172 && o[1] >= 16 && o[1] <= 31 {
+        return true
+    }
+    // 192.168.0.0/16
+    if o[0] == 192 && o[1] == 168 {
+        return true
+    }
+    return false
+}
+
+// IsPrivateOrLoopbackHost reports whether host targets localhost, RFC1918,
+// loopback, link-local, CGNAT, or IPv6 unique-local/link-local/mapped-v4 space.
+func IsPrivateOrLoopbackHost(raw_host: []u8) -> bool {
+    let h = stripHostPort(raw_host)
+    if h.len == 0 {
+        return true
+    }
+    if asciiEqFold(h, b"localhost") || endsWithFold(h, b".localhost") {
+        return true
+    }
+    if asciiEqFold(h, b"localhost.") || endsWithFold(h, b".localhost.") {
+        return true
+    }
+    var o: [4]u8
+    if parseIPv4(h, &mut o) {
+        return isPrivateIPv4Octets(o)
+    }
+    // IPv6 checks.
+    if h == b"::" || h == b"::1" || h == b"0:0:0:0:0:0:0:1" || h == b"0:0:0:0:0:0:0:0" {
+        return true
+    }
+    // ::ffff:<ipv4> IPv4-mapped IPv6 address.
+    if h.len > 7 && asciiEqFold(h[0..7], b"::ffff:") {
+        var mapped: [4]u8
+        if parseIPv4(h[7..h.len], &mut mapped) {
+            return isPrivateIPv4Octets(mapped)
+        }
+        return true
+    }
+    // Unique local fc00::/7 and link-local fe80::/10.
+    var has_colon = false
+    for i in 0..h.len {
+        if h[i] == 58 {
+            has_colon = true
+            break
+        }
+    }
+    if has_colon && h.len >= 4 {
+        let c0 = asciiLower(h[0])
+        let c1 = asciiLower(h[1])
+        let c2 = asciiLower(h[2])
+        if c0 == 102 && (c1 == 99 || c1 == 100) {
+            return true
+        }
+        if c0 == 102 && c1 == 101 && (c2 == 56 || c2 == 57 || c2 == 97 || c2 == 98) {
+            return true
+        }
+    }
+    return false
+}
+
+// isSafeRequestPath rejects empty paths, non-leading-slash paths, control chars,
+// and dot-dot traversal segments.
+func isSafeRequestPath(p: []u8) -> bool {
+    if p.len == 0 || p[0] != 47 {
+        return false
+    }
+    var start: usize = 1
+    for i in 1..p.len + 1 {
+        if i < p.len {
+            let c = p[i]
+            if c == 0 || c == 10 || c == 13 || c == 92 {
+                return false
+            }
+            if c != 47 {
+                continue
+            }
+        }
+        let seg = p[start..i]
+        if seg == b".." {
+            return false
+        }
+        start = i + 1
+    }
+    return true
+}
+
+func pathMatchesPrefix(path: []u8, prefix: []u8) -> bool {
+    if prefix.len == 0 || prefix == b"/" {
+        return true
+    }
+    if !hasPrefixBytes(path, prefix) {
+        return false
+    }
+    if path.len == prefix.len {
+        return true
+    }
+    if prefix[prefix.len - 1] == 47 {
+        return true
+    }
+    return path[prefix.len] == 47
+}
+
+// MatchRuleWithOptions returns the first matching rule index or -1.
+// Fails closed when rules is empty, path is unsafe, or host is private/loopback
+// with allow_private == false.
+func MatchRuleWithOptions(rules: []GatewayRule, host: str, path: str, method: str, allow_private: bool) -> i32 {
+    if rules.len == 0 {
+        return -1
+    }
+    let hb = host.bytes()
+    let pb = path.bytes()
+    let mb = method.bytes()
+    let bare = stripHostPort(hb)
+    if bare.len == 0 || !isSafeRequestPath(pb) || mb.len == 0 {
+        return -1
+    }
+    if !allow_private && IsPrivateOrLoopbackHost(hb) {
+        return -1
+    }
+    for i in 0..rules.len {
+        let r = rules[i]
+        let rh = stripHostPort(r.host.bytes())
+        if rh.len == 0 {
+            continue
+        }
+        if !asciiEqFold(bare, rh) {
+            continue
+        }
+        if !pathMatchesPrefix(pb, r.path_prefix.bytes()) {
+            continue
+        }
+        let rm = r.method.bytes()
+        if rm.len == 0 {
+            continue
+        }
+        if !(rm == b"*" || asciiEqFold(mb, rm)) {
+            continue
+        }
+        return i as i32
+    }
+    return -1
+}
+
+// MatchRule matches against rules with loopback and private IP targets blocked.
+func MatchRule(rules: []GatewayRule, host: str, path: str, method: str) -> i32 {
+    return MatchRuleWithOptions(rules, host, path, method, false)
+}
+
+// CheckRequestSize verifies body_len fits within rule.max_bytes (0 = unlimited).
+func CheckRequestSize(rule: &GatewayRule, body_len: u64) -> bool {
+    if rule.max_bytes == 0 {
+        return true
+    }
+    return body_len <= rule.max_bytes
+}
+
+func methodBytes(m: http.Method) -> []u8 {
+    return match m {
+        http.Method.Get => b"GET",
+        http.Method.Post => b"POST",
+        http.Method.Put => b"PUT",
+        http.Method.Delete => b"DELETE",
+        http.Method.Head => b"HEAD",
+        http.Method.Options => b"OPTIONS",
+        http.Method.Patch => b"PATCH",
+        _ => b"",
+    }
+}
+
+func hasPort(host: []u8) -> bool {
+    if host.len == 0 {
+        return false
+    }
+    if host[0] == 91 {
+        for i in 1..host.len {
+            if host[i] == 93 {
+                return i + 1 < host.len && host[i + 1] == 58
+            }
+        }
+        return false
+    }
+    for i in 0..host.len {
+        if host[i] == 58 {
+            return true
+        }
+    }
+    return false
+}
+
+func formatUpstreamAddr(host: []u8, mut out: []mut u8) -> !str {
+    if host.len == 0 || host.len + 4 > out.len {
+        fail ERR_INVAL
+    }
+    for i in 0..host.len {
+        out[i] = host[i]
+    }
+    var n = host.len
+    if !hasPort(host) {
+        out[n] = 58
+        out[n + 1] = 56
+        out[n + 2] = 48
+        n += 3
+    }
+    return out[0..n].as_str()
+}
+
+func serveOneClient(client_fd: i32, rules: []GatewayRule, mut req_buf: []mut u8, mut resp_buf: []mut u8, mut addr_buf: []mut u8) uses /net:rw, /clock:ro {
+    defer net.close(client_fd)
+
+    let req_res = http.ReceiveLimit(client_fd, req_buf, GATEWAY_TIMEOUT_MS, GATEWAY_MAX_REQ_BYTES)
+    var req: http.Request
+    var got_req = false
+    match req_res {
+        Result.Ok(r) => {
+            req = r
+            got_req = true
+        },
+        _ => {},
+    }
+    if !got_req {
+        return
+    }
+    let res = http.NewResponse(client_fd, &req)
+    let host_bytes = req.Host()
+    let meth_bytes = methodBytes(req.method)
+    let idx = MatchRule(rules, host_bytes.as_str(), req.path.as_str(), meth_bytes.as_str())
+    if idx < 0 {
+        let _ok = res.Forbidden(b"egress denied by gateway policy\n")
+        return
+    }
+    let rule = rules[idx as usize]
+    if !CheckRequestSize(&rule, req.body.len as u64) {
+        let _ok = res.PayloadTooLarge(b"request body exceeds gateway rule max_bytes\n")
+        return
+    }
+    let addr_r = formatUpstreamAddr(host_bytes, addr_buf)
+    if addr_r.err != 0 {
+        let _ok = res.BadRequest(b"invalid upstream host\n")
+        return
+    }
+    let up_res = http.Do(addr_r.val, meth_bytes, req.target, b"", req.body, resp_buf, GATEWAY_TIMEOUT_MS)
+    match up_res {
+        Result.Ok(up) => {
+            let _ok = res.Send(up.status as usize, b"application/octet-stream", b"", up.body)
+        },
+        _ => {
+            let _ok = res.InternalError(b"upstream request failed\n")
+        },
+    }
+}
+
+// ServeGateway runs a lightweight allowlist HTTP proxy on listen_addr.
+// Disallowed hosts, paths, or methods return 403 Forbidden; bodies exceeding
+// rule.max_bytes return 413 Payload Too Large.
+func ServeGateway(listen_addr: str, rules: []GatewayRule) -> !void uses /net:rw, /clock:ro {
+    guard listen_addr.len > 0 && rules.len > 0 else {
+        fail ERR_INVAL
+    }
+    let ln = http.Bind(listen_addr)?
+    defer ln.Close()
+
+    var req_buf: [65536]u8
+    var resp_buf: [131072]u8
+    var addr_buf: [512]u8
+
+    while true {
+        let client_res = ln.AcceptClient(GATEWAY_ACCEPT_TIMEOUT_MS)
+        var client_fd: i32 = -1
+        match client_res {
+            Result.Ok(fd) => {
+                client_fd = fd
+            },
+            _ => {},
+        }
+        if client_fd < 0 {
+            continue
+        }
+        serveOneClient(client_fd, rules, req_buf[..], resp_buf[..], addr_buf[..])
+    }
+}

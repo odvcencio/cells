@@ -1,0 +1,351 @@
+// cmd/cells-guest-init/main.kd — zero-alloc PID-1 VM guest init speaking the
+// unified streaming binary CELLRPC1 protocol over stdin/stdout.
+pkg main
+
+import cells.wire
+
+const (
+    CRPC_REQ_HDR_LEN: usize = 144
+    CRPC_REQ_MAX: usize = 2192
+    CRPC_CHUNK_MAX: usize = 16384
+
+    ERR_IO: i32 = 5
+    ERR_INVAL: i32 = 22
+)
+
+// Flat binary CRPC_EXEC_REQ matching cells_rpc_wire.h struct crpc_exec_req.
+struct CrpcExecReq {
+    timeout_ms: i64,
+    argc: u16,
+    envc: u16,
+    dir_off: u16,
+    strtab_len: u16,
+    argv_off: [32]u16,
+    envp_off: [32]u16,
+    strtab: [2048]u8,
+}
+
+// Static .bss buffers guarantee zero heap allocation in PID-1 guest init.
+var g_hdr_buf: [16]u8
+var g_req_buf: [2192]u8
+var g_exit_buf: [24]u8
+var g_chunk_buf: [16384]u8
+var g_req: CrpcExecReq
+var g_exit: wire.CrpcExecExit
+var g_argv: [32]str
+var g_envp: [32]str
+
+func getU16LE(src: []u8, off: usize) -> u16 {
+    return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    var v: u64 = 0u64
+    for i in 0..8 {
+        v |= (src[off + i] as u64) << ((i * 8) as u64)
+    }
+    return v
+}
+
+func validCrpcOff(off: u16, limit: usize) -> bool {
+    let o = off as usize
+    return o == 0 || o < limit
+}
+
+func decodeCrpcReq(data: []u8, req: &mut CrpcExecReq) -> !void {
+    guard data.len >= CRPC_REQ_HDR_LEN && data.len <= CRPC_REQ_MAX else {
+        fail ERR_INVAL
+    }
+    let argc = getU16LE(data, 8)
+    let envc = getU16LE(data, 10)
+    let dir_off = getU16LE(data, 12)
+    let strtab_len = getU16LE(data, 14)
+    let slen = strtab_len as usize
+    guard (argc as usize) <= wire.CRPC_MAX_ARGS && (envc as usize) <= wire.CRPC_MAX_ENVS else {
+        fail ERR_INVAL
+    }
+    guard slen >= 1 && slen <= wire.CRPC_STRTAB_CAP else {
+        fail ERR_INVAL
+    }
+    guard CRPC_REQ_HDR_LEN + slen <= data.len else {
+        fail ERR_INVAL
+    }
+    guard data[CRPC_REQ_HDR_LEN] == 0u8 && data[CRPC_REQ_HDR_LEN + slen - 1] == 0u8 else {
+        fail ERR_INVAL
+    }
+    guard validCrpcOff(dir_off, slen) else {
+        fail ERR_INVAL
+    }
+
+    req.timeout_ms = getU64LE(data, 0) as i64
+    req.argc = argc
+    req.envc = envc
+    req.dir_off = dir_off
+    req.strtab_len = strtab_len
+    for i in 0..wire.CRPC_MAX_ARGS {
+        let off = getU16LE(data, 16 + i * 2)
+        if i < (argc as usize) {
+            guard validCrpcOff(off, slen) else { fail ERR_INVAL }
+        }
+        req.argv_off[i] = off
+    }
+    for i in 0..wire.CRPC_MAX_ENVS {
+        let off = getU16LE(data, 80 + i * 2)
+        if i < (envc as usize) {
+            guard validCrpcOff(off, slen) else { fail ERR_INVAL }
+        }
+        req.envp_off[i] = off
+    }
+    for i in 0..slen {
+        req.strtab[i] = data[CRPC_REQ_HDR_LEN + i]
+    }
+    for i in slen..wire.CRPC_STRTAB_CAP {
+        req.strtab[i] = 0u8
+    }
+}
+
+func crpcReqStr(req: &CrpcExecReq, off: u16) -> str {
+    let start = off as usize
+    let limit = req.strtab_len as usize
+    if start == 0 || start >= limit || limit > wire.CRPC_STRTAB_CAP {
+        return ""
+    }
+    var end = start
+    while end < limit && req.strtab[end] != 0u8 {
+        end += 1
+    }
+    return req.strtab[start..end].as_str()
+}
+
+func readExactFd(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.read_fd(fd, dst[got..dst.len])
+        if r.err != 0 {
+            fail r.err
+        }
+        if r.val == 0 {
+            if got == 0 { return 0 }
+            fail ERR_IO
+        }
+        got += r.val
+    }
+    return got
+}
+
+func writeExactFd(fd: i32, src: []u8) -> !void uses /fs:rw {
+    var sent: usize = 0
+    while sent < src.len {
+        let w = fs.write_fd(fd, src[sent..src.len])
+        if w.err != 0 {
+            fail w.err
+        }
+        if w.val == 0 {
+            fail ERR_IO
+        }
+        sent += w.val
+    }
+}
+
+func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
+    let hdr = wire.CrpcFrameHdr.{
+        magic: wire.CRPC_MAGIC,
+        version: wire.CRPC_VERSION,
+        frame_type: frame_type,
+        flags: 0u16,
+        payload_len: payload.len as u32,
+        seq: seq,
+    }
+    wire.EncodeCrpcHdr(&hdr, g_hdr_buf[..])?
+    writeExactFd(1, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    if payload.len > 0 {
+        writeExactFd(1, payload)?
+    }
+}
+
+func sendEmptyFrame(frame_type: u8, seq: u32) -> !void uses /fs:rw {
+    let hdr = wire.CrpcFrameHdr.{
+        magic: wire.CRPC_MAGIC,
+        version: wire.CRPC_VERSION,
+        frame_type: frame_type,
+        flags: 0u16,
+        payload_len: 0u32,
+        seq: seq,
+    }
+    wire.EncodeCrpcHdr(&hdr, g_hdr_buf[..])?
+    writeExactFd(1, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+}
+
+func sendExitFrame(seq: u32, exit_code: i32, term_signal: i32, duration_ns: u64) -> !void uses /fs:rw {
+    g_exit.exit_code = exit_code
+    g_exit.term_signal = term_signal
+    g_exit.duration_ns = duration_ns
+    g_exit.peak_memory_bytes = 0u64
+    wire.EncodeCrpcExit(&g_exit, g_exit_buf[..])?
+    sendFrame(wire.CRPC_EXEC_EXIT, seq, g_exit_buf[0..wire.CRPC_EXIT_SIZE])?
+}
+
+func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
+    let argc = g_req.argc as usize
+    let envc = g_req.envc as usize
+    guard argc > 0 && argc <= wire.CRPC_MAX_ARGS && envc <= wire.CRPC_MAX_ENVS else {
+        sendExitFrame(seq, 127, 0, 0u64)?
+        return
+    }
+    for i in 0..argc {
+        g_argv[i] = crpcReqStr(&g_req, g_req.argv_off[i])
+    }
+    for i in 0..envc {
+        g_envp[i] = crpcReqStr(&g_req, g_req.envp_off[i])
+    }
+    let cwd = crpcReqStr(&g_req, g_req.dir_off)
+    guard g_argv[0].len > 0 else {
+        sendExitFrame(seq, 127, 0, 0u64)?
+        return
+    }
+
+    let t0 = clock.mono_ns()
+    var child_stdin_w: i32 = -1
+    var child_stdout_r: i32 = -1
+    let sp = proc.start_pipes(g_argv[0], g_argv[1..argc], g_envp[0..envc], cwd, &mut child_stdin_w, &mut child_stdout_r)
+    if sp.err != 0 {
+        let dur = clock.mono_ns() - t0
+        sendExitFrame(seq, 127, 0, dur)?
+        return
+    }
+    if child_stdin_w >= 0 {
+        fs.close(child_stdin_w)
+    }
+
+    let pid = sp.val
+    var exit_code: i32 = 0
+    var exited = false
+    var chunk_seq = seq
+    var timed_out = false
+
+    while !exited {
+        if child_stdout_r >= 0 {
+            let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
+            if rd.err == 0 && rd.val > 0 {
+                sendFrame(wire.CRPC_STDOUT_CHUNK, chunk_seq, g_chunk_buf[0..rd.val])?
+                chunk_seq += 1u32
+            } else if rd.err == 0 && rd.val == 0 {
+                fs.close(child_stdout_r)
+                child_stdout_r = -1
+            }
+        }
+
+        if g_req.timeout_ms > 0 && !timed_out {
+            let elapsed_ms = (clock.mono_ns() - t0) / 1000000u64
+            if elapsed_ms >= (g_req.timeout_ms as u64) {
+                let _ = proc.kill(pid, 9)
+                timed_out = true
+            }
+        }
+
+        let wr = proc.wait_nb(pid, &mut exit_code)
+        if wr.err == 0 && wr.val {
+            exited = true
+        } else if wr.err != 0 {
+            exit_code = 125
+            exited = true
+        } else if child_stdout_r < 0 {
+            clock.sleep_ms(1)
+        }
+    }
+
+    // Drain any trailing bytes left in the stdout pipe after child exit.
+    if child_stdout_r >= 0 {
+        while true {
+            let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
+            if rd.err != 0 || rd.val == 0 {
+                break
+            }
+            sendFrame(wire.CRPC_STDOUT_CHUNK, chunk_seq, g_chunk_buf[0..rd.val])?
+            chunk_seq += 1u32
+        }
+        fs.close(child_stdout_r)
+    }
+
+    let duration_ns = clock.mono_ns() - t0
+    var term_sig: i32 = 0
+    if timed_out {
+        term_sig = 9
+        exit_code = 137
+    } else if exit_code > 128 && exit_code < 160 {
+        term_sig = exit_code - 128
+    }
+    sendExitFrame(seq, exit_code, term_sig, duration_ns)?
+}
+
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec {
+    if os.argc() >= 2 && os.argv(1) == "--check" {
+        println("CELLS_GUEST_INIT_OK")
+        return 0
+    }
+
+    // Push-ready handshake on startup.
+    let hr = sendEmptyFrame(wire.CRPC_HELLO_READY, 0u32)
+    if hr.err != 0 {
+        eprintln("cells-guest-init: failed sending CRPC_HELLO_READY (errno {})", hr.err)
+        return 1
+    }
+
+    var once = false
+    for i in 1..os.argc() {
+        if os.argv(i) == "--once" {
+            once = true
+        }
+    }
+
+    while true {
+        let nr = readExactFd(0, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+        if nr.err != 0 {
+            eprintln("cells-guest-init: header read failed (errno {})", nr.err)
+            return 1
+        }
+        if nr.val == 0 {
+            return 0
+        }
+
+        let dh = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+        if dh.err != 0 {
+            eprintln("cells-guest-init: invalid CELLRPC1 header (errno {})", dh.err)
+            return 1
+        }
+        let hdr = dh.val
+        if hdr.frame_type != wire.CRPC_EXEC_REQ {
+            eprintln("cells-guest-init: unexpected frame type {}", hdr.frame_type)
+            return 1
+        }
+        let plen = hdr.payload_len as usize
+        if plen < CRPC_REQ_HDR_LEN || plen > CRPC_REQ_MAX {
+            eprintln("cells-guest-init: invalid payload len {}", plen)
+            return 1
+        }
+
+        let pr = readExactFd(0, g_req_buf[0..plen])
+        if pr.err != 0 || pr.val != plen {
+            eprintln("cells-guest-init: payload read failed (errno {})", pr.err)
+            return 1
+        }
+
+        let dr = decodeCrpcReq(g_req_buf[0..plen], &mut g_req)
+        if dr.err != 0 {
+            eprintln("cells-guest-init: invalid CRPC_EXEC_REQ (errno {})", dr.err)
+            let _ = sendExitFrame(hdr.seq, 125, 0, 0u64)
+            if once { return 1 }
+            continue
+        }
+
+        let sr = serveExecReq(hdr.seq)
+        if sr.err != 0 {
+            eprintln("cells-guest-init: exec RPC failed (errno {})", sr.err)
+            return 1
+        }
+        if once {
+            return 0
+        }
+    }
+    return 0
+}

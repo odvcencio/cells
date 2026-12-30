@@ -1,0 +1,524 @@
+// cap9p.vfs — zero-allocation bounded fid table and strict root-jailed path
+// resolver for serving a read-only base root and optional read-write workspace
+// root over 9P2000.L.
+pkg cap9p
+
+import (
+    std.path as spath
+    std.plan9 as p9
+)
+
+const (
+    MAX_FIDS: usize = 64
+    MAX_PATH: usize = 512
+    MAX_REL: usize = 256
+    MAX_SEG: usize = 255
+    MAX_SYMLINK_DEPTH: usize = 16
+    MAX_IO_BUF: usize = 8192
+
+    MODE_TYPE_MASK: usize = 0o170000
+    MODE_DIR: usize = 0o040000
+    MODE_REG: usize = 0o100000
+    MODE_LNK: usize = 0o120000
+    MODE_LNK_FULL: usize = 0o120777
+
+    // Linux errno values for 9P2000.L Rlerror responses.
+    ERRNO_ENOENT: u32 = 2
+    ERRNO_EIO: u32 = 5
+    ERRNO_EBADF: u32 = 9
+    ERRNO_EACCES: u32 = 13
+    ERRNO_EEXIST: u32 = 17
+    ERRNO_ENOTDIR: u32 = 20
+    ERRNO_EISDIR: u32 = 21
+    ERRNO_EINVAL: u32 = 22
+    ERRNO_EROFS: u32 = 30
+    ERRNO_ENOSYS: u32 = 38
+    ERRNO_ELOOP: u32 = 40
+    ERRNO_ENOSPC: u32 = 28
+
+    BYTE_NUL: u8 = 0
+    BYTE_DOT: u8 = 46
+    BYTE_SLASH: u8 = 47
+    BYTE_BACKSLASH: u8 = 92
+)
+
+// Vfs holds the bounded 64-slot fid table and root directory configuration.
+// Pass by reference (&mut Vfs) to keep fiber stacks small.
+struct Vfs {
+    base_root: [512]u8,
+    base_len: usize,
+    work_root: [512]u8,
+    work_len: usize,
+    msize: u32,
+    fids: p9.FidTable,
+    fid_rw: [64]bool,
+}
+
+func copyRoot(src: str, mut dst: []mut u8) -> !usize {
+    let raw = src.bytes()
+    guard raw.len > 0 && raw.len <= dst.len else {
+        fail ERRNO_EINVAL as i32
+    }
+    for i in 0..raw.len {
+        guard raw[i] != BYTE_NUL else {
+            fail ERRNO_EINVAL as i32
+        }
+    }
+    var norm: [512]u8
+    let clean = spath.Normalize(raw, norm)
+    if clean.err != 0 {
+        fail ERRNO_EINVAL as i32
+    }
+    let c = clean.val
+    guard c.len > 0 && c.len <= dst.len else {
+        fail ERRNO_EINVAL as i32
+    }
+    var end = c.len
+    while end > 1 && c[end - 1] == BYTE_SLASH {
+        end -= 1
+    }
+    for i in 0..end {
+        dst[i] = c[i]
+    }
+    return end
+}
+
+// Init configures base_root (read-only) and optional work_root (read-write).
+// Pass work_root = "" to serve only the read-only base root.
+func Init(v: &mut Vfs, base_root: str, work_root: str) -> !void {
+    let blen = copyRoot(base_root, v.base_root)?
+    v.base_len = blen
+    if work_root.len > 0 {
+        let wlen = copyRoot(work_root, v.work_root)?
+        v.work_len = wlen
+    } else {
+        v.work_len = 0
+    }
+    v.msize = p9.P9_DEFAULT_MSIZE
+    p9.FidInit(&mut v.fids)
+    for i in 0..MAX_FIDS {
+        v.fid_rw[i] = false
+    }
+}
+
+func Reset(v: &mut Vfs) {
+    p9.FidInit(&mut v.fids)
+    for i in 0..MAX_FIDS {
+        v.fid_rw[i] = false
+    }
+}
+
+func RootForSlot(v: &Vfs, slot: usize) -> str {
+    if slot < MAX_FIDS && v.fid_rw[slot] && v.work_len > 0 {
+        return v.work_root[0..v.work_len].as_str()
+    }
+    return v.base_root[0..v.base_len].as_str()
+}
+
+func IsSlotWritable(v: &Vfs, slot: usize) -> bool {
+    return slot < MAX_FIDS && v.fid_rw[slot] && v.work_len > 0
+}
+
+// ValidateSegment rejects empty names, ".", "..", NUL, '/', '\', and names > 255 bytes.
+func ValidateSegment(seg: []u8) -> bool {
+    if seg.len == 0 || seg.len > MAX_SEG {
+        return false
+    }
+    if seg.len == 1 && seg[0] == BYTE_DOT {
+        return false
+    }
+    if seg.len == 2 && seg[0] == BYTE_DOT && seg[1] == BYTE_DOT {
+        return false
+    }
+    for i in 0..seg.len {
+        let b = seg[i]
+        if b == BYTE_NUL || b == BYTE_SLASH || b == BYTE_BACKSLASH {
+            return false
+        }
+    }
+    return true
+}
+
+// NormalizeRel canonicalizes a relative path under a VFS root.
+// Explicitly rejects NUL bytes, backslashes, leading '/' (absolute escape),
+// and any ".." segment.
+func NormalizeRel(raw: []u8, mut out: []mut u8) -> !usize {
+    if raw.len == 0 {
+        return 0
+    }
+    guard raw[0] != BYTE_SLASH else {
+        fail ERRNO_EINVAL as i32
+    }
+    var pos: usize = 0
+    var i: usize = 0
+    while i < raw.len {
+        let b = raw[i]
+        guard b != BYTE_NUL && b != BYTE_BACKSLASH else {
+            fail ERRNO_EINVAL as i32
+        }
+        if b == BYTE_SLASH {
+            i += 1
+            continue
+        }
+        let sstart = i
+        while i < raw.len && raw[i] != BYTE_SLASH {
+            let c = raw[i]
+            guard c != BYTE_NUL && c != BYTE_BACKSLASH else {
+                fail ERRNO_EINVAL as i32
+            }
+            i += 1
+        }
+        let seg = raw[sstart..i]
+        if seg.len == 1 && seg[0] == BYTE_DOT {
+            continue
+        }
+        if seg.len == 2 && seg[0] == BYTE_DOT && seg[1] == BYTE_DOT {
+            fail ERRNO_EINVAL as i32
+        }
+        guard seg.len <= MAX_SEG else {
+            fail ERRNO_EINVAL as i32
+        }
+        if pos > 0 {
+            guard pos < out.len else {
+                fail ERRNO_EINVAL as i32
+            }
+            out[pos] = BYTE_SLASH
+            pos += 1
+        }
+        guard seg.len <= out.len - pos else {
+            fail ERRNO_EINVAL as i32
+        }
+        for k in 0..seg.len {
+            out[pos + k] = seg[k]
+        }
+        pos += seg.len
+    }
+    return pos
+}
+
+func joinHost(root: []u8, rel: []u8, mut out: []mut u8) -> !usize {
+    guard root.len > 0 && root.len <= out.len else {
+        fail ERRNO_EINVAL as i32
+    }
+    for i in 0..root.len {
+        out[i] = root[i]
+    }
+    if rel.len == 0 {
+        return root.len
+    }
+    var pos = root.len
+    if out[pos - 1] != BYTE_SLASH {
+        guard pos < out.len else {
+            fail ERRNO_EINVAL as i32
+        }
+        out[pos] = BYTE_SLASH
+        pos += 1
+    }
+    guard rel.len <= out.len - pos else {
+        fail ERRNO_EINVAL as i32
+    }
+    for i in 0..rel.len {
+        out[pos + i] = rel[i]
+    }
+    return pos + rel.len
+}
+
+// isWithinRoot checks whether normalized abs path equals root or lies beneath root/.
+func isWithinRoot(root: []u8, candidate: []u8) -> bool {
+    if root.len == 0 {
+        return false
+    }
+    if root.len == 1 && root[0] == BYTE_SLASH {
+        return candidate.len > 0 && candidate[0] == BYTE_SLASH
+    }
+    if candidate.len < root.len {
+        return false
+    }
+    for i in 0..root.len {
+        if candidate[i] != root[i] {
+            return false
+        }
+    }
+    if candidate.len == root.len {
+        return true
+    }
+    return candidate[root.len] == BYTE_SLASH
+}
+
+// normalizeRelAllowDotDot collapses a candidate relative path containing ".."
+// segments, failing with EACCES if depth ever drops below 0 (escape above root).
+func normalizeRelAllowDotDot(base_rel: []u8, link: []u8, rest: []u8, mut out: []mut u8) -> !usize {
+    var seg_starts: [64]usize
+    var seg_lens: [64]usize
+    var seg_count: usize = 0
+    var combined: [MAX_PATH]u8
+    var clen: usize = 0
+    if base_rel.len > 0 {
+        guard base_rel.len <= combined.len else {
+            fail ERRNO_EINVAL as i32
+        }
+        for i in 0..base_rel.len {
+            combined[i] = base_rel[i]
+        }
+        clen = base_rel.len
+    }
+    if link.len > 0 {
+        if clen > 0 {
+            guard clen < combined.len else {
+                fail ERRNO_EINVAL as i32
+            }
+            combined[clen] = BYTE_SLASH
+            clen += 1
+        }
+        guard link.len <= combined.len - clen else {
+            fail ERRNO_EINVAL as i32
+        }
+        for i in 0..link.len {
+            combined[clen + i] = link[i]
+        }
+        clen += link.len
+    }
+    if rest.len > 0 {
+        if clen > 0 {
+            guard clen < combined.len else {
+                fail ERRNO_EINVAL as i32
+            }
+            combined[clen] = BYTE_SLASH
+            clen += 1
+        }
+        guard rest.len <= combined.len - clen else {
+            fail ERRNO_EINVAL as i32
+        }
+        for i in 0..rest.len {
+            combined[clen + i] = rest[i]
+        }
+        clen += rest.len
+    }
+    var i: usize = 0
+    while i < clen {
+        let b = combined[i]
+        guard b != BYTE_NUL && b != BYTE_BACKSLASH else {
+            fail ERRNO_EINVAL as i32
+        }
+        if b == BYTE_SLASH {
+            i += 1
+            continue
+        }
+        let sstart = i
+        while i < clen && combined[i] != BYTE_SLASH {
+            guard combined[i] != BYTE_NUL && combined[i] != BYTE_BACKSLASH else {
+                fail ERRNO_EINVAL as i32
+            }
+            i += 1
+        }
+        let slen = i - sstart
+        if slen == 1 && combined[sstart] == BYTE_DOT {
+            continue
+        }
+        if slen == 2 && combined[sstart] == BYTE_DOT && combined[sstart + 1] == BYTE_DOT {
+            guard seg_count > 0 else {
+                fail ERRNO_EACCES as i32
+            }
+            seg_count -= 1
+            continue
+        }
+        guard seg_count < 64 else {
+            fail ERRNO_EINVAL as i32
+        }
+        seg_starts[seg_count] = sstart
+        seg_lens[seg_count] = slen
+        seg_count += 1
+    }
+    var pos: usize = 0
+    for s in 0..seg_count {
+        if s > 0 {
+            guard pos < out.len else {
+                fail ERRNO_EINVAL as i32
+            }
+            out[pos] = BYTE_SLASH
+            pos += 1
+        }
+        let st = seg_starts[s]
+        let sl = seg_lens[s]
+        guard sl <= out.len - pos else {
+            fail ERRNO_EINVAL as i32
+        }
+        for k in 0..sl {
+            out[pos + k] = combined[st + k]
+        }
+        pos += sl
+    }
+    return pos
+}
+
+// LstatMode returns the entry's mode bits without following a symlink at path.
+func LstatMode(path: str) -> !usize uses /fs:ro {
+    var lbuf: [MAX_PATH]u8
+    let lr = fs.readlink(path, lbuf)
+    if lr.err == 0 {
+        return MODE_LNK_FULL
+    }
+    if lr.err != (ERRNO_EINVAL as i32) {
+        fail lr.err
+    }
+    return fs.mode(path)?
+}
+
+// ResolveHostPath maps a relative VFS path beneath root into an absolute host
+// path in out, rejecting '..', NUL, '\', absolute paths, symlink loops, and any
+// symlink whose target escapes root.
+func ResolveHostPath(root: str, rel: []u8, mut out: []mut u8) -> !usize uses /fs:ro {
+    var clean_root: [MAX_PATH]u8
+    let root_len = copyRoot(root, clean_root)?
+    let root_slice = clean_root[0..root_len]
+
+    var cur_rel: [MAX_REL]u8
+    var cur_len = NormalizeRel(rel, cur_rel)?
+    if cur_len == 0 {
+        return joinHost(root_slice, cur_rel[0..0], out)?
+    }
+
+    var hops: usize = 0
+    var host_buf: [MAX_PATH]u8
+    var link_buf: [MAX_PATH]u8
+    var norm_abs: [MAX_PATH]u8
+    var next_rel: [MAX_REL]u8
+    var prefix_len: usize = 0
+
+    var idx: usize = 0
+    while idx < cur_len {
+        while idx < cur_len && cur_rel[idx] == BYTE_SLASH {
+            idx += 1
+        }
+        if idx >= cur_len {
+            break
+        }
+        let seg_start = idx
+        while idx < cur_len && cur_rel[idx] != BYTE_SLASH {
+            idx += 1
+        }
+        let seg = cur_rel[seg_start..idx]
+        guard ValidateSegment(seg) else {
+            fail ERRNO_EINVAL as i32
+        }
+        let step_len = idx
+        let hlen = joinHost(root_slice, cur_rel[0..step_len], host_buf)?
+        let lr = fs.readlink(host_buf[0..hlen].as_str(), link_buf)
+        if lr.err == 0 {
+            guard lr.val < link_buf.len else {
+                fail ERRNO_EINVAL as i32
+            }
+            hops += 1
+            guard hops <= MAX_SYMLINK_DEPTH else {
+                fail ERRNO_ELOOP as i32
+            }
+            let target = link_buf[0..lr.val]
+            var rest_start = idx
+            if rest_start < cur_len && cur_rel[rest_start] == BYTE_SLASH {
+                rest_start += 1
+            }
+            let rest = cur_rel[rest_start..cur_len]
+            if target.len > 0 && target[0] == BYTE_SLASH {
+                let nres = spath.Normalize(target, norm_abs)
+                if nres.err != 0 {
+                    fail ERRNO_EACCES as i32
+                }
+                let nabs = nres.val
+                guard isWithinRoot(root_slice, nabs) else {
+                    fail ERRNO_EACCES as i32
+                }
+                var sub_start = root_len
+                if root_len == 1 && root_slice[0] == BYTE_SLASH {
+                    sub_start = 1
+                } else if sub_start < nabs.len && nabs[sub_start] == BYTE_SLASH {
+                    sub_start += 1
+                }
+                let sub = nabs[sub_start..nabs.len]
+                let nr = normalizeRelAllowDotDot(sub, b"", rest, next_rel)?
+                cur_len = nr
+                for k in 0..cur_len {
+                    cur_rel[k] = next_rel[k]
+                }
+                idx = 0
+                prefix_len = 0
+                continue
+            }
+            let base_part = cur_rel[0..prefix_len]
+            let nr = normalizeRelAllowDotDot(base_part, target, rest, next_rel)?
+            cur_len = nr
+            for k in 0..cur_len {
+                cur_rel[k] = next_rel[k]
+            }
+            idx = 0
+            prefix_len = 0
+            continue
+        }
+        if lr.err != (ERRNO_EINVAL as i32) && lr.err != (ERRNO_ENOENT as i32) {
+            fail lr.err
+        }
+        prefix_len = step_len
+    }
+    let final_len = joinHost(root_slice, cur_rel[0..cur_len], out)?
+    guard isWithinRoot(root_slice, out[0..final_len]) else {
+        fail ERRNO_EACCES as i32
+    }
+    return final_len
+}
+
+func MakeQid(rel: []u8, is_dir: bool) -> p9.P9Qid {
+    var h: u64 = 14695981039346656037u64
+    for i in 0..rel.len {
+        h ^= rel[i] as u64
+        h *= 1099511628211u64
+    }
+    if h == 0u64 {
+        h = 1u64
+    }
+    var qt: u8 = p9.P9_QTFILE
+    if is_dir {
+        qt = p9.P9_QTDIR
+    }
+    return p9.P9Qid.{ qtype: qt, version: 0u32, path: h }
+}
+
+func JoinRel(base: []u8, seg: []u8, mut out: []mut u8) -> !usize {
+    guard ValidateSegment(seg) else {
+        fail ERRNO_EINVAL as i32
+    }
+    var pos: usize = 0
+    if base.len > 0 {
+        guard base.len + 1 + seg.len <= out.len else {
+            fail ERRNO_EINVAL as i32
+        }
+        for i in 0..base.len {
+            out[i] = base[i]
+        }
+        pos = base.len
+        out[pos] = BYTE_SLASH
+        pos += 1
+    } else {
+        guard seg.len <= out.len else {
+            fail ERRNO_EINVAL as i32
+        }
+    }
+    for i in 0..seg.len {
+        out[pos + i] = seg[i]
+    }
+    return pos + seg.len
+}
+
+test "NormalizeRel rejects traversal, absolute, NUL, and backslash" {
+    var out: [256]u8
+    let n = NormalizeRel(b"a//./b/c", out)?
+    assert(out[0..n].as_str() == "a/b/c")
+    assert(NormalizeRel(b"", out)? == 0)
+    assert(NormalizeRel(b"../escape", out).err == (ERRNO_EINVAL as i32))
+    assert(NormalizeRel(b"a/../b", out).err == (ERRNO_EINVAL as i32))
+    assert(NormalizeRel(b"/etc/passwd", out).err == (ERRNO_EINVAL as i32))
+    assert(NormalizeRel(b"a\\b", out).err == (ERRNO_EINVAL as i32))
+    assert(NormalizeRel(b"a\x00b", out).err == (ERRNO_EINVAL as i32))
+    assert(!ValidateSegment(b".."))
+    assert(!ValidateSegment(b"."))
+    assert(!ValidateSegment(b"a/b"))
+    assert(ValidateSegment(b"file.txt"))
+}

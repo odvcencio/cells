@@ -1,0 +1,395 @@
+// workspace.diff — deterministic sorted diff between base and upper workspace
+// directories handling added, modified, and deleted files, symlinks, mode
+// changes, and ignoring .git (.cells, .eusocia).
+pkg workspace
+
+import (
+    std.crypto
+    std.fs as sfs
+)
+
+const (
+    CHANGE_ADD: u8 = 0
+    CHANGE_MOD: u8 = 1
+    CHANGE_DEL: u8 = 2
+)
+
+struct Change {
+    kind: u8,
+    mode: u32,
+    is_symlink: bool,
+    path: [256]u8,
+    path_len: usize,
+    target: [256]u8,
+    target_len: usize,
+    sha256: [32]u8,
+}
+
+func symlinkSha256(target: []u8, mut out32: []mut u8) {
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"symlink\x00")
+    crypto.Sha256Update(&mut st, target)
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    for i in 0..32 {
+        out32[i] = dig.bytes[i]
+    }
+}
+
+func eqHash32(a: []u8, b: []u8) -> bool {
+    var diff: u8 = 0u8
+    for i in 0..32 {
+        diff |= a[i] ^ b[i]
+    }
+    return diff == 0u8
+}
+
+func setChangePath(ch: &mut Change, rel: []u8) -> !void {
+    guard rel.len > 0 && rel.len <= 256 else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..rel.len {
+        ch.path[i] = rel[i]
+    }
+    ch.path_len = rel.len
+}
+
+func setChangeTarget(ch: &mut Change, target: []u8) -> !void {
+    guard target.len <= 256 else {
+        fail ERR_NAMETOOLONG
+    }
+    for i in 0..target.len {
+        ch.target[i] = target[i]
+    }
+    ch.target_len = target.len
+}
+
+func clearChange(ch: &mut Change) {
+    ch.kind = 0u8
+    ch.mode = 0u32
+    ch.is_symlink = false
+    ch.path_len = 0
+    ch.target_len = 0
+    for i in 0..32 {
+        ch.sha256[i] = 0u8
+    }
+}
+
+func cmpChange(a: &Change, b: &Change) -> i32 {
+    let c = cmpBytes(a.path[0..a.path_len], b.path[0..b.path_len])
+    if c != 0 {
+        return c
+    }
+    if a.kind < b.kind {
+        return -1
+    }
+    if a.kind > b.kind {
+        return 1
+    }
+    return 0
+}
+
+func sortChanges(mut out: []mut Change, count: usize) {
+    for i in 1..count {
+        let key = out[i]
+        var j = i
+        while j > 0 && cmpChange(&out[j - 1], &key) > 0 {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+}
+
+func pushChange(mut out: []mut Change, count: &mut usize, ch: &Change) -> !void {
+    guard *count < out.len else {
+        fail ERR_NOSPC
+    }
+    out[*count] = *ch
+    *count += 1
+}
+
+// Pass 1: inspect upper_dir against base_dir for additions, modifications,
+// mode changes, symlink changes, and character-device whiteout deletions.
+func scanUpper(baseRoot: []u8, upperRoot: []u8, mut out: []mut Change, count: &mut usize) -> !void uses /fs:ro {
+    var cur: [MAX_PATH]u8
+    var relBuf: [MAX_REL]u8
+    var basePath: [MAX_PATH]u8
+    var linkBuf: [MAX_PATH]u8
+    var baseLink: [MAX_PATH]u8
+    var list: [MAX_LIST_BUF]u8
+    var skip: [17]usize
+    for i in 0..17 {
+        skip[i] = 0
+    }
+    for i in 0..upperRoot.len {
+        cur[i] = upperRoot[i]
+    }
+    let rootEnd = upperRoot.len
+    var end = rootEnd
+    var relEnd: usize = 0
+    var depth: usize = 0
+
+    while true {
+        let n = fs.list(cur[0..end].as_str(), list)?
+        var it: sfs.DirIter
+        sfs.DirStart(&mut it, list[0..n])
+        var idx: usize = 0
+        var descended = false
+        while true {
+            let next = sfs.DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+            if idx < skip[depth] {
+                idx += 1
+                continue
+            }
+            let childRelEnd = appendSeg(relBuf, relEnd, entry.name)?
+            let childRel = relBuf[0..childRelEnd]
+            if shouldIgnoreRel(childRel) {
+                idx += 1
+                continue
+            }
+            let childPathEnd = appendSeg(cur, end, entry.name)?
+            let childPath = cur[0..childPathEnd].as_str()
+            let bpEnd = joinPath(baseRoot, childRel, basePath)?
+            let bpStr = basePath[0..bpEnd].as_str()
+
+            var ch = Change.{  }
+            clearChange(&mut ch)
+
+            let ulr = fs.readlink(childPath, linkBuf)
+            if ulr.err == 0 {
+                let utarget = linkBuf[0..ulr.val]
+                setChangePath(&mut ch, childRel)?
+                setChangeTarget(&mut ch, utarget)?
+                ch.is_symlink = true
+                ch.mode = 0o777u32
+                symlinkSha256(utarget, ch.sha256)
+
+                let blr = fs.readlink(bpStr, baseLink)
+                if blr.err == 0 {
+                    var bhash: [32]u8
+                    symlinkSha256(baseLink[0..blr.val], bhash)
+                    if !eqHash32(ch.sha256, bhash) {
+                        ch.kind = CHANGE_MOD
+                        pushChange(out, count, &ch)?
+                    }
+                } else {
+                    let bmode = lstatMode(bpStr)
+                    if bmode.err == ERR_NOENT || bmode.err == ERR_NOTDIR {
+                        ch.kind = CHANGE_ADD
+                    } else {
+                        ch.kind = CHANGE_MOD
+                    }
+                    pushChange(out, count, &ch)?
+                }
+                idx += 1
+                continue
+            }
+
+            let um = lstatMode(childPath)?
+            let utype = um & MODE_TYPE_MASK
+            let uperm = (um & MODE_PERM_MASK) as u32
+
+            // Overlayfs whiteout marker (character device).
+            if utype == MODE_CHR {
+                ch.kind = CHANGE_DEL
+                setChangePath(&mut ch, childRel)?
+                pushChange(out, count, &ch)?
+                idx += 1
+                continue
+            }
+            if utype == MODE_DIR {
+                guard depth < MAX_DEPTH else {
+                    fail ERR_ELOOP
+                }
+                skip[depth] = idx + 1
+                depth += 1
+                skip[depth] = 0
+                end = childPathEnd
+                relEnd = childRelEnd
+                descended = true
+                break
+            }
+            if utype != MODE_REG {
+                idx += 1
+                continue
+            }
+
+            setChangePath(&mut ch, childRel)?
+            ch.mode = uperm
+            ch.is_symlink = false
+            sha256FileBytes(childPath, ch.sha256)?
+
+            let blr = fs.readlink(bpStr, baseLink)
+            if blr.err == 0 {
+                ch.kind = CHANGE_MOD
+                pushChange(out, count, &ch)?
+                idx += 1
+                continue
+            }
+            let bmr = lstatMode(bpStr)
+            if bmr.err == ERR_NOENT || bmr.err == ERR_NOTDIR {
+                ch.kind = CHANGE_ADD
+                pushChange(out, count, &ch)?
+            } else if bmr.err == 0 {
+                let btype = bmr.val & MODE_TYPE_MASK
+                let bperm = (bmr.val & MODE_PERM_MASK) as u32
+                if btype != MODE_REG {
+                    ch.kind = CHANGE_MOD
+                    pushChange(out, count, &ch)?
+                } else {
+                    var bhash: [32]u8
+                    sha256FileBytes(bpStr, bhash)?
+                    if !eqHash32(ch.sha256, bhash) || bperm != uperm {
+                        ch.kind = CHANGE_MOD
+                        pushChange(out, count, &ch)?
+                    }
+                }
+            } else {
+                fail bmr.err
+            }
+            idx += 1
+        }
+        if descended {
+            continue
+        }
+        if depth == 0 {
+            return
+        }
+        end = popSeg(cur, rootEnd, end)
+        relEnd = popSeg(relBuf, 0, relEnd)
+        depth -= 1
+    }
+}
+
+// Pass 2: inspect base_dir for regular files or symlinks missing in upper_dir.
+func scanBaseDeletes(baseRoot: []u8, upperRoot: []u8, mut out: []mut Change, count: &mut usize) -> !void uses /fs:ro {
+    var cur: [MAX_PATH]u8
+    var relBuf: [MAX_REL]u8
+    var upperPath: [MAX_PATH]u8
+    var linkBuf: [MAX_PATH]u8
+    var list: [MAX_LIST_BUF]u8
+    var skip: [17]usize
+    for i in 0..17 {
+        skip[i] = 0
+    }
+    for i in 0..baseRoot.len {
+        cur[i] = baseRoot[i]
+    }
+    let rootEnd = baseRoot.len
+    var end = rootEnd
+    var relEnd: usize = 0
+    var depth: usize = 0
+
+    while true {
+        let n = fs.list(cur[0..end].as_str(), list)?
+        var it: sfs.DirIter
+        sfs.DirStart(&mut it, list[0..n])
+        var idx: usize = 0
+        var descended = false
+        while true {
+            let next = sfs.DirNext(&mut it)
+            guard next != none else {
+                break
+            }
+            let entry = next ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+            if idx < skip[depth] {
+                idx += 1
+                continue
+            }
+            let childRelEnd = appendSeg(relBuf, relEnd, entry.name)?
+            let childRel = relBuf[0..childRelEnd]
+            if shouldIgnoreRel(childRel) {
+                idx += 1
+                continue
+            }
+            let childPathEnd = appendSeg(cur, end, entry.name)?
+            let childPath = cur[0..childPathEnd].as_str()
+            let upEnd = joinPath(upperRoot, childRel, upperPath)?
+            let upStr = upperPath[0..upEnd].as_str()
+
+            let isBaseLink = isSymlinkPath(childPath)
+            if !isBaseLink {
+                let bmr = lstatMode(childPath)?
+                if (bmr & MODE_TYPE_MASK) == MODE_DIR {
+                    guard depth < MAX_DEPTH else {
+                        fail ERR_ELOOP
+                    }
+                    skip[depth] = idx + 1
+                    depth += 1
+                    skip[depth] = 0
+                    end = childPathEnd
+                    relEnd = childRelEnd
+                    descended = true
+                    break
+                }
+            }
+
+            let ulr = fs.readlink(upStr, linkBuf)
+            let umr = lstatMode(upStr)
+            if ulr.err != 0 && (umr.err == ERR_NOENT || umr.err == ERR_NOTDIR) {
+                var ch = Change.{  }
+                clearChange(&mut ch)
+                ch.kind = CHANGE_DEL
+                setChangePath(&mut ch, childRel)?
+                ch.is_symlink = isBaseLink
+                if isBaseLink {
+                    let blr = fs.readlink(childPath, linkBuf)
+                    if blr.err == 0 {
+                        setChangeTarget(&mut ch, linkBuf[0..blr.val])?
+                        symlinkSha256(linkBuf[0..blr.val], ch.sha256)
+                    }
+                } else {
+                    let bmr = lstatMode(childPath)?
+                    ch.mode = (bmr & MODE_PERM_MASK) as u32
+                    if (bmr & MODE_TYPE_MASK) == MODE_REG {
+                        sha256FileBytes(childPath, ch.sha256)?
+                    }
+                }
+                pushChange(out, count, &ch)?
+            }
+            idx += 1
+        }
+        if descended {
+            continue
+        }
+        if depth == 0 {
+            return
+        }
+        end = popSeg(cur, rootEnd, end)
+        relEnd = popSeg(relBuf, 0, relEnd)
+        depth -= 1
+    }
+}
+
+// DiffDirs computes a deterministic sorted diff between base_dir and upper_dir.
+// Handles added, modified, and deleted regular files, symlinks, and mode
+// changes while ignoring .git (.cells, .eusocia).
+func DiffDirs(base_dir: str, upper_dir: str, mut out: []mut Change) -> !usize uses /fs:ro {
+    var baseBuf: [MAX_PATH]u8
+    var upperBuf: [MAX_PATH]u8
+    let baseLen = copyTrimmedPath(base_dir, baseBuf)?
+    let upperLen = copyTrimmedPath(upper_dir, upperBuf)?
+    let baseSlice = baseBuf[0..baseLen]
+    let upperSlice = upperBuf[0..upperLen]
+
+    let baseMode = lstatMode(baseSlice.as_str())
+    let upperMode = lstatMode(upperSlice.as_str())
+    let baseExists = baseMode.err == 0 && (baseMode.val & MODE_TYPE_MASK) == MODE_DIR
+    let upperExists = upperMode.err == 0 && (upperMode.val & MODE_TYPE_MASK) == MODE_DIR
+
+    var count: usize = 0
+    if upperExists {
+        scanUpper(baseSlice, upperSlice, out, &mut count)?
+    }
+    if baseExists {
+        scanBaseDeletes(baseSlice, upperSlice, out, &mut count)?
+    }
+    sortChanges(out, count)
+    return count
+}

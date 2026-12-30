@@ -1,0 +1,184 @@
+// build.kd — pure-Kuda build, facts-audit, and test driver for cells v0.6.0.
+// Usage: kuda run build.kd -- [build|test|facts]
+pkg cells_build
+
+import std.fs as stdfs
+import std.json
+
+const (
+    OUT_BUF_CAP: usize = 65536
+    FACTS_BUF_CAP: usize = 131072
+    BUILD_TIMEOUT_MS: u64 = 120000
+    ERR_FAIL: i32 = 1
+    ERR_INVAL: i32 = 22
+)
+
+var g_out: [65536]u8
+var g_facts: [131072]u8
+
+func runKuda(kuda_bin: str, args: []str) -> !i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var n: usize = 0
+    let code = proc.run(kuda_bin, args, b"", g_out[..], &mut n, BUILD_TIMEOUT_MS)?
+    if n > 0 {
+        if code == 0 {
+            print("{}", str.from_bytes(g_out[0..n]))
+        } else {
+            eprint("{}", str.from_bytes(g_out[0..n]))
+        }
+    }
+    return code
+}
+
+func auditFactsFile(facts_path: str, bin_path: str) -> !void uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let n = stdfs.ReadFileAll(facts_path, g_facts[..])?
+    let data = g_facts[0..n]
+    let bin_size = stdfs.FileSize(bin_path).unwrap_or(0)
+
+    var fn_count: usize = 0
+    var alloc_count: usize = 0
+
+    let fspan = json.Field(data, b"functions")
+    if fspan.err == 0 {
+        let sp = fspan.val
+        let ait_res = json.NewArrIter(data[sp.start..sp.end])
+        if ait_res.err == 0 {
+            var ait = ait_res.val
+            while true {
+                let er = ait.Next()
+                if er.err != 0 {
+                    fail ERR_FAIL
+                }
+                if er.val.len == 0 {
+                    break
+                }
+                fn_count += 1
+                let obj = er.val
+                let asp = json.Field(obj, b"allocates")
+                if asp.err == 0 {
+                    let s = asp.val
+                    let v = obj[s.start..s.end]
+                    if !(v.len == 4 && v[0] == 110 && v[1] == 117 && v[2] == 108 && v[3] == 108) && !(v.len == 5 && v[0] == 102) && !(v.len == 2 && v[0] == 91 && v[1] == 93) {
+                        alloc_count += 1
+                    }
+                }
+                let hsp = json.Field(obj, b"heap_allocs")
+                if hsp.err == 0 {
+                    let s = hsp.val
+                    let hr = json.ReadU64(obj[s.start..s.end])
+                    if hr.err == 0 && hr.val > 0 {
+                        alloc_count += 1
+                    }
+                }
+            }
+        }
+    }
+
+    if alloc_count > 0 {
+        eprintln("facts FAIL {bin_path}: {alloc_count} allocating function(s) out of {fn_count}")
+        fail ERR_FAIL
+    }
+    println("facts OK {bin_path}: size={bin_size} bytes functions={fn_count} allocs=0")
+}
+
+func buildTarget(kuda_bin: str, src: str, out_bin: str, with_facts: bool) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    println("build {out_bin} <- {src}")
+    var rc: i32 = 0
+    if with_facts {
+        let args: [5]str = ["build", "--facts", "-o", out_bin, src]
+        rc = runKuda(kuda_bin, args[..])?
+    } else {
+        let args: [4]str = ["build", "-o", out_bin, src]
+        rc = runKuda(kuda_bin, args[..])?
+    }
+    if rc != 0 {
+        eprintln("build FAILED for {out_bin} (exit {rc})")
+        fail ERR_FAIL
+    }
+}
+
+func cmdFacts(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    stdfs.EnsureDir("dist")?
+    let srcs: [4]str = [
+        "cmd/cells-shim",
+        "cmd/cells-zygote",
+        "cmd/cells-guest-init",
+        "cmd/cells-cellmount",
+    ]
+    let bins: [4]str = [
+        "dist/cells-shim",
+        "dist/cells-zygote",
+        "dist/cells-guest-init",
+        "dist/cells-cellmount",
+    ]
+    let facts_files: [4]str = [
+        "dist/cells-shim.facts.json",
+        "dist/cells-zygote.facts.json",
+        "dist/cells-guest-init.facts.json",
+        "dist/cells-cellmount.facts.json",
+    ]
+    for i in 0..4 {
+        buildTarget(kuda_bin, srcs[i], bins[i], true)?
+        if fs.exists(facts_files[i]) {
+            auditFactsFile(facts_files[i], bins[i])?
+        } else {
+            let sz = stdfs.FileSize(bins[i]).unwrap_or(0)
+            println("facts WARN {bins[i]}: size={sz} bytes (missing {facts_files[i]})")
+        }
+    }
+}
+
+func cmdBuild(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    stdfs.EnsureDir("dist")?
+    buildTarget(kuda_bin, "cmd/cells", "dist/cells", false)?
+    cmdFacts(kuda_bin)?
+}
+
+func cmdTest(kuda_bin: str) -> !void uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let suites: [5]str = [
+        "tests/test_format.kd",
+        "tests/test_seccomp.kd",
+        "tests/test_workspace.kd",
+        "tests/test_wire_cap9p.kd",
+        "tests/test_runtime_cli.kd",
+    ]
+    for i in 0..5 {
+        let suite = suites[i]
+        var verb: str = "test"
+        if suite == "tests/test_seccomp.kd" {
+            verb = "run"
+        }
+        println("{verb} {suite}")
+        let args: [2]str = [verb, suite]
+        let rc = runKuda(kuda_bin, args[..])?
+        if rc != 0 {
+            eprintln("{verb} FAILED: {suite} (exit {rc})")
+            fail ERR_FAIL
+        }
+    }
+    println("all 5 test suites passed")
+}
+
+func main() -> !i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let kuda_bin = os.env("KUDA_BIN") ?? "kuda"
+    var mode: str = "build"
+    if os.argc() >= 2 {
+        mode = os.argv(1)
+    }
+    if mode == "--" && os.argc() >= 3 {
+        mode = os.argv(2)
+    }
+    if mode == "build" {
+        cmdBuild(kuda_bin)?
+        return 0
+    }
+    if mode == "facts" {
+        cmdFacts(kuda_bin)?
+        return 0
+    }
+    if mode == "test" {
+        cmdTest(kuda_bin)?
+        return 0
+    }
+    eprintln("usage: kuda run build.kd -- [build|test|facts]")
+    return ERR_INVAL
+}

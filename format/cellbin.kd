@@ -1,0 +1,694 @@
+// pkg format — zero-allocation CELLBIN\x01 sealed artifact header, profiles,
+// BaseABIHash, and MerkleRoot metadata helpers.
+//
+// Wire layout matches v0.5.0 Go format/format.go encodeHeader/decodeHeader and
+// cap9p/c23/cellbin_vfs.h byte-for-byte (152-byte LE header inside a 4096-byte page):
+//   [0..8)     magic            "CELLBIN\x01"
+//   [8..12)    version          u32le (1)
+//   [12..16)   flags            u32le
+//   [16..24)   alignment        u64le
+//   [24..32)   manifest_offset  u64le
+//   [32..40)   manifest_length  u64le
+//   [40..48)   entry_toc_offset u64le
+//   [48..56)   entry_toc_size   u64le
+//   [56..64)   entry_count      u64le
+//   [64..72)   payload_offset   u64le
+//   [72..80)   payload_length   u64le
+//   [80..88)   unpacked_bytes   u64le
+//   [88..120)  merkle_root      [32]u8
+//   [120..152) base_abi_hash    [32]u8
+pkg format
+
+import std.crypto
+import std.text
+
+const (
+    MAGIC_LEN: usize = 8
+    FORMAT_VERSION: u32 = 1
+    HEADER_SIZE: usize = 4096
+    HEADER_RAW_SIZE: usize = 152
+    HUGEPAGE_SIZE: u64 = 2097152
+
+    MAX_MANIFEST_BYTES: u64 = 67108864
+    MAX_TOC_BYTES: u64 = 67108864
+    MAX_ENTRY_BYTES: u64 = 536870912
+    MAX_ENTRY_COUNT: u64 = 100000
+
+    FLAG_GZIP: u32 = 1
+    FLAG_CELLPACK_DELTA: u32 = 2
+    FLAG_HUGEPAGE_ALIGNED: u32 = 4
+
+    ENTRY_DIR: u8 = 0
+    ENTRY_FILE: u8 = 1
+    ENTRY_SYMLINK: u8 = 2
+    ENTRY_WHITEOUT: u8 = 3
+
+    // Linux errno-aligned error codes.
+    ERR_PERM: i32 = 1
+    ERR_NOENT: i32 = 2
+    ERR_IO: i32 = 5
+    ERR_EXIST: i32 = 17
+    ERR_NOTDIR: i32 = 20
+    ERR_ISDIR: i32 = 21
+    ERR_INVAL: i32 = 22
+    ERR_FBIG: i32 = 27
+    ERR_NOSPC: i32 = 28
+    ERR_RANGE: i32 = 34
+    ERR_NAMETOOLONG: i32 = 36
+    ERR_PROTO: i32 = 71
+    ERR_BADMSG: i32 = 74
+    ERR_OVERFLOW: i32 = 75
+)
+
+struct HardwareProfile {
+    name: str,
+    max_ram_bytes: i64,
+    max_disk_bytes: i64,
+    max_cpu_millis: i64,
+    max_pids: i64,
+}
+
+struct CellHeader {
+    version: u32,
+    flags: u32,
+    alignment: u64,
+    manifest_offset: u64,
+    manifest_length: u64,
+    entry_toc_offset: u64,
+    entry_toc_size: u64,
+    entry_count: u64,
+    payload_offset: u64,
+    payload_length: u64,
+    unpacked_bytes: u64,
+    merkle_root: [32]u8,
+    base_abi_hash: [32]u8,
+}
+
+struct EntryMeta {
+    kind: u8,
+    mode: u32,
+    raw_len: u64,
+    path: str,
+    target: str,
+    sha256: str,
+}
+
+// MagicBytes returns the canonical 8-byte CELLBIN\x01 magic sequence.
+func MagicBytes() -> []u8 {
+    return b"CELLBIN\x01"
+}
+
+// BytesEqual compares two byte slices for exact equality.
+func BytesEqual(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func bytesLess(a: []u8, b: []u8) -> bool {
+    let n = min(a.len, b.len)
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    return a.len < b.len
+}
+
+func putU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+func putU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+    dst[off + 4] = ((v >> 32) & 0xff) as u8
+    dst[off + 5] = ((v >> 40) & 0xff) as u8
+    dst[off + 6] = ((v >> 48) & 0xff) as u8
+    dst[off + 7] = ((v >> 56) & 0xff) as u8
+}
+
+func getU32LE(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) | ((src[off + 1] as u32) << 8) | ((src[off + 2] as u32) << 16) | ((src[off + 3] as u32) << 24)
+}
+
+func getU64LE(src: []u8, off: usize) -> u64 {
+    return (src[off] as u64) | ((src[off + 1] as u64) << 8) | ((src[off + 2] as u64) << 16) | ((src[off + 3] as u64) << 24) | ((src[off + 4] as u64) << 32) | ((src[off + 5] as u64) << 40) | ((src[off + 6] as u64) << 48) | ((src[off + 7] as u64) << 56)
+}
+
+func asciiLower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+func eqLowerAscii(raw: []u8, want_lower: []u8) -> bool {
+    if raw.len != want_lower.len {
+        return false
+    }
+    for i in 0..raw.len {
+        if asciiLower(raw[i]) != want_lower[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// BuiltinProfile returns the named fail-closed hardware budget envelope
+// ("edge", "dev"/"laptop"/empty, "ci"/"workstation").
+func BuiltinProfile(name: str) -> !HardwareProfile {
+    let trimmed = text.TrimAscii(name.bytes())
+    if trimmed.len == 0 || eqLowerAscii(trimmed, b"dev") || eqLowerAscii(trimmed, b"laptop") {
+        return HardwareProfile.{
+            name: "dev",
+            max_ram_bytes: 2147483648,
+            max_disk_bytes: 2147483648,
+            max_cpu_millis: 8000,
+            max_pids: 1024,
+        }
+    }
+    if eqLowerAscii(trimmed, b"edge") {
+        return HardwareProfile.{
+            name: "edge",
+            max_ram_bytes: 536870912,
+            max_disk_bytes: 536870912,
+            max_cpu_millis: 2000,
+            max_pids: 256,
+        }
+    }
+    if eqLowerAscii(trimmed, b"ci") || eqLowerAscii(trimmed, b"workstation") {
+        return HardwareProfile.{
+            name: "ci",
+            max_ram_bytes: 17179869184,
+            max_disk_bytes: 21474836480,
+            max_cpu_millis: 16000,
+            max_pids: 4096,
+        }
+    }
+    fail ERR_INVAL
+}
+
+// AlignUp rounds n up to a multiple of align with overflow checking.
+func AlignUp(n: u64, align: u64) -> !u64 {
+    if align <= 1 {
+        return n
+    }
+    let rem = n % align
+    if rem == 0 {
+        return n
+    }
+    let add = align - rem
+    guard n <= 18446744073709551615 - add else {
+        fail ERR_OVERFLOW
+    }
+    return n + add
+}
+
+func appendSlice(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    guard src.len <= dst.len - pos else {
+        fail ERR_NOSPC
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+// ComputeBaseABIHash computes SHA-256("<goos>/<goarch>:<abi>") matching v0.5.0 Go.
+// Defaults: goos="linux", goarch="amd64", abi="linux-musl-static/v1" on linux else "<goos>-<goarch>/v1".
+func ComputeBaseABIHash(goos: str, goarch: str, abi: str, mut out: []mut u8) -> !void {
+    guard out.len >= 32 else {
+        fail ERR_NOSPC
+    }
+    var os_bytes = goos.bytes()
+    if os_bytes.len == 0 {
+        os_bytes = b"linux"
+    }
+    var arch_bytes = goarch.bytes()
+    if arch_bytes.len == 0 {
+        arch_bytes = b"amd64"
+    }
+    var abi_bytes = abi.bytes()
+
+    var buf: [256]u8
+    var pos: usize = 0
+    pos = appendSlice(buf[..], pos, os_bytes)?
+    pos = appendSlice(buf[..], pos, b"/")?
+    pos = appendSlice(buf[..], pos, arch_bytes)?
+    pos = appendSlice(buf[..], pos, b":")?
+    if abi_bytes.len > 0 {
+        pos = appendSlice(buf[..], pos, abi_bytes)?
+    } else if BytesEqual(os_bytes, b"linux") {
+        pos = appendSlice(buf[..], pos, b"linux-musl-static/v1")?
+    } else {
+        pos = appendSlice(buf[..], pos, os_bytes)?
+        pos = appendSlice(buf[..], pos, b"-")?
+        pos = appendSlice(buf[..], pos, arch_bytes)?
+        pos = appendSlice(buf[..], pos, b"/v1")?
+    }
+
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Oneshot(buf[0..pos], &mut digest)
+    for i in 0..32 {
+        out[i] = digest.bytes[i]
+    }
+}
+
+// EncodeHeader serializes h into a zero-padded 4096-byte page matching v0.5.0 wire layout.
+func EncodeHeader(h: &CellHeader, mut out: []mut u8) -> !void {
+    guard out.len >= HEADER_SIZE else {
+        fail ERR_NOSPC
+    }
+    for i in 0..HEADER_SIZE {
+        out[i] = 0
+    }
+    let magic = MagicBytes()
+    for i in 0..MAGIC_LEN {
+        out[i] = magic[i]
+    }
+    putU32LE(out, 8, h.version)
+    putU32LE(out, 12, h.flags)
+    putU64LE(out, 16, h.alignment)
+    putU64LE(out, 24, h.manifest_offset)
+    putU64LE(out, 32, h.manifest_length)
+    putU64LE(out, 40, h.entry_toc_offset)
+    putU64LE(out, 48, h.entry_toc_size)
+    putU64LE(out, 56, h.entry_count)
+    putU64LE(out, 64, h.payload_offset)
+    putU64LE(out, 72, h.payload_length)
+    putU64LE(out, 80, h.unpacked_bytes)
+    for i in 0..32 {
+        out[88 + i] = h.merkle_root[i]
+        out[120 + i] = h.base_abi_hash[i]
+    }
+}
+
+// DecodeHeader parses and validates a 152-byte CELLBIN\x01 header (at least 152 bytes).
+func DecodeHeader(page: []u8) -> !CellHeader {
+    guard page.len >= HEADER_RAW_SIZE else {
+        fail ERR_BADMSG
+    }
+    guard BytesEqual(page[0..MAGIC_LEN], MagicBytes()) else {
+        fail ERR_BADMSG
+    }
+    let version = getU32LE(page, 8)
+    guard version == FORMAT_VERSION else {
+        fail ERR_PROTO
+    }
+    let flags = getU32LE(page, 12)
+    let alignment = getU64LE(page, 16)
+    let manifest_offset = getU64LE(page, 24)
+    let manifest_length = getU64LE(page, 32)
+    let entry_toc_offset = getU64LE(page, 40)
+    let entry_toc_size = getU64LE(page, 48)
+    let entry_count = getU64LE(page, 56)
+    let payload_offset = getU64LE(page, 64)
+    let payload_length = getU64LE(page, 72)
+    let unpacked_bytes = getU64LE(page, 80)
+
+    let max_u64: u64 = 18446744073709551615
+    guard manifest_length <= MAX_MANIFEST_BYTES else {
+        fail ERR_FBIG
+    }
+    guard entry_toc_size <= MAX_TOC_BYTES else {
+        fail ERR_FBIG
+    }
+    guard entry_count <= MAX_ENTRY_COUNT else {
+        fail ERR_FBIG
+    }
+    guard manifest_offset <= max_u64 - manifest_length else {
+        fail ERR_OVERFLOW
+    }
+    guard entry_toc_offset <= max_u64 - entry_toc_size else {
+        fail ERR_OVERFLOW
+    }
+    guard payload_offset <= max_u64 - payload_length else {
+        fail ERR_OVERFLOW
+    }
+
+    var h: CellHeader
+    h.version = version
+    h.flags = flags
+    h.alignment = alignment
+    h.manifest_offset = manifest_offset
+    h.manifest_length = manifest_length
+    h.entry_toc_offset = entry_toc_offset
+    h.entry_toc_size = entry_toc_size
+    h.entry_count = entry_count
+    h.payload_offset = payload_offset
+    h.payload_length = payload_length
+    h.unpacked_bytes = unpacked_bytes
+    for i in 0..32 {
+        h.merkle_root[i] = page[88 + i]
+        h.base_abi_hash[i] = page[120 + i]
+    }
+    return h
+}
+
+func EntryKindName(kind: u8) -> str {
+    return match kind {
+        ENTRY_DIR => "dir",
+        ENTRY_FILE => "file",
+        ENTRY_SYMLINK => "symlink",
+        ENTRY_WHITEOUT => "whiteout",
+        _ => "unknown",
+    }
+}
+
+func ParseEntryKind(name: []u8) -> !u8 {
+    if BytesEqual(name, b"dir") {
+        return ENTRY_DIR
+    }
+    if BytesEqual(name, b"file") {
+        return ENTRY_FILE
+    }
+    if BytesEqual(name, b"symlink") {
+        return ENTRY_SYMLINK
+    }
+    if BytesEqual(name, b"whiteout") {
+        return ENTRY_WHITEOUT
+    }
+    fail ERR_BADMSG
+}
+
+func FormatOctalU32(v: u32, mut out: []mut u8) -> usize {
+    if v == 0 {
+        out[0] = 48
+        return 1
+    }
+    var tmp: [16]u8
+    var n: usize = 0
+    var x = v
+    while x > 0 {
+        tmp[n] = (48 + (x & 7)) as u8
+        n += 1
+        x >>= 3
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i]
+    }
+    return n
+}
+
+func MerkleInit(st: &mut crypto.Sha256State) {
+    crypto.Sha256Init(st)
+}
+
+// MerkleAddEntry feeds one entry metadata record into the SHA-256 Merkle hasher:
+//   "<kind>|<path>|<octal_mode>|<raw_len>|<sha256>|<target>\n"
+// Matches v0.5.0 Go format/format.go byte-for-byte.
+func MerkleAddEntry(
+    st: &mut crypto.Sha256State,
+    kind: u8,
+    path: []u8,
+    mode: u32,
+    raw_len: u64,
+    sha256_prefixed: []u8,
+    target: []u8,
+) {
+    var oct_buf: [16]u8
+    var dec_buf: [24]u8
+    let sep = b"|"
+    let oct_len = FormatOctalU32(mode, oct_buf[..])
+    let dec_slice = text.FormatU64(raw_len, dec_buf[..]).unwrap_or(b"0")
+
+    crypto.Sha256Update(st, EntryKindName(kind).bytes())
+    crypto.Sha256Update(st, sep)
+    crypto.Sha256Update(st, path)
+    crypto.Sha256Update(st, sep)
+    crypto.Sha256Update(st, oct_buf[0..oct_len])
+    crypto.Sha256Update(st, sep)
+    crypto.Sha256Update(st, dec_slice)
+    crypto.Sha256Update(st, sep)
+    crypto.Sha256Update(st, sha256_prefixed)
+    crypto.Sha256Update(st, sep)
+    crypto.Sha256Update(st, target)
+    crypto.Sha256Update(st, b"\n")
+}
+
+func MerkleFinish(st: &mut crypto.Sha256State, mut out: []mut u8) -> !void {
+    guard out.len >= 32 else {
+        fail ERR_NOSPC
+    }
+    var digest: crypto.Sha256Digest
+    crypto.Sha256Final(st, &mut digest)
+    for i in 0..32 {
+        out[i] = digest.bytes[i]
+    }
+}
+
+// ComputeMerkleRoot computes the deterministic SHA-256 Merkle root over entries
+// (sorted by path/kind) matching v0.5.0 Go format.go.
+func ComputeMerkleRoot(entries: []EntryMeta, mut out: []mut u8) -> !void {
+    guard out.len >= 32 else {
+        fail ERR_NOSPC
+    }
+    guard entries.len <= 1024 else {
+        fail ERR_FBIG
+    }
+    var order: [1024]usize
+    for i in 0..entries.len {
+        order[i] = i
+    }
+    // Stable insertion sort by path (tie-break on kind).
+    for i in 1..entries.len {
+        let key = order[i]
+        var j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let lp = entries[key].path.bytes()
+            let pp = entries[prev].path.bytes()
+            let less = bytesLess(lp, pp) || (BytesEqual(lp, pp) && entries[key].kind < entries[prev].kind)
+            if !less {
+                break
+            }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    var st: crypto.Sha256State
+    MerkleInit(&mut st)
+    for i in 0..entries.len {
+        let idx = order[i]
+        MerkleAddEntry(
+            &mut st,
+            entries[idx].kind,
+            entries[idx].path.bytes(),
+            entries[idx].mode,
+            entries[idx].raw_len,
+            entries[idx].sha256.bytes(),
+            entries[idx].target.bytes(),
+        )
+    }
+    MerkleFinish(&mut st, out)?
+}
+
+// ComputeBaseContentHash computes a domain-separated SHA-256 hash representing
+// exact base layer content identity (distinct from BaseABIHash).
+func ComputeBaseContentHash(entries: []EntryMeta, mut out: []mut u8) -> !void {
+    guard out.len >= 32 else {
+        fail ERR_NOSPC
+    }
+    guard entries.len <= 1024 else {
+        fail ERR_FBIG
+    }
+    var order: [1024]usize
+    for i in 0..entries.len {
+        order[i] = i
+    }
+    for i in 1..entries.len {
+        let key = order[i]
+        var j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let lp = entries[key].path.bytes()
+            let pp = entries[prev].path.bytes()
+            let less = bytesLess(lp, pp) || (BytesEqual(lp, pp) && entries[key].kind < entries[prev].kind)
+            if !less {
+                break
+            }
+            order[j] = prev
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    var st: crypto.Sha256State
+    MerkleInit(&mut st)
+    crypto.Sha256Update(&mut st, b"cells-base-content/v1\n")
+    for i in 0..entries.len {
+        let idx = order[i]
+        MerkleAddEntry(
+            &mut st,
+            entries[idx].kind,
+            entries[idx].path.bytes(),
+            entries[idx].mode,
+            entries[idx].raw_len,
+            entries[idx].sha256.bytes(),
+            entries[idx].target.bytes(),
+        )
+    }
+    MerkleFinish(&mut st, out)?
+}
+
+// IsSafeRelPath rejects empty paths, ".", leading "/", NUL bytes, and any ".." segment.
+func IsSafeRelPath(p: []u8) -> bool {
+    if p.len == 0 {
+        return false
+    }
+    if p[0] == 47 {
+        return false
+    }
+    if p.len == 1 && p[0] == 46 {
+        return false
+    }
+    var start: usize = 0
+    for i in 0..p.len {
+        let b = p[i]
+        if b == 0 {
+            return false
+        }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && p[start] == 46 && p[start + 1] == 46 {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    let last_len = p.len - start
+    if last_len == 2 && p[start] == 46 && p[start + 1] == 46 {
+        return false
+    }
+    return true
+}
+
+// SymlinkEscapesRoot reports whether a symlink at entry_path pointing to target
+// escapes the artifact root directory (rejects absolute targets and parent "..").
+func SymlinkEscapesRoot(entry_path: []u8, target: []u8) -> bool {
+    if target.len == 0 {
+        return true
+    }
+    if target[0] == 47 {
+        return true
+    }
+    for i in 0..target.len {
+        if target[i] == 0 {
+            return true
+        }
+    }
+    // Depth of directory containing entry_path.
+    var depth: i32 = 0
+    var seg_start: usize = 0
+    for i in 0..entry_path.len {
+        if entry_path[i] == 47 {
+            let sl = i - seg_start
+            if sl == 0 || (sl == 1 && entry_path[seg_start] == 46) {
+                // ignore empty or "."
+            } else if sl == 2 && entry_path[seg_start] == 46 && entry_path[seg_start + 1] == 46 {
+                depth -= 1
+                if depth < 0 {
+                    return true
+                }
+            } else {
+                depth += 1
+            }
+            seg_start = i + 1
+        }
+    }
+    // Walk target segments relative to entry directory depth.
+    var tstart: usize = 0
+    for i in 0..target.len + 1 {
+        let at_end = i == target.len
+        if at_end || target[i] == 47 {
+            let sl = i - tstart
+            if sl == 0 || (sl == 1 && target[tstart] == 46) {
+                // no depth change
+            } else if sl == 2 && target[tstart] == 46 && target[tstart + 1] == 46 {
+                depth -= 1
+                if depth < 0 {
+                    return true
+                }
+            } else {
+                depth += 1
+            }
+            tstart = i + 1
+        }
+    }
+    return false
+}
+
+// CleanRelPath normalizes a relative path into dst (stripping leading "./" and
+// redundant slashes) and rejects absolute or escaping paths.
+func CleanRelPath(src: []u8, mut dst: []mut u8) -> !usize {
+    var seg_starts: [64]usize
+    var seg_lens: [64]usize
+    var seg_count: usize = 0
+    var i: usize = 0
+    if src.len == 0 || src[0] == 47 {
+        fail ERR_INVAL
+    }
+    while i <= src.len {
+        var j = i
+        while j < src.len && src[j] != 47 {
+            if src[j] == 0 {
+                fail ERR_INVAL
+            }
+            j += 1
+        }
+        let sl = j - i
+        if sl == 0 || (sl == 1 && src[i] == 46) {
+            // skip
+        } else if sl == 2 && src[i] == 46 && src[i + 1] == 46 {
+            if seg_count == 0 {
+                fail ERR_INVAL
+            }
+            seg_count -= 1
+        } else {
+            guard seg_count < 64 else {
+                fail ERR_NAMETOOLONG
+            }
+            seg_starts[seg_count] = i
+            seg_lens[seg_count] = sl
+            seg_count += 1
+        }
+        i = j + 1
+    }
+    guard seg_count > 0 else {
+        fail ERR_INVAL
+    }
+    var pos: usize = 0
+    for s in 0..seg_count {
+        if s > 0 {
+            guard pos < dst.len else {
+                fail ERR_NOSPC
+            }
+            dst[pos] = 47
+            pos += 1
+        }
+        let st = seg_starts[s]
+        let sl = seg_lens[s]
+        guard sl <= dst.len - pos else {
+            fail ERR_NOSPC
+        }
+        for k in 0..sl {
+            dst[pos + k] = src[st + k]
+        }
+        pos += sl
+    }
+    return pos
+}

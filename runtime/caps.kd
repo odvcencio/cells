@@ -1,0 +1,204 @@
+// pkg runtime — honest host capability probing, JSON reporting, and
+// fail-closed isolation tier enforcement.
+pkg runtime
+
+import std.json
+
+func detectHostOS() -> str {
+    if os.darwin() {
+        return "darwin"
+    }
+    if os.windows() {
+        return "windows"
+    }
+    return "linux"
+}
+
+func detectArch() -> str {
+    if os.arm64() {
+        return "arm64"
+    }
+    return "amd64"
+}
+
+// DetectCapabilities probes the host OS honestly.
+// IMPORTANT: Presence of /dev/kvm alone NEVER raises max_tier to TIER_DEDICATED_VM
+// or sets multi_tenant_safe = true. Tier-2 hardware VM isolation is only claimed
+// when a verified live guest runner is actually enabled and proven ready.
+func DetectCapabilities() -> Capabilities uses /fs:ro, /proc:exec {
+    let host_os = detectHostOS()
+    let arch = detectArch()
+
+    var c = Capabilities.{
+        host_os: host_os,
+        execution_os: host_os,
+        execution_arch: arch,
+        private_workspace: false,
+        copy_on_write: false,
+        read_only_root: false,
+        process_isolation: false,
+        network_isolation: false,
+        seccomp: false,
+        landlock: false,
+        landlock_abi: 0,
+        memory_limit: false,
+        cpu_quota: false,
+        pid_limit: false,
+        guest_kernel: false,
+        dedicated_guest: false,
+        kvm: false,
+        overlayfs: false,
+        virtualization_framework: false,
+        wsl2: false,
+        backend: "host-cow",
+        max_tier: TIER_WORKSPACE,
+        trust_boundary: "workspace",
+        multi_tenant_safe: false,
+        hypervisor: "",
+        unavailable_reason: "",
+    }
+
+    if host_os == "darwin" {
+        let has_seatbelt = fs.exists("/usr/bin/sandbox-exec")
+        c.private_workspace = true
+        c.copy_on_write = true
+        c.network_isolation = has_seatbelt
+        c.virtualization_framework = os.arm64()
+        c.backend = "darwin-sandbox"
+        c.max_tier = TIER_WORKSPACE
+        c.trust_boundary = "workspace"
+        c.multi_tenant_safe = false
+        if os.arm64() {
+            c.unavailable_reason = "tier-2 darwin-vz experimental: verified guest runner helper (cells-vz-helper/vfkit) is not enabled"
+        } else {
+            c.unavailable_reason = "tier-2 darwin-vz unavailable: Apple Virtualization.framework requires arm64 and a verified guest runner"
+        }
+        return c
+    }
+
+    if host_os == "windows" {
+        c.private_workspace = true
+        c.copy_on_write = true
+        c.backend = "windows-job"
+        c.max_tier = TIER_WORKSPACE
+        c.trust_boundary = "workspace"
+        c.multi_tenant_safe = false
+        c.wsl2 = false
+        c.unavailable_reason = "tier-2 dedicated-vm unavailable on windows-job: verified live guest runner is not enabled"
+        return c
+    }
+
+    // Linux probing: namespaces, Landlock ABI, and honest /dev/kvm reporting.
+    let abi = proc.cell_landlock()
+    if abi > 0 {
+        c.landlock = true
+        c.landlock_abi = abi
+    }
+
+    let has_kvm = fs.exists("/dev/kvm")
+    c.kvm = has_kvm
+
+    let probe = proc.cell_probe(false)
+    let ns_ok = probe.err == 0 && probe.val == 0
+
+    c.private_workspace = true
+    c.copy_on_write = true
+    c.memory_limit = true
+    c.cpu_quota = true
+    c.pid_limit = true
+
+    if ns_ok {
+        c.read_only_root = true
+        c.process_isolation = true
+        c.network_isolation = true
+        c.seccomp = true
+        c.overlayfs = true
+        c.backend = "linux-ns"
+        c.max_tier = TIER_HARDENED
+        c.trust_boundary = "shared-kernel"
+        c.multi_tenant_safe = false
+    } else {
+        c.backend = "host-cow"
+        c.max_tier = TIER_WORKSPACE
+        c.trust_boundary = "workspace"
+        c.multi_tenant_safe = false
+    }
+
+    // Never promote /dev/kvm existence alone to Tier-2 or multi_tenant_safe.
+    if has_kvm {
+        c.unavailable_reason = "tier-2 linux-kvm experimental: /dev/kvm exists, but verified live guest runner is not enabled"
+    } else {
+        c.unavailable_reason = "tier-2 linux-kvm unavailable: /dev/kvm not found and verified live guest runner is not enabled"
+    }
+    return c
+}
+
+// CheckTierRequirement enforces fail-closed isolation tier guarantees.
+// Never silently downgrades: returns EOPNOTSUPP (95) for unverified Tier-2 requests
+// or EPERM (1) when the host max_tier is below min_tier.
+func CheckTierRequirement(c: &Capabilities, min_tier: u8) -> !void {
+    if !ValidTier(min_tier) {
+        fail ERR_INVAL
+    }
+    if min_tier == TIER_DEDICATED_VM {
+        if c.max_tier < TIER_DEDICATED_VM || !c.dedicated_guest || !c.multi_tenant_safe {
+            fail ERR_EOPNOTSUPP
+        }
+    }
+    if c.max_tier < min_tier {
+        fail ERR_PERM
+    }
+}
+
+func jsonKeyStr(w: &mut json.JsonBuf, mut out: []mut u8, key: []u8, val: str) {
+    json.Key(w, out, key)
+    json.StrVal(w, out, val.bytes())
+}
+
+func jsonKeyBool(w: &mut json.JsonBuf, mut out: []mut u8, key: []u8, val: bool) {
+    json.Key(w, out, key)
+    json.BoolVal(w, out, val)
+}
+
+func jsonKeyI64(w: &mut json.JsonBuf, mut out: []mut u8, key: []u8, val: i64) {
+    json.Key(w, out, key)
+    json.I64Val(w, out, val)
+}
+
+// CapabilitiesJSON encodes c as a JSON object into out and returns bytes written.
+// Returns 0 if out is too small to hold the complete JSON payload.
+func CapabilitiesJSON(c: &Capabilities, mut out: []mut u8) -> usize {
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    jsonKeyStr(&mut w, out, b"host_os", c.host_os)
+    jsonKeyStr(&mut w, out, b"execution_os", c.execution_os)
+    jsonKeyStr(&mut w, out, b"execution_arch", c.execution_arch)
+    jsonKeyBool(&mut w, out, b"private_workspace", c.private_workspace)
+    jsonKeyBool(&mut w, out, b"copy_on_write", c.copy_on_write)
+    jsonKeyBool(&mut w, out, b"read_only_root", c.read_only_root)
+    jsonKeyBool(&mut w, out, b"process_isolation", c.process_isolation)
+    jsonKeyBool(&mut w, out, b"network_isolation", c.network_isolation)
+    jsonKeyBool(&mut w, out, b"seccomp", c.seccomp)
+    jsonKeyBool(&mut w, out, b"landlock", c.landlock)
+    jsonKeyI64(&mut w, out, b"landlock_abi", c.landlock_abi as i64)
+    jsonKeyBool(&mut w, out, b"memory_limit", c.memory_limit)
+    jsonKeyBool(&mut w, out, b"cpu_quota", c.cpu_quota)
+    jsonKeyBool(&mut w, out, b"pid_limit", c.pid_limit)
+    jsonKeyBool(&mut w, out, b"guest_kernel", c.guest_kernel)
+    jsonKeyBool(&mut w, out, b"dedicated_guest", c.dedicated_guest)
+    jsonKeyBool(&mut w, out, b"kvm", c.kvm)
+    jsonKeyBool(&mut w, out, b"overlayfs", c.overlayfs)
+    jsonKeyBool(&mut w, out, b"virtualization_framework", c.virtualization_framework)
+    jsonKeyBool(&mut w, out, b"wsl2", c.wsl2)
+    jsonKeyStr(&mut w, out, b"backend", c.backend)
+    jsonKeyI64(&mut w, out, b"max_tier", c.max_tier as i64)
+    jsonKeyStr(&mut w, out, b"trust_boundary", c.trust_boundary)
+    jsonKeyBool(&mut w, out, b"multi_tenant_safe", c.multi_tenant_safe)
+    jsonKeyStr(&mut w, out, b"hypervisor", c.hypervisor)
+    jsonKeyStr(&mut w, out, b"unavailable_reason", c.unavailable_reason)
+    json.ObjEnd(&mut w, out)
+    return match json.JsonText(&w, out) {
+        Result.Ok(slice) => slice.len,
+        _ => 0,
+    }
+}
