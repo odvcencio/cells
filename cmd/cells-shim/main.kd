@@ -32,6 +32,7 @@ var g_resp_buf: [64]u8
 var g_req: wire.CellExecReq
 var g_resp: wire.CellExecResp
 var g_argv: [32]str
+var g_envp: [32]str
 
 func readExactFd(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
     var got: usize = 0
@@ -83,9 +84,13 @@ func allowPathRW(rules: i32, path: str, handled: usize) uses /proc:exec {
 // Returns (init_step, init_errno); (STEP_OK, 0) means ready to exec.
 func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
     let net_isolate = (req.flags & wire.CELL_FLAG_NETWORK_ISOLATE) != 0u32
-    let sr = proc.cell_spaces(net_isolate)
-    if sr.err != 0 {
-        return (wire.STEP_SETGROUPS, sr.err)
+    let skip_userns = (req.flags & wire.CELL_FLAG_SKIP_USERNS) != 0u32
+    if !skip_userns {
+        let allow_host_net = !net_isolate
+        let sr = proc.cell_spaces(allow_host_net)
+        if sr.err != 0 {
+            return (wire.STEP_SETGROUPS, sr.err)
+        }
     }
 
     let base_dir = wire.ReqStr(req, req.base_dir_off)
@@ -150,6 +155,8 @@ func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
         allowPathRO(rules, "/etc")
         allowPathRO(rules, "/proc")
         allowPathRO(rules, "/dev")
+        allowPathRW(rules, "/dev/null", handled)
+        allowPathRO(rules, g_argv[0])
         allowPathRW(rules, merged_dir, handled)
         allowPathRW(rules, wire.ReqStr(req, req.temp_dir_off), handled)
         let ro_count = if (req.extra_ro_count as usize) < 8 { req.extra_ro_count as usize } else { 8 }
@@ -230,6 +237,18 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
     if g_argv[0].len == 0 {
         return emitResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
     }
+    let envc = g_req.envc as usize
+    if envc > wire.CELL_MAX_ENVS {
+        return emitResp(g_req.req_id, 125, 0, wire.STEP_RESOLVE_BIN, ERR_INVAL, 0u64)
+    }
+    for i in 0..envc {
+        g_envp[i] = wire.ReqStr(&g_req, g_req.envp_off[i])
+    }
+    let cwd = wire.ReqStr(&g_req, g_req.merged_dir_off)
+    var out_path: str = ""
+    if (g_req.flags & wire.CELL_FLAG_STDOUT_FILE) != 0u32 {
+        out_path = wire.ReqStr(&g_req, g_req.workspace_rel_off)
+    }
 
     let t0 = clock.mono_ns()
     let fr = proc.fork()
@@ -245,17 +264,43 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             // Encode init failure step into exit code range [200..223] when no err-pipe is attached.
             return 200 + (step & 31)
         }
-        let er = proc.exec(g_argv[0], g_argv[1..argc])
-        eprintln("cells-shim: exec failed errno={}", er.err)
-        return 200 + (wire.STEP_EXECVE & 31)
+        var eff_out: str = "/dev/null"
+        if out_path.len > 0 { eff_out = out_path }
+        let sp = proc.start(g_argv[0], g_argv[1..argc], g_envp[0..envc], cwd, "/dev/null", eff_out, eff_out)
+        if sp.err != 0 || sp.val <= 0 {
+            eprintln("cells-shim: exec failed errno={}", sp.err)
+            return 200 + (wire.STEP_EXECVE & 31)
+        }
+        let gpid = sp.val
+        var gcode: i32 = 125
+        var gspin: usize = 0
+        while true {
+            let gw = proc.wait_nb(gpid, &mut gcode)
+            if gw.err != 0 {
+                return 200 + (wire.STEP_EXECVE & 31)
+            }
+            if gw.val {
+                return gcode
+            }
+            if gspin < 2000 {
+                gspin += 1
+            } else {
+                clock.sleep_ms(1)
+            }
+        }
     }
 
     let child_pid = fr.val
     var exit_code: i32 = 0
+    var spin: usize = 0
     while true {
         let wr = proc.try_wait(child_pid)
         if wr.err == ERR_AGAIN {
-            clock.sleep_ms(1)
+            if spin < 2000 {
+                spin += 1
+            } else {
+                clock.sleep_ms(1)
+            }
             continue
         }
         if wr.err != 0 {

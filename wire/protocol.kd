@@ -23,6 +23,8 @@ const (
     CELL_FLAG_LANDLOCK: u32 = 4
     CELL_FLAG_STDIO_DEVNULL: u32 = 8
     CELL_FLAG_SECCOMP: u32 = 16
+    CELL_FLAG_STDOUT_FILE: u32 = 32
+    CELL_FLAG_SKIP_USERNS: u32 = 64
     CELL_FLAG_CANCEL_REQ: u32 = 0x80000000u32
 
     // Child init step identifiers (fail-closed diagnostic pipe).
