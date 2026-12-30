@@ -1,4 +1,4 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.7.1 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.8.0 (pure-Kuda).
 pkg main
 
 import (
@@ -10,13 +10,13 @@ import (
 const (
     OUT_BUF_CAP: usize = 16384
     STDOUT_BUF_CAP: usize = 65536
-    MAX_CHANGES: usize = 256
+    MAX_CHANGES: usize = 1024
     MAX_ARGS: usize = 32
 )
 
 var g_out: [16384]u8
 var g_stdout: [65536]u8
-var g_changes: [256]workspace.Change
+var g_changes: [1024]workspace.Change
 
 func parseU64(text: str) -> ?u64 {
     guard text.len > 0 else { return none }
@@ -63,8 +63,10 @@ func printUsage() uses /io/stdout:wo {
           doctor [--json]
           backends [--json]
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
-              [--workspace <dir>] [--rootfs <dir>] [--memory <bytes>]
-              [--cpu <ms>] [--pids <n>] [--no-seccomp] -- <cmd> [args...]
+              [--workspace <dir>] [--rootfs <dir>] [--ro <path>] [--rw <path>]
+              [--env <K=V>] [--kuda] [--memory <bytes>] [--cpu <ms>]
+              [--pids <n>] [--timeout <ms>] [--no-seccomp] -- <cmd> [args...]
+          ws <create|list|branch|run|diff|apply|rm> ...
           pack [--name <n>] [--kind cell|cellpack] [--profile edge|dev|ci]
                [--compress] [--hugepage] <src-dir> <out.cell>
           verify [--base <base.cell>] <artifact.cell>
@@ -154,9 +156,17 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
     var min_tier = runtime.TIER_WORKSPACE
     var net_mode = runtime.NET_NONE
     var workspace_dir = "."
+    var workspace_explicit = false
     var rootfs_dir = ""
     var limits = runtime.DefaultLimits()
     var seccomp_enabled = true
+    var use_kuda = false
+    var extra_ro: [8]str
+    var extra_ro_n: usize = 0
+    var extra_rw: [8]str
+    var extra_rw_n: usize = 0
+    var envs: [16]str
+    var env_n: usize = 0
     var cmd_args: [32]str
     var cmd_argc: usize = 0
 
@@ -239,6 +249,7 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
                 return 2
             }
             workspace_dir = os.argv(i)
+            workspace_explicit = true
         } else if arg == "--rootfs" {
             i += 1
             guard i < argc else {
@@ -246,6 +257,44 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
                 return 2
             }
             rootfs_dir = os.argv(i)
+        } else if arg == "--ro" {
+            i += 1
+            guard i < argc && extra_ro_n < MAX_WS_EXTRA_PATHS else {
+                eprintln("cells run: invalid --ro")
+                return 2
+            }
+            extra_ro[extra_ro_n] = os.argv(i)
+            extra_ro_n += 1
+        } else if arg == "--rw" {
+            i += 1
+            guard i < argc && extra_rw_n < MAX_WS_EXTRA_PATHS else {
+                eprintln("cells run: invalid --rw")
+                return 2
+            }
+            extra_rw[extra_rw_n] = os.argv(i)
+            extra_rw_n += 1
+        } else if arg == "--env" {
+            i += 1
+            guard i < argc && env_n < MAX_WS_ENVS else {
+                eprintln("cells run: invalid --env")
+                return 2
+            }
+            envs[env_n] = os.argv(i)
+            env_n += 1
+        } else if arg == "--kuda" {
+            use_kuda = true
+        } else if arg == "--timeout" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --timeout requires a value")
+                return 2
+            }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --timeout value: {}", os.argv(i))
+                return 2
+            }
+            limits.timeout_ms = v.unwrap_or(runtime.DEFAULT_TIMEOUT_MS as u64) as i64
         } else if arg == "--memory" {
             i += 1
             guard i < argc else {
@@ -321,16 +370,31 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         return 125
     }
 
-    var empty_env: [0]str
+    var kbin_dir = ""
+    var kmod_dir = ""
+    if use_kuda {
+        let (kb_n, km_n) = detectHostKuda(g_ws_kbin_buf[..], g_ws_kmod_buf[..])
+        if kb_n > 0 { kbin_dir = g_ws_kbin_buf[0..kb_n].as_str() }
+        if km_n > 0 { kmod_dir = g_ws_kmod_buf[0..km_n].as_str() }
+    }
     let spec = runtime.RunSpec.{
         tier: runtime.EffectiveTier(tier, min_tier),
         min_tier: min_tier,
         net_mode: net_mode,
         workspace_dir: workspace_dir,
         rootfs_dir: rootfs_dir,
+        upper_dir: "",
+        work_dir: "",
+        merged_dir: "",
+        temp_dir: "",
+        extra_ro: extra_ro[0..extra_ro_n],
+        extra_rw: extra_rw[0..extra_rw_n],
+        kuda_toolchain_dir: kbin_dir,
+        kuda_mod_cache_dir: kmod_dir,
+        mount_workspace: workspace_explicit,
         bin: bin,
         args: cmd_args[0..cmd_argc],
-        env: empty_env[..],
+        env: envs[0..env_n],
         limits: limits,
         seccomp_enabled: seccomp_enabled,
     }
@@ -613,7 +677,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.7.1 (pure-Kuda)")
+        println("cells 0.8.0 (pure-Kuda)")
         return 0
     }
     if cmd == "doctor" {
@@ -624,6 +688,9 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
     }
     if cmd == "run" {
         return cmdRun(argc, 2)
+    }
+    if cmd == "ws" {
+        return cmdWs(argc, 2)
     }
     if cmd == "pack" {
         return cmdPack(argc, 2)

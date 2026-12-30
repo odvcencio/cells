@@ -5,14 +5,16 @@
 // and static busybox are all verified present on the host.
 pkg runtime
 
-import cells.wire
+import (
+    cells.wire
+    std.crypto
+    std.hex
+)
 
 const (
     VM_REQ_HDR_LEN: usize = 144
     VM_REQ_MAX: usize = 2192
     VM_DEFAULT_PATH: str = "/bin:/usr/bin"
-    VM_CACHE_DIR: str = "/tmp/cells-vm-cache"
-    VM_CACHE_INITRD: str = "/tmp/cells-vm-cache/initramfs.cpio"
 )
 
 var g_vm_hdr_buf: [16]u8
@@ -34,6 +36,14 @@ var g_vm_uaddr: [176]u8
 var g_vm_chardev: [256]u8
 var g_vm_condev: [256]u8
 var g_vm_vport: [128]u8
+var g_vm_mem_arg: [16]u8
+var g_vm_ws_abs: [512]u8
+var g_vm_tc_abs: [512]u8
+var g_vm_mod_abs: [512]u8
+var g_vm_vfs_ws: [640]u8
+var g_vm_vfs_tc: [640]u8
+var g_vm_vfs_mod: [640]u8
+var g_vm_cwd: [512]u8
 var g_vm_ino_seq: u32 = 1u32
 
 func vmCopy(mut dst: []mut u8, src: []u8) -> usize {
@@ -197,17 +207,22 @@ func BuildGuestInitramfs(init_bin: str, busybox_bin: str, out_path: str) -> !voi
     vmCpioAddDir(fd, "proc", 0o755u32)?
     vmCpioAddDir(fd, "sys", 0o755u32)?
     vmCpioAddDir(fd, "workspace", 0o755u32)?
+    vmCpioAddDir(fd, "toolchain", 0o755u32)?
+    vmCpioAddDir(fd, "kuda-cache", 0o755u32)?
 
     vmCpioAddFile(fd, "init", init_bin, 0o755u32)?
     vmCpioAddFile(fd, "bin/busybox", busybox_bin, 0o755u32)?
 
-    let applets: [20]str = [
+    let applets: [33]str = [
         "bin/sh", "bin/echo", "bin/cat", "bin/sleep", "bin/uname",
         "bin/id", "bin/ls", "bin/env", "bin/pwd", "bin/true",
         "bin/false", "bin/head", "bin/tail", "bin/wc", "bin/grep",
         "bin/mkdir", "bin/rm", "bin/cp", "bin/mv", "bin/printf",
+        "bin/ln", "bin/mount", "bin/chmod", "bin/touch", "bin/test",
+        "bin/[", "bin/dirname", "bin/basename", "bin/find", "bin/sed",
+        "bin/sort", "bin/tr", "bin/cut",
     ]
-    for i in 0..20 {
+    for i in 0..33 {
         vmCpioAddSymlink(fd, applets[i], "busybox")?
     }
     vmCpioAddSymlink(fd, "usr/bin/env", "/bin/busybox")?
@@ -353,6 +368,77 @@ func vmSockReadExact(fd: i32, mut dst: []mut u8, timeout_ms: u32) -> !void uses 
     }
 }
 
+func vmAbsPath(p: str, mut dst: []mut u8) -> !str uses /proc:exec {
+    if p.len == 0 { return "" }
+    let pb = p.bytes()
+    if pb[0] == 47u8 {
+        guard pb.len <= dst.len else { fail ERR_INVAL }
+        let n = vmCopy(dst, pb)
+        return str.from_bytes(dst[0..n])
+    }
+    let cwd = proc.cell_here(g_vm_cwd[..])
+    if cwd.len > 0 {
+        guard cwd.len + 1 + pb.len <= dst.len else { fail ERR_INVAL }
+        return vmJoin(cwd, p, dst)
+    }
+    guard pb.len <= dst.len else { fail ERR_INVAL }
+    let n = vmCopy(dst, pb)
+    return str.from_bytes(dst[0..n])
+}
+
+func vmCacheDir(mut dst: []mut u8) -> str uses /env:ro {
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 {
+        return vmJoin(xdg, "cells/vm", dst)
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        return vmJoin(home, ".cache/cells/vm", dst)
+    }
+    var nb: [24]u8
+    let nn = vmPutU64Dec(nb[..], os.pid() as u64)
+    var p = vmCopyStr(dst, "/tmp/cells-vm-cache-")
+    p += vmCopy(dst[p..dst.len], nb[0..nn])
+    return str.from_bytes(dst[0..p])
+}
+
+func vmHashFileInto(st: &mut crypto.Sha256State, path: str) -> !void uses /fs:ro {
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    var off: u64 = 0u64
+    while true {
+        let rn = fs.pread(fd, off, g_vm_cpio_copy[..])?
+        if rn == 0 { break }
+        crypto.Sha256Update(st, g_vm_cpio_copy[0..rn])
+        off += rn as u64
+    }
+}
+
+func vmComputeInitrdStamp(init_bin: str, bb_bin: str, mut hex_out: []mut u8) -> !usize uses /fs:ro {
+    var st = crypto.Sha256State.{  }
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"cells-initrd-v2\x00")
+    vmHashFileInto(&mut st, init_bin)?
+    crypto.Sha256Update(&mut st, b"\x00")
+    vmHashFileInto(&mut st, bb_bin)?
+    var dig = crypto.Sha256Digest.{  }
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hn = hex.Encode(dig.bytes, hex_out)
+    if hn.err != 0 { fail ERR_IO }
+    return hn.val
+}
+
+func vmValidVirtfsPath(p: str) -> bool {
+    let pb = p.bytes()
+    if pb.len == 0 { return false }
+    for i in 0..pb.len {
+        if pb[i] == 0u8 || pb[i] == 44u8 {
+            return false
+        }
+    }
+    return true
+}
+
 func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
     for i in 0..VM_REQ_MAX {
         out[i] = 0u8
@@ -365,7 +451,8 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
     vmPutU64LE(out, 0, timeout_ms as u64)
 
     var argc: usize = 0
-    let b0 = spec.bin.bytes()
+    let bin_eff = if spec.kuda_toolchain_dir.len > 0 && spec.bin == "kuda" { "/toolchain/kuda" } else { spec.bin }
+    let b0 = bin_eff.bytes()
     if b0.len > 0 && slen + b0.len + 1 <= wire.CRPC_STRTAB_CAP {
         let off = slen as u16
         for i in 0..b0.len { out[VM_REQ_HDR_LEN + slen + i] = b0[i] }
@@ -389,12 +476,20 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
 
     var envc: usize = 0
     var has_path = false
+    var has_home = false
+    var has_tmpdir = false
     for ei in 0..spec.env.len {
         if envc >= wire.CRPC_MAX_ENVS { break }
         let eb = spec.env[ei].bytes()
         if eb.len == 0 { continue }
         if eb.len >= 5 && eb[0] == 80u8 && eb[1] == 65u8 && eb[2] == 84u8 && eb[3] == 72u8 && eb[4] == 61u8 {
             has_path = true
+        }
+        if eb.len >= 5 && eb[0] == 72u8 && eb[1] == 79u8 && eb[2] == 77u8 && eb[3] == 69u8 && eb[4] == 61u8 {
+            has_home = true
+        }
+        if eb.len >= 7 && eb[0] == 84u8 && eb[1] == 77u8 && eb[2] == 80u8 && eb[3] == 68u8 && eb[4] == 73u8 && eb[5] == 82u8 && eb[6] == 61u8 {
+            has_tmpdir = true
         }
         if slen + eb.len + 1 > wire.CRPC_STRTAB_CAP { break }
         let off = slen as u16
@@ -405,7 +500,7 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
         envc += 1
     }
     if !has_path && envc < wire.CRPC_MAX_ENVS {
-        let pe = b"PATH=/bin:/usr/bin"
+        let pe = if spec.kuda_toolchain_dir.len > 0 { b"PATH=/toolchain:/bin:/usr/bin" } else { b"PATH=/bin:/usr/bin" }
         if slen + pe.len + 1 <= wire.CRPC_STRTAB_CAP {
             let off = slen as u16
             for i in 0..pe.len { out[VM_REQ_HDR_LEN + slen + i] = pe[i] }
@@ -415,10 +510,43 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
             envc += 1
         }
     }
+    if !has_home && envc < wire.CRPC_MAX_ENVS {
+        let he = b"HOME=/tmp/home"
+        if slen + he.len + 1 <= wire.CRPC_STRTAB_CAP {
+            let off = slen as u16
+            for i in 0..he.len { out[VM_REQ_HDR_LEN + slen + i] = he[i] }
+            out[VM_REQ_HDR_LEN + slen + he.len] = 0u8
+            slen += he.len + 1
+            vmPutU16LE(out, 80 + envc * 2, off)
+            envc += 1
+        }
+    }
+    if !has_tmpdir && envc < wire.CRPC_MAX_ENVS {
+        let te = b"TMPDIR=/tmp"
+        if slen + te.len + 1 <= wire.CRPC_STRTAB_CAP {
+            let off = slen as u16
+            for i in 0..te.len { out[VM_REQ_HDR_LEN + slen + i] = te[i] }
+            out[VM_REQ_HDR_LEN + slen + te.len] = 0u8
+            slen += te.len + 1
+            vmPutU16LE(out, 80 + envc * 2, off)
+            envc += 1
+        }
+    }
+
+    var dir_off: u16 = 0u16
+    if spec.mount_workspace {
+        let wb = b"/workspace"
+        if slen + wb.len + 1 <= wire.CRPC_STRTAB_CAP {
+            dir_off = slen as u16
+            for i in 0..wb.len { out[VM_REQ_HDR_LEN + slen + i] = wb[i] }
+            out[VM_REQ_HDR_LEN + slen + wb.len] = 0u8
+            slen += wb.len + 1
+        }
+    }
 
     vmPutU16LE(out, 8, argc as u16)
     vmPutU16LE(out, 10, envc as u16)
-    vmPutU16LE(out, 12, 0u16)
+    vmPutU16LE(out, 12, dir_off)
     vmPutU16LE(out, 14, slen as u16)
     return VM_REQ_HDR_LEN + slen
 }
@@ -441,17 +569,88 @@ func ExecKVMCell(
     let init_bin = str.from_bytes(g_vm_init_bin[0..init_n])
     let bb_bin = str.from_bytes(g_vm_bb_bin[0..bn])
 
-    let _ = fs.mkdir_all(VM_CACHE_DIR)
-    let min_sz = vmFileSize(init_bin) + vmFileSize(bb_bin)
-    if !fs.exists(VM_CACHE_INITRD) || vmFileSize(VM_CACHE_INITRD) < min_sz {
-        let tmp_initrd = "/tmp/cells-vm-cache/initramfs.cpio.tmp"
-        BuildGuestInitramfs(init_bin, bb_bin, tmp_initrd)?
-        let _ = fs.rename(tmp_initrd, VM_CACHE_INITRD)
-    }
+    var cache_dir_b: [512]u8
+    var initrd_b: [640]u8
+    var stamp_b: [640]u8
+    var tmp_initrd_b: [704]u8
+    let cache_dir = vmCacheDir(cache_dir_b[..])
+    fs.mkdir_all(cache_dir)?
+    let _ = fs.chmod(cache_dir, 0o700)
+    let initrd_path = vmJoin(cache_dir, "initramfs-v2.cpio", initrd_b[..])
+    let stamp_path = vmJoin(cache_dir, "initramfs-v2.stamp", stamp_b[..])
 
+    let init_sz = vmFileSize(init_bin)
+    let bb_sz = vmFileSize(bb_bin)
+    var want_stamp: [64]u8
+    let wst_p = vmComputeInitrdStamp(init_bin, bb_bin, want_stamp[..])?
+    var have_stamp: [64]u8
+    var have_n: usize = 0
+    if fs.exists(stamp_path) {
+        let sfd = fs.open_ro(stamp_path)
+        if sfd.err == 0 && sfd.val >= 0 {
+            have_n = fs.pread(sfd.val, 0u64, have_stamp[..]) ?? 0usize
+            fs.close(sfd.val)
+        }
+    }
+    var stamp_ok = have_n == wst_p
+    if stamp_ok {
+        for i in 0..wst_p {
+            if have_stamp[i] != want_stamp[i] { stamp_ok = false; break }
+        }
+    }
     let t0 = clock.mono_ns()
     var nb: [24]u8
     let nn = vmPutU64Dec(nb[..], t0)
+    if !fs.exists(initrd_path) || !stamp_ok || vmFileSize(initrd_path) < init_sz + bb_sz {
+        var pid_b: [24]u8
+        let pn = vmPutU64Dec(pid_b[..], os.pid() as u64)
+        var tp = vmCopyStr(tmp_initrd_b[..], initrd_path)
+        tp += vmCopyStr(tmp_initrd_b[tp..tmp_initrd_b.len], ".tmp.")
+        tp += vmCopy(tmp_initrd_b[tp..tmp_initrd_b.len], pid_b[0..pn])
+        tp += vmCopyStr(tmp_initrd_b[tp..tmp_initrd_b.len], ".")
+        tp += vmCopy(tmp_initrd_b[tp..tmp_initrd_b.len], nb[0..nn])
+        let tmp_initrd = str.from_bytes(tmp_initrd_b[0..tp])
+        let br = BuildGuestInitramfs(init_bin, bb_bin, tmp_initrd)
+        if br.err != 0 {
+            fs.unlink(tmp_initrd)
+            fail br.err
+        }
+        let rr = fs.rename(tmp_initrd, initrd_path)
+        if rr.err != 0 {
+            fs.unlink(tmp_initrd)
+            fail rr.err
+        }
+        fs.write_file(stamp_path, want_stamp[0..wst_p])?
+    }
+
+    var abs_ws = ""
+    if spec.mount_workspace && spec.workspace_dir.len > 0 {
+        abs_ws = vmAbsPath(spec.workspace_dir, g_vm_ws_abs[..])?
+        if !vmValidVirtfsPath(abs_ws) { fail ERR_INVAL }
+    }
+    var abs_tc = ""
+    if spec.kuda_toolchain_dir.len > 0 {
+        abs_tc = vmAbsPath(spec.kuda_toolchain_dir, g_vm_tc_abs[..])?
+        if !vmValidVirtfsPath(abs_tc) { fail ERR_INVAL }
+    }
+    var abs_mod = ""
+    if spec.kuda_mod_cache_dir.len > 0 {
+        abs_mod = vmAbsPath(spec.kuda_mod_cache_dir, g_vm_mod_abs[..])?
+        if !vmValidVirtfsPath(abs_mod) { fail ERR_INVAL }
+    }
+
+    var mem_mb: u64 = 128u64
+    if spec.limits.memory_bytes > 0 {
+        mem_mb = (spec.limits.memory_bytes as u64) / 1048576u64
+        if mem_mb < 128u64 { mem_mb = 128u64 }
+        if mem_mb > 2048u64 { mem_mb = 2048u64 }
+    } else if spec.kuda_toolchain_dir.len > 0 {
+        mem_mb = 2048u64
+    } else if spec.mount_workspace {
+        mem_mb = 512u64
+    }
+    let mem_n = vmPutU64Dec(g_vm_mem_arg[..], mem_mb)
+    let mem_arg = str.from_bytes(g_vm_mem_arg[0..mem_n])
     var sp = vmCopyStr(g_vm_sock_path[..], "/tmp/cells-vm-")
     sp += vmCopy(g_vm_sock_path[sp..g_vm_sock_path.len], nb[0..nn])
     sp += vmCopyStr(g_vm_sock_path[sp..g_vm_sock_path.len], ".sock")
@@ -486,7 +685,7 @@ func ExecKVMCell(
     qargs[ac] = "-M"; ac += 1
     qargs[ac] = "q35"; ac += 1
     qargs[ac] = "-m"; ac += 1
-    qargs[ac] = "128"; ac += 1
+    qargs[ac] = mem_arg; ac += 1
     qargs[ac] = "-smp"; ac += 1
     qargs[ac] = "1"; ac += 1
     qargs[ac] = "-nodefaults"; ac += 1
@@ -497,7 +696,7 @@ func ExecKVMCell(
     qargs[ac] = "-kernel"; ac += 1
     qargs[ac] = kernel_path; ac += 1
     qargs[ac] = "-initrd"; ac += 1
-    qargs[ac] = VM_CACHE_INITRD; ac += 1
+    qargs[ac] = initrd_path; ac += 1
     qargs[ac] = "-append"; ac += 1
     qargs[ac] = "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"; ac += 1
     qargs[ac] = "-chardev"; ac += 1
@@ -508,10 +707,31 @@ func ExecKVMCell(
     qargs[ac] = chardev_arg; ac += 1
     qargs[ac] = "-device"; ac += 1
     qargs[ac] = "virtio-serial-pci,id=virtio-serial0"; ac += 1
-    var qargs2: [32]str
+    var qargs2: [48]str
     for i in 0..ac { qargs2[i] = qargs[i] }
     qargs2[ac] = "-device"; ac += 1
     qargs2[ac] = vport_arg; ac += 1
+    if abs_ws.len > 0 {
+        var wp = vmCopyStr(g_vm_vfs_ws[..], "local,path=")
+        wp += vmCopyStr(g_vm_vfs_ws[wp..g_vm_vfs_ws.len], abs_ws)
+        wp += vmCopyStr(g_vm_vfs_ws[wp..g_vm_vfs_ws.len], ",mount_tag=workspace,security_model=none,id=ws0")
+        qargs2[ac] = "-virtfs"; ac += 1
+        qargs2[ac] = str.from_bytes(g_vm_vfs_ws[0..wp]); ac += 1
+    }
+    if abs_tc.len > 0 {
+        var tp = vmCopyStr(g_vm_vfs_tc[..], "local,path=")
+        tp += vmCopyStr(g_vm_vfs_tc[tp..g_vm_vfs_tc.len], abs_tc)
+        tp += vmCopyStr(g_vm_vfs_tc[tp..g_vm_vfs_tc.len], ",mount_tag=toolchain,security_model=none,readonly=on,id=tc0")
+        qargs2[ac] = "-virtfs"; ac += 1
+        qargs2[ac] = str.from_bytes(g_vm_vfs_tc[0..tp]); ac += 1
+    }
+    if abs_mod.len > 0 {
+        var mp = vmCopyStr(g_vm_vfs_mod[..], "local,path=")
+        mp += vmCopyStr(g_vm_vfs_mod[mp..g_vm_vfs_mod.len], abs_mod)
+        mp += vmCopyStr(g_vm_vfs_mod[mp..g_vm_vfs_mod.len], ",mount_tag=kudamod,security_model=none,readonly=on,id=km0")
+        qargs2[ac] = "-virtfs"; ac += 1
+        qargs2[ac] = str.from_bytes(g_vm_vfs_mod[0..mp]); ac += 1
+    }
     if spec.net_mode == NET_NONE {
         qargs2[ac] = "-nic"; ac += 1
         qargs2[ac] = "none"; ac += 1
@@ -588,7 +808,11 @@ func ExecKVMCell(
     // 3. Stream CRPC_STDOUT_CHUNK payloads until CRPC_EXEC_EXIT.
     var read_timeout: u32 = 30000u32
     if spec.limits.timeout_ms > 0 {
-        read_timeout = (spec.limits.timeout_ms + 5000) as u32
+        if spec.limits.timeout_ms >= 3600000 {
+            read_timeout = 3605000u32
+        } else {
+            read_timeout = (spec.limits.timeout_ms + 5000) as u32
+        }
     }
     var out_pos: usize = 0
     while true {

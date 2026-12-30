@@ -124,7 +124,7 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_ver: [1]str = ["version"]
     assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
-    assert(str.contains(out[0..n].as_str(), "0.7.1"), "cells version must report 0.7.1")
+    assert(str.contains(out[0..n].as_str(), "0.8.0"), "cells version must report 0.8.0")
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
@@ -435,4 +435,159 @@ test "cells_tier2_kvm_microvm_live" {
     assert(rc_nz == 7, "Tier-2 VM must propagate non-zero exit code 7")
     assert(str.contains(out[0..n].as_str(), "VM_NZ"), "Tier-2 VM must stream stdout on non-zero exit")
     let _ = a_vm
+}
+
+func runCmdLong(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -> i32 uses /proc:exec {
+    *out_len = 0
+    let res = proc.run(bin, args, b"", out, out_len, 60000)
+    if res.err != 0 {
+        return -1
+    }
+    return res.val
+}
+
+test "cells_ws_tier1_kuda_worktree_live" {
+    if !fs.exists("dist/cells") || !fs.exists("dist/cells-shim") {
+        return
+    }
+    let home = os.env("HOME") ?? ""
+    var kbin_b: [512]u8
+    let has_kuda = fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda") || (home.len > 0 && fs.exists(format(kbin_b[..], "{home}/.local/bin/kuda").unwrap_or("")))
+    if !has_kuda {
+        return
+    }
+
+    let pid = os.pid()
+    var base_b: [256]u8
+    var apply_b: [256]u8
+    var main_b: [320]u8
+    var toml_b: [320]u8
+    var amain_b: [320]u8
+    var name_b: [64]u8
+    var br_b: [64]u8
+    let base_dir = format(base_b[..], "/tmp/cells_ws_t1_base_{pid}").unwrap_or("")
+    let apply_dir = format(apply_b[..], "/tmp/cells_ws_t1_apply_{pid}").unwrap_or("")
+    let main_path = format(main_b[..], "{base_dir}/main.kd").unwrap_or("")
+    let toml_path = format(toml_b[..], "{base_dir}/kuda.toml").unwrap_or("")
+    let amain_path = format(amain_b[..], "{apply_dir}/main.kd").unwrap_or("")
+    let ws_name = format(name_b[..], "ws-t1-{pid}").unwrap_or("")
+    let br_name = format(br_b[..], "ws-t1-br-{pid}").unwrap_or("")
+
+    let _ = fs.mkdir_all(base_dir)
+    let _ = fs.mkdir_all(apply_dir)
+    let proj_toml = b"[package]\nname = \"cellproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    let proj_main = b"pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"CELL_KUDA_OK\")\n    return 0\n}\n\ntest \"hello\" {\n    assert(1 + 1 == 2)\n}\n"
+    assert(fs.write_file(toml_path, proj_toml).err == 0)
+    assert(fs.write_file(main_path, proj_main).err == 0)
+    assert(fs.write_file(amain_path, proj_main).err == 0)
+
+    var out: [32768]u8
+    var n: usize = 0
+    defer {
+        let rm1: [3]str = ["ws", "rm", ws_name]
+        let rm2: [3]str = ["ws", "rm", br_name]
+        let _ = runCmd("dist/cells", rm1[..], out[..], &mut n)
+        let _ = runCmd("dist/cells", rm2[..], out[..], &mut n)
+        var rm_args: [3]str = ["-rf", base_dir, apply_dir]
+        let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
+    }
+
+    let c_args: [4]str = ["ws", "create", ws_name, base_dir]
+    assert(runCmd("dist/cells", c_args[..], out[..], &mut n) == 0, "ws create must succeed")
+
+    let r_args: [9]str = [
+        "ws", "run", "--tier=1", "--kuda", ws_name, "--",
+        "/bin/sh", "-c",
+        "printf '// t1-edit\\n' >> main.kd && kuda test main.kd && kuda build -o app main.kd && ./app",
+    ]
+    let r_rc = runCmdLong("dist/cells", r_args[..], out[..], &mut n)
+    let r_out = out[0..n].as_str()
+    if r_rc != 0 {
+        eprintln("cells_ws_tier1_kuda_worktree_live output (rc={}):\n{}", r_rc, r_out)
+    }
+    assert(r_rc == 0, "Tier-1 cell kuda test+build+run must exit 0")
+    assert(str.contains(r_out, "CELL_KUDA_OK"), "Tier-1 compiled binary must print CELL_KUDA_OK")
+
+    // Host base must remain completely untouched.
+    var hbuf: [4096]u8
+    let hn = readSmallFile(main_path, hbuf[..])
+    assert(!str.contains(hbuf[0..hn].as_str(), "// t1-edit"), "host base must not be mutated")
+
+    // Sparse overlay diff must show M main.kd and A app (and not delete untouched kuda.toml).
+    let d_args: [3]str = ["ws", "diff", ws_name]
+    assert(runCmd("dist/cells", d_args[..], out[..], &mut n) == 0, "ws diff must succeed")
+    let d_out = out[0..n].as_str()
+    assert(str.contains(d_out, "M main.kd"), "ws diff must show M main.kd")
+    assert(str.contains(d_out, "A app"), "ws diff must show A app")
+    assert(!str.contains(d_out, "D kuda.toml"), "ws diff must not mark untouched base files deleted")
+
+    // Branch + apply into a separate target directory.
+    let b_args: [4]str = ["ws", "branch", ws_name, br_name]
+    assert(runCmd("dist/cells", b_args[..], out[..], &mut n) == 0, "ws branch must succeed")
+    let a_args: [4]str = ["ws", "apply", br_name, apply_dir]
+    assert(runCmd("dist/cells", a_args[..], out[..], &mut n) == 0, "ws apply must succeed")
+    let an = readSmallFile(amain_path, hbuf[..])
+    assert(str.contains(hbuf[0..an].as_str(), "// t1-edit"), "applied target must contain cell edit")
+}
+
+test "cells_ws_tier2_kvm_kuda_worktree_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+    let home = os.env("HOME") ?? ""
+    var kbin_b: [512]u8
+    let has_kuda = fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda") || (home.len > 0 && fs.exists(format(kbin_b[..], "{home}/.local/bin/kuda").unwrap_or("")))
+    if !has_kuda {
+        return
+    }
+
+    let pid = os.pid()
+    var base_b: [256]u8
+    var main_b: [320]u8
+    var toml_b: [320]u8
+    var name_b: [64]u8
+    let base_dir = format(base_b[..], "/tmp/cells_ws_t2_base_{pid}").unwrap_or("")
+    let main_path = format(main_b[..], "{base_dir}/main.kd").unwrap_or("")
+    let toml_path = format(toml_b[..], "{base_dir}/kuda.toml").unwrap_or("")
+    let ws_name = format(name_b[..], "ws-t2-{pid}").unwrap_or("")
+
+    let _ = fs.mkdir_all(base_dir)
+    assert(fs.write_file(toml_path, b"[package]\nname = \"vmproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n").err == 0)
+    assert(fs.write_file(main_path, b"pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"CELL_KUDA_OK\")\n    return 0\n}\n").err == 0)
+
+    var out: [32768]u8
+    var n: usize = 0
+    defer {
+        let rm1: [3]str = ["ws", "rm", ws_name]
+        let _ = runCmd("dist/cells", rm1[..], out[..], &mut n)
+        var rm_args: [2]str = ["-rf", base_dir]
+        let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
+    }
+
+    let c_args: [4]str = ["ws", "create", ws_name, base_dir]
+    assert(runCmd("dist/cells", c_args[..], out[..], &mut n) == 0, "ws create for tier2 must succeed")
+
+    let r_args: [10]str = [
+        "ws", "run", "--tier=2", "--min-tier=2", "--kuda", ws_name, "--",
+        "/bin/sh", "-c",
+        "test ! -f /etc/os-release && printf '// vm-edit\\n' >> /workspace/main.kd && kuda build -o /workspace/app /workspace/main.kd 2>&1 && /workspace/app",
+    ]
+    let r_rc = runCmdLong("dist/cells", r_args[..], out[..], &mut n)
+    let r_out = out[0..n].as_str()
+    if r_rc != 0 {
+        eprintln("cells_ws_tier2_kvm_kuda_worktree_live output (rc={}):\n{}", r_rc, r_out)
+    }
+    assert(r_rc == 0, "Tier-2 KVM cell kuda build+run must exit 0")
+    assert(str.contains(r_out, "CELL_KUDA_OK"), "Tier-2 KVM compiled binary must print CELL_KUDA_OK")
+
+    var hbuf: [4096]u8
+    let hn = readSmallFile(main_path, hbuf[..])
+    assert(!str.contains(hbuf[0..hn].as_str(), "// vm-edit"), "host base must not be mutated by Tier-2 VM")
+
+    let d_args: [3]str = ["ws", "diff", ws_name]
+    assert(runCmd("dist/cells", d_args[..], out[..], &mut n) == 0, "ws diff for tier2 must succeed")
+    let d_out = out[0..n].as_str()
+    assert(str.contains(d_out, "M main.kd"), "tier2 ws diff must show M main.kd")
+    assert(str.contains(d_out, "A app"), "tier2 ws diff must show A app")
 }

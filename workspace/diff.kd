@@ -393,3 +393,28 @@ func DiffDirs(base_dir: str, upper_dir: str, mut out: []mut Change) -> !usize us
     sortChanges(out, count)
     return count
 }
+
+// DiffOverlayUpper computes a deterministic sorted diff for a sparse Linux
+// OverlayFS upper_dir against base_dir. Unlike DiffDirs, untouched base files
+// absent from upper_dir are NOT reported as deleted; deletions are detected
+// exclusively via OverlayFS character-device whiteout markers.
+func DiffOverlayUpper(base_dir: str, upper_dir: str, mut out: []mut Change) -> !usize uses /fs:ro {
+    var baseBuf: [MAX_PATH]u8
+    var upperBuf: [MAX_PATH]u8
+    let baseLen = copyTrimmedPath(base_dir, baseBuf)?
+    let upperLen = copyTrimmedPath(upper_dir, upperBuf)?
+    let baseSlice = baseBuf[0..baseLen]
+    let upperSlice = upperBuf[0..upperLen]
+
+    let baseMode = lstatMode(baseSlice.as_str())?
+    guard (baseMode & MODE_TYPE_MASK) == MODE_DIR else {
+        fail ERR_NOTDIR
+    }
+    let upperMode = lstatMode(upperSlice.as_str())
+    var count: usize = 0
+    if upperMode.err == 0 && (upperMode.val & MODE_TYPE_MASK) == MODE_DIR {
+        scanUpper(baseSlice, upperSlice, out, &mut count)?
+    }
+    sortChanges(out, count)
+    return count
+}

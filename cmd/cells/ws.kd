@@ -1,0 +1,799 @@
+// cmd/cells/ws.kd — persistent named CoW cell workspaces (Tier-1 OverlayFS &
+// Tier-2 KVM virtio-9p) with create/list/branch/run/diff/apply/rm.
+pkg main
+
+import (
+    cells.format
+    cells.runtime
+    cells.workspace
+    std.fs as sfs
+)
+
+const (
+    MAX_WS_EXTRA_PATHS: usize = 8
+    MAX_WS_ENVS: usize = 16
+)
+
+var g_ws_state_buf: [512]u8
+var g_ws_meta_buf: [1024]u8
+var g_ws_kbin_buf: [512]u8
+var g_ws_kmod_buf: [512]u8
+
+func wsCopyStr(mut dst: []mut u8, s: str) -> usize {
+    let sb = s.bytes()
+    var n = sb.len
+    if n > dst.len { n = dst.len }
+    for i in 0..n {
+        dst[i] = sb[i]
+    }
+    return n
+}
+
+func wsJoin(dir: str, name: str, mut dst: []mut u8) -> str {
+    var p = wsCopyStr(dst, dir)
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len {
+        dst[p] = 47u8
+        p += 1
+    }
+    p += wsCopyStr(dst[p..dst.len], name)
+    return str.from_bytes(dst[0..p])
+}
+
+func wsAbsPath(p: str, mut dst: []mut u8) -> str uses /proc:exec {
+    if p.len == 0 { return "" }
+    let pb = p.bytes()
+    if pb[0] == 47u8 {
+        var end = pb.len
+        while end > 1 && pb[end - 1] == 47u8 { end -= 1 }
+        let n = wsCopyStr(dst, str.from_bytes(pb[0..end]))
+        return str.from_bytes(dst[0..n])
+    }
+    var cwd_b: [512]u8
+    let cwd = proc.cell_here(cwd_b[..])
+    if cwd.len > 0 {
+        let j = wsJoin(cwd, p, dst)
+        let jb = j.bytes()
+        var end = jb.len
+        while end > 1 && jb[end - 1] == 47u8 { end -= 1 }
+        return str.from_bytes(jb[0..end])
+    }
+    let n = wsCopyStr(dst, p)
+    return str.from_bytes(dst[0..n])
+}
+
+func wsDirname(path: str, mut dst: []mut u8) -> str {
+    let pb = path.bytes()
+    var last: i64 = -1
+    for i in 0..pb.len {
+        if pb[i] == 47u8 { last = i as i64 }
+    }
+    if last <= 0 {
+        return "/"
+    }
+    let n = wsCopyStr(dst, str.from_bytes(pb[0..last as usize]))
+    return str.from_bytes(dst[0..n])
+}
+
+func wsValidName(name: str) -> bool {
+    let nb = name.bytes()
+    if nb.len == 0 || nb.len > 64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..nb.len {
+        let b = nb[i]
+        let ok = (b >= 97u8 && b <= 122u8) ||
+            (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func wsStateDir(mut dst: []mut u8) -> str uses /env:ro, /proc:exec {
+    let ev = os.env("CELLS_STATE_DIR") ?? ""
+    if ev.len > 0 {
+        return wsAbsPath(ev, dst)
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        return wsJoin(home, ".cells/workspaces", dst)
+    }
+    let n = wsCopyStr(dst, "/tmp/cells-workspaces")
+    return str.from_bytes(dst[0..n])
+}
+
+func detectHostKuda(mut bin_dir: []mut u8, mut mod_dir: []mut u8) -> (usize, usize) uses /fs:ro, /env:ro {
+    var bn: usize = 0
+    var kexe_b: [512]u8
+    let ev = os.env("KUDA_BIN") ?? ""
+    if ev.len > 0 && fs.exists(ev) {
+        let d = wsDirname(ev, kexe_b[..])
+        bn = wsCopyStr(bin_dir, d)
+    }
+    if bn == 0 {
+        let home = os.env("HOME") ?? ""
+        if home.len > 0 {
+            var hbuf: [512]u8
+            let hloc = wsJoin(home, ".local/bin", hbuf[..])
+            let cand = wsJoin(hloc, "kuda", kexe_b[..])
+            if fs.exists(cand) {
+                bn = wsCopyStr(bin_dir, hloc)
+            }
+        }
+    }
+    if bn == 0 && fs.exists("/usr/local/bin/kuda") {
+        bn = wsCopyStr(bin_dir, "/usr/local/bin")
+    }
+    if bn == 0 && fs.exists("/usr/bin/kuda") {
+        bn = wsCopyStr(bin_dir, "/usr/bin")
+    }
+
+    var mn: usize = 0
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        var mbuf: [512]u8
+        let mdir = wsJoin(home, ".cache/kuda/mod", mbuf[..])
+        if fs.exists(mdir) {
+            mn = wsCopyStr(mod_dir, mdir)
+        }
+    }
+    return (bn, mn)
+}
+
+func wsWriteMeta(ws_dir: str, base_dir: str) -> !void uses /fs:rw {
+    var mp_b: [640]u8
+    var body_b: [640]u8
+    let mp = wsJoin(ws_dir, "meta", mp_b[..])
+    var p = wsCopyStr(body_b[..], "base=")
+    p += wsCopyStr(body_b[p..body_b.len], base_dir)
+    if p < body_b.len {
+        body_b[p] = 10u8
+        p += 1
+    }
+    fs.write_file(mp, body_b[0..p])?
+}
+
+func wsReadMetaBase(ws_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var mp_b: [640]u8
+    let mp = wsJoin(ws_dir, "meta", mp_b[..])
+    let fd = fs.open_ro(mp)
+    if fd.err != 0 || fd.val < 0 {
+        return 0
+    }
+    defer fs.close(fd.val)
+    let rn = fs.pread(fd.val, 0u64, g_ws_meta_buf[..]) ?? 0usize
+    if rn == 0 { return 0 }
+    let raw = g_ws_meta_buf[0..rn].as_str()
+    if !str.starts_with(raw, "base=") {
+        return 0
+    }
+    var start: usize = 5
+    var end = start
+    while end < rn && g_ws_meta_buf[end] != 10u8 && g_ws_meta_buf[end] != 13u8 {
+        end += 1
+    }
+    if end <= start || (end - start) > dst.len { return 0 }
+    return wsCopyStr(dst, g_ws_meta_buf[start..end].as_str())
+}
+
+func wsMaterializeStage(base_dir: str, upper_dir: str, stage_dir: str) -> !void uses /fs:rw {
+    var tmp_b: [768]u8
+    var tp = wsCopyStr(tmp_b[..], stage_dir)
+    tp += wsCopyStr(tmp_b[tp..tmp_b.len], ".tmp")
+    let stage_tmp = str.from_bytes(tmp_b[0..tp])
+    if fs.exists(stage_tmp) {
+        let _ = workspace.RemoveTree(stage_tmp)
+    }
+    let cp = workspace.CopyTree(base_dir, stage_tmp)
+    if cp.err != 0 {
+        let _ = workspace.RemoveTree(stage_tmp)
+        fail cp.err
+    }
+    if fs.exists(upper_dir) {
+        let dr = workspace.DiffOverlayUpper(base_dir, upper_dir, g_changes[..])
+        if dr.err != 0 {
+            let _ = workspace.RemoveTree(stage_tmp)
+            fail dr.err
+        }
+        if dr.val > 0 {
+            let ap = workspace.ApplyPatch(stage_tmp, upper_dir, g_changes[0..dr.val])
+            if ap.err != 0 {
+                let _ = workspace.RemoveTree(stage_tmp)
+                fail ap.err
+            }
+        }
+    }
+    let rn = fs.rename(stage_tmp, stage_dir)
+    if rn.err != 0 {
+        let _ = workspace.RemoveTree(stage_tmp)
+        fail rn.err
+    }
+}
+
+func wsPrintChanges(n: usize) uses /io/stdout:wo {
+    var added: u64 = 0
+    var modified: u64 = 0
+    var deleted: u64 = 0
+    for i in 0..n {
+        let ch = &g_changes[i]
+        let p = str.from_bytes(ch.path[0..ch.path_len])
+        if ch.kind == workspace.CHANGE_ADD {
+            added += 1
+            println("A {}", p)
+        } else if ch.kind == workspace.CHANGE_MOD {
+            modified += 1
+            println("M {}", p)
+        } else {
+            deleted += 1
+            println("D {}", p)
+        }
+    }
+    println("added={} modified={} deleted={}", added, modified, deleted)
+}
+
+func cmdWsUsage() uses /io/stdout:wo {
+    println("""
+        Usage: cells ws <command> [options]
+
+        Commands:
+          create <name> <base-dir-or-file.cell>
+          list
+          branch <src> <dst>
+          run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
+              [--ro <path>] [--rw <path>] [--env <K=V>] [--kuda]
+              [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
+              [--no-seccomp] <name> -- <cmd> [args...]
+          diff <name>
+          apply <name> [<target-dir>]
+          rm <name>
+        """)
+}
+
+func cmdWsCreate(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    guard argc - start == 2 else {
+        eprintln("cells ws create: usage: ws create <name> <base-dir-or-file.cell>")
+        return 2
+    }
+    let name = os.argv(start)
+    let src = os.argv(start + 1)
+    guard wsValidName(name) else {
+        eprintln("cells ws create: invalid workspace name '{}'", name)
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_dir_b: [640]u8
+    let ws_dir = wsJoin(state_dir, name, ws_dir_b[..])
+    if fs.exists(ws_dir) {
+        eprintln("cells ws create: workspace '{}' already exists", name)
+        return 1
+    }
+    let mr = fs.mkdir_all(ws_dir)
+    if mr.err != 0 {
+        eprintln("cells ws create: failed creating {} (errno {})", ws_dir, mr.err)
+        return 1
+    }
+
+    var base_b: [640]u8
+    var abs_base = ""
+    if str.ends_with(src, ".cell") {
+        let local_base = wsJoin(ws_dir, "base", base_b[..])
+        let ur = format.UnpackFile(src, local_base)
+        if ur.err != 0 {
+            let _ = workspace.RemoveTree(ws_dir)
+            eprintln("cells ws create: unpack {} failed (errno {})", src, ur.err)
+            return 1
+        }
+        abs_base = local_base
+    } else {
+        abs_base = wsAbsPath(src, base_b[..])
+        if !fs.exists(abs_base) {
+            let _ = workspace.RemoveTree(ws_dir)
+            eprintln("cells ws create: base directory not found: {}", abs_base)
+            return 1
+        }
+    }
+
+    let cr = workspace.Create(abs_base, state_dir, name)
+    if cr.err != 0 {
+        let _ = workspace.RemoveTree(ws_dir)
+        eprintln("cells ws create: failed initializing workspace (errno {})", cr.err)
+        return 1
+    }
+    var tmp_b: [640]u8
+    let _ = fs.mkdir_all(wsJoin(ws_dir, "tmp", tmp_b[..]))
+    let wm = wsWriteMeta(ws_dir, abs_base)
+    if wm.err != 0 {
+        let _ = workspace.RemoveTree(ws_dir)
+        eprintln("cells ws create: failed writing meta (errno {})", wm.err)
+        return 1
+    }
+    println("created workspace {} base={}", name, abs_base)
+    return 0
+}
+
+func cmdWsList() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /env:ro {
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    if !fs.exists(state_dir) {
+        return 0
+    }
+    var list: [32768]u8
+    let lr = fs.list(state_dir, list[..])
+    if lr.err != 0 {
+        eprintln("cells ws list: failed reading {} (errno {})", state_dir, lr.err)
+        return 1
+    }
+    var it: sfs.DirIter
+    sfs.DirStart(&mut it, list[0..lr.val])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var st_b: [704]u8
+    while true {
+        let nxt = sfs.DirNext(&mut it)
+        guard nxt != none else { break }
+        let entry = nxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+        let nm = entry.name.as_str()
+        if nm == "." || nm == ".." { continue }
+        let ws_dir = wsJoin(state_dir, nm, ws_b[..])
+        let bn = wsReadMetaBase(ws_dir, base_b[..])
+        if bn == 0 { continue }
+        let stage = wsJoin(ws_dir, "vmstage", st_b[..])
+        let mode = if fs.exists(stage) { "stage" } else { "overlay" }
+        println("{} base={} mode={}", nm, base_b[0..bn].as_str(), mode)
+    }
+    return 0
+}
+
+func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    guard argc - start == 2 else {
+        eprintln("cells ws branch: usage: ws branch <src> <dst>")
+        return 2
+    }
+    let src_name = os.argv(start)
+    let dst_name = os.argv(start + 1)
+    guard wsValidName(src_name) && wsValidName(dst_name) else {
+        eprintln("cells ws branch: invalid workspace name")
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var src_b: [640]u8
+    var dst_b: [640]u8
+    var base_b: [512]u8
+    let src_dir = wsJoin(state_dir, src_name, src_b[..])
+    let dst_dir = wsJoin(state_dir, dst_name, dst_b[..])
+    let bn = wsReadMetaBase(src_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws branch: source workspace '{}' not found", src_name)
+        return 1
+    }
+    if fs.exists(dst_dir) {
+        eprintln("cells ws branch: destination workspace '{}' already exists", dst_name)
+        return 1
+    }
+    let src_base_dir = base_b[0..bn].as_str()
+    var src_local_b: [704]u8
+    var dst_local_b: [704]u8
+    let src_local_base = wsJoin(src_dir, "base", src_local_b[..])
+    var eff_base_dir = src_base_dir
+    var src_ws = workspace.Workspace.{  }
+    src_ws.active = true
+    src_ws.base_len = wsCopyStr(src_ws.base_dir[..], src_base_dir)
+    var su_b: [704]u8
+    src_ws.upper_len = wsCopyStr(src_ws.upper_dir[..], wsJoin(src_dir, "upper", su_b[..]))
+    let br = workspace.Branch(&src_ws, state_dir, dst_name)
+    if br.err != 0 {
+        eprintln("cells ws branch: failed (errno {})", br.err)
+        return 1
+    }
+    if src_base_dir == src_local_base {
+        let dst_local_base = wsJoin(dst_dir, "base", dst_local_b[..])
+        let cb = workspace.CopyTree(src_local_base, dst_local_base)
+        if cb.err != 0 {
+            let _ = workspace.RemoveTree(dst_dir)
+            eprintln("cells ws branch: failed copying local base (errno {})", cb.err)
+            return 1
+        }
+        eff_base_dir = dst_local_base
+    }
+    var src_st_b: [704]u8
+    var dst_st_b: [704]u8
+    let src_st = wsJoin(src_dir, "vmstage", src_st_b[..])
+    if fs.exists(src_st) {
+        let dst_st = wsJoin(dst_dir, "vmstage", dst_st_b[..])
+        let cr = workspace.CopyTree(src_st, dst_st)
+        if cr.err != 0 {
+            let _ = workspace.RemoveTree(dst_dir)
+            eprintln("cells ws branch: failed copying vmstage (errno {})", cr.err)
+            return 1
+        }
+    }
+    var tmp_b: [704]u8
+    let _ = fs.mkdir_all(wsJoin(dst_dir, "tmp", tmp_b[..]))
+    let wm = wsWriteMeta(dst_dir, eff_base_dir)
+    if wm.err != 0 {
+        let _ = workspace.RemoveTree(dst_dir)
+        eprintln("cells ws branch: failed writing meta (errno {})", wm.err)
+        return 1
+    }
+    println("branched {} -> {} base={}", src_name, dst_name, eff_base_dir)
+    return 0
+}
+
+func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
+    var tier = runtime.TIER_HARDENED
+    var min_tier = runtime.TIER_WORKSPACE
+    var net_mode = runtime.NET_NONE
+    var limits = runtime.Limits.{
+        memory_bytes: 0,
+        cpu_millis: 0,
+        max_pids: 0,
+        timeout_ms: 60000,
+    }
+    var seccomp_enabled = true
+    var use_kuda = false
+    var extra_ro: [8]str
+    var extra_ro_n: usize = 0
+    var extra_rw: [8]str
+    var extra_rw_n: usize = 0
+    var envs: [16]str
+    var env_n: usize = 0
+    var ws_name = ""
+    var cmd_args: [32]str
+    var cmd_argc: usize = 0
+
+    var i = start
+    var found_sep = false
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--" {
+            found_sep = true
+            i += 1
+            break
+        }
+        if str.starts_with(arg, "--tier=") {
+            let p = parseTier(str.slice(arg, 7, arg.len))
+            guard p.is_some() else { eprintln("cells ws run: invalid --tier"); return 2 }
+            tier = p.unwrap_or(runtime.TIER_HARDENED)
+        } else if arg == "--tier" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --tier requires a value"); return 2 }
+            let p = parseTier(os.argv(i))
+            guard p.is_some() else { eprintln("cells ws run: invalid --tier"); return 2 }
+            tier = p.unwrap_or(runtime.TIER_HARDENED)
+        } else if str.starts_with(arg, "--min-tier=") {
+            let p = parseTier(str.slice(arg, 11, arg.len))
+            guard p.is_some() else { eprintln("cells ws run: invalid --min-tier"); return 2 }
+            min_tier = p.unwrap_or(runtime.TIER_WORKSPACE)
+        } else if arg == "--min-tier" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --min-tier requires a value"); return 2 }
+            let p = parseTier(os.argv(i))
+            guard p.is_some() else { eprintln("cells ws run: invalid --min-tier"); return 2 }
+            min_tier = p.unwrap_or(runtime.TIER_WORKSPACE)
+        } else if str.starts_with(arg, "--network=") {
+            let p = parseNetMode(str.slice(arg, 10, arg.len))
+            guard p.is_some() else { eprintln("cells ws run: invalid --network"); return 2 }
+            net_mode = p.unwrap_or(runtime.NET_NONE)
+        } else if arg == "--network" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --network requires a value"); return 2 }
+            let p = parseNetMode(os.argv(i))
+            guard p.is_some() else { eprintln("cells ws run: invalid --network"); return 2 }
+            net_mode = p.unwrap_or(runtime.NET_NONE)
+        } else if arg == "--ro" {
+            i += 1
+            guard i < argc && extra_ro_n < MAX_WS_EXTRA_PATHS else { eprintln("cells ws run: invalid --ro"); return 2 }
+            extra_ro[extra_ro_n] = os.argv(i)
+            extra_ro_n += 1
+        } else if arg == "--rw" {
+            i += 1
+            guard i < argc && extra_rw_n < MAX_WS_EXTRA_PATHS else { eprintln("cells ws run: invalid --rw"); return 2 }
+            extra_rw[extra_rw_n] = os.argv(i)
+            extra_rw_n += 1
+        } else if arg == "--env" {
+            i += 1
+            guard i < argc && env_n < MAX_WS_ENVS else { eprintln("cells ws run: invalid --env"); return 2 }
+            envs[env_n] = os.argv(i)
+            env_n += 1
+        } else if arg == "--kuda" {
+            use_kuda = true
+        } else if arg == "--memory" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --memory requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells ws run: invalid --memory"); return 2 }
+            limits.memory_bytes = v.unwrap_or(0) as i64
+        } else if arg == "--cpu" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --cpu requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells ws run: invalid --cpu"); return 2 }
+            limits.cpu_millis = v.unwrap_or(0) as i64
+        } else if arg == "--pids" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --pids requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells ws run: invalid --pids"); return 2 }
+            limits.max_pids = v.unwrap_or(0) as i64
+        } else if arg == "--timeout" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --timeout requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells ws run: invalid --timeout"); return 2 }
+            limits.timeout_ms = v.unwrap_or(60000) as i64
+        } else if arg == "--no-seccomp" {
+            seccomp_enabled = false
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells ws run: unknown flag {}", arg)
+            return 2
+        } else if ws_name.len == 0 {
+            ws_name = arg
+        } else {
+            eprintln("cells ws run: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+
+    guard ws_name.len > 0 && wsValidName(ws_name) else {
+        eprintln("cells ws run: missing or invalid workspace name")
+        return 2
+    }
+    guard found_sep && i < argc else {
+        eprintln("cells ws run: missing '-- <cmd> [args...]'")
+        return 2
+    }
+    let bin = os.argv(i)
+    i += 1
+    while i < argc {
+        guard cmd_argc < MAX_ARGS else {
+            eprintln("cells ws run: too many command arguments (max 32)")
+            return 2
+        }
+        cmd_args[cmd_argc] = os.argv(i)
+        cmd_argc += 1
+        i += 1
+    }
+
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_dir_b: [640]u8
+    var base_b: [512]u8
+    var up_b: [704]u8
+    var wk_b: [704]u8
+    var mg_b: [704]u8
+    var tmp_b: [704]u8
+    var st_b: [704]u8
+    let ws_dir = wsJoin(state_dir, ws_name, ws_dir_b[..])
+    let bn = wsReadMetaBase(ws_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws run: workspace '{}' not found", ws_name)
+        return 1
+    }
+    let base_dir = base_b[0..bn].as_str()
+    let upper_dir = wsJoin(ws_dir, "upper", up_b[..])
+    let work_dir = wsJoin(ws_dir, "work", wk_b[..])
+    let merged_dir = wsJoin(ws_dir, "merged", mg_b[..])
+    let temp_dir = wsJoin(ws_dir, "tmp", tmp_b[..])
+    let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
+    let _ = fs.mkdir_all(temp_dir)
+
+    let caps = runtime.DetectCapabilities()
+    let tr = runtime.CheckTierRequirement(&caps, min_tier)
+    if tr.err != 0 {
+        eprintln(
+            "cells ws run: refused — min-tier {} unavailable on {} (max_tier={}, errno={})",
+            min_tier,
+            caps.backend,
+            caps.max_tier,
+            tr.err,
+        )
+        return 125
+    }
+
+    let eff_tier = runtime.EffectiveTier(tier, min_tier)
+    var kbin_dir = ""
+    var kmod_dir = ""
+    if use_kuda {
+        let (kb_n, km_n) = detectHostKuda(g_ws_kbin_buf[..], g_ws_kmod_buf[..])
+        if kb_n > 0 { kbin_dir = g_ws_kbin_buf[0..kb_n].as_str() }
+        if km_n > 0 { kmod_dir = g_ws_kmod_buf[0..km_n].as_str() }
+    }
+
+    var spec_ws = base_dir
+    var spec_up = ""
+    var spec_wk = ""
+    var spec_mg = ""
+    if eff_tier >= runtime.TIER_DEDICATED_VM {
+        if !fs.exists(stage_dir) {
+            let mr = wsMaterializeStage(base_dir, upper_dir, stage_dir)
+            if mr.err != 0 {
+                eprintln("cells ws run: failed materializing vmstage (errno {})", mr.err)
+                return 1
+            }
+        }
+        spec_ws = stage_dir
+    } else if fs.exists(stage_dir) {
+        eprintln("cells ws run: workspace '{}' is staged for Tier-2 KVM; use --tier=2 (or branch before running Tier-1)", ws_name)
+        return 125
+    } else {
+        spec_up = upper_dir
+        spec_wk = work_dir
+        spec_mg = merged_dir
+    }
+
+    let spec = runtime.RunSpec.{
+        tier: eff_tier,
+        min_tier: min_tier,
+        net_mode: net_mode,
+        workspace_dir: spec_ws,
+        rootfs_dir: "",
+        upper_dir: spec_up,
+        work_dir: spec_wk,
+        merged_dir: spec_mg,
+        temp_dir: temp_dir,
+        extra_ro: extra_ro[0..extra_ro_n],
+        extra_rw: extra_rw[0..extra_rw_n],
+        kuda_toolchain_dir: kbin_dir,
+        kuda_mod_cache_dir: kmod_dir,
+        mount_workspace: true,
+        bin: bin,
+        args: cmd_args[0..cmd_argc],
+        env: envs[0..env_n],
+        limits: limits,
+        seccomp_enabled: seccomp_enabled,
+    }
+    var stdout_len: usize = 0
+    let rr = runtime.Run(&spec, g_stdout[..], &mut stdout_len)
+    if stdout_len > 0 {
+        let _ = fs.write_fd(1, g_stdout[0..stdout_len])
+    }
+    if rr.err != 0 {
+        eprintln("cells ws run: failed (errno {})", rr.err)
+        return 125
+    }
+    return rr.val.exit_code
+}
+
+func cmdWsDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /env:ro {
+    guard argc - start == 1 else {
+        eprintln("cells ws diff: usage: ws diff <name>")
+        return 2
+    }
+    let name = os.argv(start)
+    guard wsValidName(name) else {
+        eprintln("cells ws diff: invalid workspace name '{}'", name)
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var up_b: [704]u8
+    var st_b: [704]u8
+    let ws_dir = wsJoin(state_dir, name, ws_b[..])
+    let bn = wsReadMetaBase(ws_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws diff: workspace '{}' not found", name)
+        return 1
+    }
+    let base_dir = base_b[0..bn].as_str()
+    let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
+    var dr_n: usize = 0
+    if fs.exists(stage_dir) {
+        let dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws diff: failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    } else {
+        let dr = workspace.DiffOverlayUpper(base_dir, wsJoin(ws_dir, "upper", up_b[..]), g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws diff: failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    }
+    wsPrintChanges(dr_n)
+    return 0
+}
+
+func cmdWsApply(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    guard argc - start == 1 || argc - start == 2 else {
+        eprintln("cells ws apply: usage: ws apply <name> [<target-dir>]")
+        return 2
+    }
+    let name = os.argv(start)
+    guard wsValidName(name) else {
+        eprintln("cells ws apply: invalid workspace name '{}'", name)
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var tgt_b: [512]u8
+    var up_b: [704]u8
+    var st_b: [704]u8
+    let ws_dir = wsJoin(state_dir, name, ws_b[..])
+    let bn = wsReadMetaBase(ws_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws apply: workspace '{}' not found", name)
+        return 1
+    }
+    let base_dir = base_b[0..bn].as_str()
+    let target_dir = if argc - start == 2 { wsAbsPath(os.argv(start + 1), tgt_b[..]) } else { base_dir }
+    let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
+    let upper_dir = wsJoin(ws_dir, "upper", up_b[..])
+
+    var src_dir = upper_dir
+    var dr_n: usize = 0
+    if fs.exists(stage_dir) {
+        src_dir = stage_dir
+        let dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws apply: diff failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    } else {
+        let dr = workspace.DiffOverlayUpper(base_dir, upper_dir, g_changes[..])
+        if dr.err != 0 {
+            eprintln("cells ws apply: diff failed (errno {})", dr.err)
+            return 1
+        }
+        dr_n = dr.val
+    }
+    let ar = workspace.ApplyPatch(target_dir, src_dir, g_changes[0..dr_n])
+    if ar.err != 0 {
+        eprintln("cells ws apply: patch failed (errno {})", ar.err)
+        return 1
+    }
+    println("applied {} change(s) to {}", ar.val, target_dir)
+    return 0
+}
+
+func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    guard argc - start == 1 else {
+        eprintln("cells ws rm: usage: ws rm <name>")
+        return 2
+    }
+    let name = os.argv(start)
+    guard wsValidName(name) else {
+        eprintln("cells ws rm: invalid workspace name '{}'", name)
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    let ws_dir = wsJoin(state_dir, name, ws_b[..])
+    if !fs.exists(ws_dir) {
+        eprintln("cells ws rm: workspace '{}' not found", name)
+        return 1
+    }
+    let rr = workspace.RemoveTree(ws_dir)
+    if rr.err != 0 {
+        eprintln("cells ws rm: failed removing {} (errno {})", ws_dir, rr.err)
+        return 1
+    }
+    println("removed workspace {}", name)
+    return 0
+}
+
+func cmdWs(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
+    if start >= argc {
+        cmdWsUsage()
+        return 2
+    }
+    let sub = os.argv(start)
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        cmdWsUsage()
+        return 0
+    }
+    if sub == "create" { return cmdWsCreate(argc, start + 1) }
+    if sub == "list" || sub == "ls" { return cmdWsList() }
+    if sub == "branch" { return cmdWsBranch(argc, start + 1) }
+    if sub == "run" { return cmdWsRun(argc, start + 1) }
+    if sub == "diff" { return cmdWsDiff(argc, start + 1) }
+    if sub == "apply" { return cmdWsApply(argc, start + 1) }
+    if sub == "rm" || sub == "remove" { return cmdWsRm(argc, start + 1) }
+    eprintln("cells ws: unknown subcommand {}", sub)
+    cmdWsUsage()
+    return 2
+}
