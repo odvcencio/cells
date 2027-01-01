@@ -166,6 +166,16 @@ func atomicCopyFromSource(src: str, dst: str, mode: u32) -> !void uses /fs:rw {
     }
 }
 
+func relSlashDepth(rel: []u8) -> usize {
+    var depth: usize = 0
+    for i in 0..rel.len {
+        if rel[i] == BYTE_SLASH {
+            depth += 1
+        }
+    }
+    return depth
+}
+
 // ApplyPatch applies changes from source_dir into target_dir.
 // Strictly validates all relative paths and refuses symlink parent escapes
 // before mutating target_dir. Returns the number of applied changes.
@@ -186,6 +196,8 @@ func ApplyPatch(target_dir: str, source_dir: str, changes: []Change) -> !usize u
     let sourceSlice = sourceBuf[0..sourceLen]
 
     // Pre-validate every change path and kind before creating/unlinking anything.
+    var maxDelDepth: usize = 0
+    var hasDeletes = false
     for i in 0..changes.len {
         let ch = &changes[i]
         guard ch.path_len <= 256 && ch.target_len <= 256 else {
@@ -202,6 +214,13 @@ func ApplyPatch(target_dir: str, source_dir: str, changes: []Change) -> !usize u
         if ch.kind != CHANGE_DEL && sourceLen > 0 {
             checkNoSymlinkParents(sourceSlice, rel)?
         }
+        if ch.kind == CHANGE_DEL {
+            hasDeletes = true
+            let d = relSlashDepth(rel)
+            if d > maxDelDepth {
+                maxDelDepth = d
+            }
+        }
     }
 
     var dstBuf: [MAX_PATH]u8
@@ -209,39 +228,58 @@ func ApplyPatch(target_dir: str, source_dir: str, changes: []Change) -> !usize u
     var linkBuf: [MAX_PATH]u8
     var applied: usize = 0
 
-    // Pass 1: apply deletions first so dir<->file and dir<->symlink transitions
-    // replace cleanly regardless of input ordering.
-    for i in 0..changes.len {
-        let ch = &changes[i]
-        if ch.kind != CHANGE_DEL {
-            continue
-        }
-        let rel = ch.path[0..ch.path_len]
-        let dstLen = joinPath(targetSlice, rel, dstBuf)?
-        let dstStr = dstBuf[0..dstLen].as_str()
+    // Pass 1: apply deletions deepest-first so children and nested directories
+    // are pruned before their parent directories regardless of input ordering.
+    if hasDeletes {
+        var remDepth = maxDelDepth + 1
+        while remDepth > 0 {
+            remDepth -= 1
+            let wantDepth = remDepth
+            for i in 0..changes.len {
+                let ch = &changes[i]
+                if ch.kind != CHANGE_DEL {
+                    continue
+                }
+                let rel = ch.path[0..ch.path_len]
+                if relSlashDepth(rel) != wantDepth {
+                    continue
+                }
+                let dstLen = joinPath(targetSlice, rel, dstBuf)?
+                let dstStr = dstBuf[0..dstLen].as_str()
 
-        checkNoSymlinkParents(targetSlice, rel)?
-        if isSymlinkPath(dstStr) {
-            let rm = fs.unlink_checked(dstStr)
-            if rm.err != 0 && rm.err != ERR_NOENT {
-                fail rm.err
-            }
-        } else {
-            let dm = lstatMode(dstStr)
-            if dm.err == ERR_NOENT || dm.err == ERR_NOTDIR {
+                checkNoSymlinkParents(targetSlice, rel)?
+                if isSymlinkPath(dstStr) {
+                    let rm = fs.unlink_checked(dstStr)
+                    if rm.err != 0 && rm.err != ERR_NOENT {
+                        fail rm.err
+                    }
+                } else {
+                    let dm = lstatMode(dstStr)
+                    if dm.err == ERR_NOENT || dm.err == ERR_NOTDIR {
+                        applied += 1
+                        continue
+                    }
+                    if dm.err != 0 {
+                        fail dm.err
+                    }
+                    if (dm.val & MODE_TYPE_MASK) == MODE_DIR {
+                        let rdr = fs.rmdir(dstStr)
+                        if rdr.err != 0 {
+                            if rdr.err == ERR_NOTEMPTY || rdr.err == ERR_EEXIST {
+                                // OverlayFS whiteout of a directory emits a single CHANGE_DEL
+                                // for the directory; RemoveTree never follows or chmods symlinks.
+                                RemoveTree(dstStr)?
+                            } else {
+                                fail rdr.err
+                            }
+                        }
+                    } else {
+                        fs.unlink_checked(dstStr)?
+                    }
+                }
                 applied += 1
-                continue
-            }
-            if dm.err != 0 {
-                fail dm.err
-            }
-            if (dm.val & MODE_TYPE_MASK) == MODE_DIR {
-                fs.rmdir(dstStr)?
-            } else {
-                fs.unlink_checked(dstStr)?
             }
         }
-        applied += 1
     }
 
     // Pass 2: apply additions and modifications.

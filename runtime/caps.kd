@@ -21,11 +21,24 @@ func detectArch() -> str {
     return "amd64"
 }
 
+var g_caps_cached: bool = false
+var g_caps_val: Capabilities
+
 // DetectCapabilities probes the host OS honestly.
 // IMPORTANT: Presence of /dev/kvm alone NEVER raises max_tier to TIER_DEDICATED_VM
 // or sets multi_tenant_safe = true. Tier-2 hardware VM isolation is only claimed
 // when a verified live guest runner is actually enabled and proven ready.
 func DetectCapabilities() -> Capabilities uses /fs:rw, /proc:exec, /env:ro {
+    if g_caps_cached {
+        return g_caps_val
+    }
+    let c = detectCapabilitiesUncached()
+    g_caps_val = c
+    g_caps_cached = true
+    return c
+}
+
+func detectCapabilitiesUncached() -> Capabilities uses /fs:rw, /proc:exec, /env:ro {
     let host_os = detectHostOS()
     let arch = detectArch()
 

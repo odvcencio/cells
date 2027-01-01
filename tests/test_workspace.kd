@@ -240,3 +240,80 @@ test "workspace_diff_overlay_upper_sparse" {
     }
     assert(saw_mod && saw_add && !saw_del, "sparse overlay must never mark untouched base files deleted")
 }
+
+test "workspace_diff_and_apply_deleted_nested_directories_and_symlink_safety" {
+    var rbuf_nd: [256]u8
+    let root = makeWsTempDir(rbuf_nd[..], "deldir")
+    defer {
+        let _ = stdfs.RemoveAll(root)
+    }
+
+    var b_base: [512]u8
+    var b_upper: [512]u8
+    var b_target: [512]u8
+    var pbuf: [512]u8
+    let base = format(b_base[..], "{root}/base").unwrap_or("")
+    let upper = format(b_upper[..], "{root}/upper").unwrap_or("")
+    let target = format(b_target[..], "{root}/target").unwrap_or("")
+    assert(fs.mkdir_all(format(pbuf[..], "{base}/old/nested/deep").unwrap_or("")).err == 0)
+    assert(fs.mkdir_all(format(pbuf[..], "{base}/empty_removed").unwrap_or("")).err == 0)
+    assert(fs.mkdir_all(format(pbuf[..], "{base}/keep_dir").unwrap_or("")).err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/old/nested/deep/leaf.txt").unwrap_or(""), b"bye").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/old/top.txt").unwrap_or(""), b"bye2").err == 0)
+    assert(fs.write_file(format(pbuf[..], "{base}/keep_dir/stay.txt").unwrap_or(""), b"stay").err == 0)
+
+    // Upper keeps keep_dir/stay.txt, removes old/ tree and empty_removed/.
+    assert(fs.mkdir_all(format(pbuf[..], "{upper}/keep_dir").unwrap_or("")).err == 0)
+    assert(fs.write_file(format(pbuf[..], "{upper}/keep_dir/stay.txt").unwrap_or(""), b"stay").err == 0)
+
+    assert(workspace.CopyTree(base, target).err == 0)
+
+    var changes: [32]workspace.Change
+    let dn = workspace.DiffDirs(base, upper, changes[..])
+    assert(dn.err == 0, "DiffDirs must succeed for deleted dirs")
+
+    var saw_old = false
+    var saw_nested = false
+    var saw_deep = false
+    var saw_leaf = false
+    var saw_empty = false
+    for i in 0..dn.val {
+        let ch = &changes[i]
+        let p = ch.path[0..ch.path_len].as_str()
+        if ch.kind == workspace.CHANGE_DEL {
+            if p == "old" { saw_old = true }
+            if p == "old/nested" { saw_nested = true }
+            if p == "old/nested/deep" { saw_deep = true }
+            if p == "old/nested/deep/leaf.txt" { saw_leaf = true }
+            if p == "empty_removed" { saw_empty = true }
+        }
+    }
+    assert(saw_old && saw_nested && saw_deep && saw_leaf && saw_empty, "DiffDirs must emit CHANGE_DEL for removed dirs and children")
+
+    // ApplyPatch prunes deepest-first even though changes are sorted parent-before-child.
+    let ap = workspace.ApplyPatch(target, upper, changes[0..dn.val])
+    assert(ap.err == 0 && ap.val == dn.val, "ApplyPatch must prune nested removed directories cleanly")
+    assert(!fs.exists(format(pbuf[..], "{target}/old").unwrap_or("")), "removed dir old must be deleted")
+    assert(!fs.exists(format(pbuf[..], "{target}/empty_removed").unwrap_or("")), "removed empty dir must be deleted")
+    assert(fs.exists(format(pbuf[..], "{target}/keep_dir/stay.txt").unwrap_or("")), "kept dir must remain intact")
+
+    var d1: [32]u8
+    var d2: [32]u8
+    assert(workspace.TreeDigest(upper, d1[..]).err == 0)
+    assert(workspace.TreeDigest(target, d2[..]).err == 0)
+    assert(bytesEqWs(d1[..], d2[..]), "TreeDigest must match after nested directory deletion")
+
+    // Symlink parent escape on CHANGE_DEL must be refused without touching outside dir.
+    var b_outside: [512]u8
+    var b_sym: [512]u8
+    let outside = format(b_outside[..], "{root}/outside_del").unwrap_or("")
+    assert(fs.mkdir_all(format(pbuf[..], "{outside}/victim").unwrap_or("")).err == 0)
+    let sym_dir = format(b_sym[..], "{target}/sym_parent").unwrap_or("")
+    assert(fs.symlink(outside, sym_dir).err == 0)
+    var bad_del: [1]workspace.Change
+    bad_del[0].kind = workspace.CHANGE_DEL
+    setChangePathLocal(&mut bad_del[0], b"sym_parent/victim")
+    let r_del = workspace.ApplyPatch(target, upper, bad_del[..])
+    assert(r_del.err != 0, "ApplyPatch must refuse CHANGE_DEL through symlink parent")
+    assert(fs.exists(format(pbuf[..], "{outside}/victim").unwrap_or("")), "outside victim dir must remain untouched")
+}

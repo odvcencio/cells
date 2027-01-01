@@ -386,6 +386,20 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     for i in 0..spec.extra_ro.len {
         shimAddExtraRO(&mut req, spec.extra_ro[i])?
     }
+    var fact_b: [512]u8
+    var egr_b: [512]u8
+    let abs_fact = if spec.factotum_sock.len > 0 { shimAbsPath(spec.factotum_sock, fact_b[..]) } else { "" }
+    let abs_egr = if spec.egress_sock.len > 0 { shimAbsPath(spec.egress_sock, egr_b[..]) } else { "" }
+    var need_rw: usize = spec.extra_rw.len
+    if abs_fact.len > 0 { need_rw += 1 }
+    if abs_egr.len > 0 { need_rw += 1 }
+    guard need_rw <= wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
+    if abs_fact.len > 0 {
+        shimAddExtraRW(&mut req, abs_fact)?
+    }
+    if abs_egr.len > 0 {
+        shimAddExtraRW(&mut req, abs_egr)?
+    }
     for i in 0..spec.extra_rw.len {
         shimAddExtraRW(&mut req, spec.extra_rw[i])?
     }
@@ -440,6 +454,18 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
         var tp = shimCopyStr(te_b[..], "TMPDIR=")
         tp += shimCopyStr(te_b[tp..te_b.len], temp_dir)
         shimAddEnv(&mut req, str.from_bytes(te_b[0..tp]))?
+    }
+    if abs_fact.len > 0 && !envHasPrefix(spec.env, "CELLS_FACTOTUM_SOCK=") {
+        var fe_b: [640]u8
+        var fp = shimCopyStr(fe_b[..], "CELLS_FACTOTUM_SOCK=")
+        fp += shimCopyStr(fe_b[fp..fe_b.len], abs_fact)
+        shimAddEnv(&mut req, str.from_bytes(fe_b[0..fp]))?
+    }
+    if abs_egr.len > 0 && !envHasPrefix(spec.env, "CELLS_EGRESS_SOCK=") {
+        var ee_b: [640]u8
+        var ep = shimCopyStr(ee_b[..], "CELLS_EGRESS_SOCK=")
+        ep += shimCopyStr(ee_b[ep..ee_b.len], abs_egr)
+        shimAddEnv(&mut req, str.from_bytes(ee_b[0..ep]))?
     }
 
     var shim_timeout: u64 = 35000u64
@@ -507,7 +533,7 @@ func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize)
         fail ERR_PERM
     }
 
-    let needs_shim = spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.mount_workspace
+    let needs_shim = spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.factotum_sock.len > 0 || spec.egress_sock.len > 0 || spec.mount_workspace
     if needs_shim {
         if target_tier < TIER_HARDENED {
             fail ERR_EOPNOTSUPP

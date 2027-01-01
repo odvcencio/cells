@@ -1,13 +1,33 @@
 // cmd/cells-guest-init/main.kd — zero-alloc PID-1 VM guest init speaking the
-// unified streaming binary CELLRPC1 protocol over stdin/stdout.
+// unified streaming binary CELLRPC1 protocol over /dev/vport0p1 (or stdio),
+// with per-exec Landlock confinement, capability-port gating (/dev/vport0p2,
+// /dev/vport0p3), and atomic warm-VM state reset between reused execs.
 pkg main
 
-import cells.wire
+import (
+    cells.wire
+    std.fs as sfs
+)
 
 const (
     CRPC_REQ_HDR_LEN: usize = 144
     CRPC_REQ_MAX: usize = 2192
     CRPC_CHUNK_MAX: usize = 16384
+
+    LANDLOCK_FS_EXECUTE: usize = 1
+    LANDLOCK_FS_WRITE_FILE: usize = 2
+    LANDLOCK_FS_READ_FILE: usize = 4
+    LANDLOCK_FS_READ_DIR: usize = 8
+    LANDLOCK_FS_TRUNCATE: usize = 0x4000
+    LANDLOCK_RO_RIGHTS: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
+    LANDLOCK_ALL_ABI1: usize = 0x1fff
+    LANDLOCK_ALL_ABI2: usize = 0x3fff
+    LANDLOCK_ALL_ABI3: usize = 0x7fff
+
+    POLLIN: u16 = 1
+    POLLERR: u16 = 8
+    POLLHUP: u16 = 16
+    POLLNVAL: u16 = 32
 
     ERR_IO: i32 = 5
     ERR_INVAL: i32 = 22
@@ -30,13 +50,21 @@ var g_hdr_buf: [16]u8
 var g_req_buf: [2192]u8
 var g_exit_buf: [24]u8
 var g_chunk_buf: [16384]u8
+var g_proc_list: [16384]u8
 var g_req: CrpcExecReq
 var g_exit: wire.CrpcExecExit
 var g_argv: [32]str
 var g_envp: [32]str
+var g_confined_args: [34]str
+var g_exec_args: [32]str
 var g_io_in_fd: i32 = 0i32
 var g_io_out_fd: i32 = 1i32
-var g_dev_path_buf: [256]u8
+var g_is_pid1: bool = false
+var g_ws_mounted: bool = false
+var g_kuda_cache_mounted: bool = false
+var g_poll_fds: [1]i32
+var g_poll_ev: [1]u16
+var g_poll_out: [1]u16
 
 func getU16LE(src: []u8, off: usize) -> u16 {
     return (src[off] as u16) | ((src[off + 1] as u16) << 8u16)
@@ -150,12 +178,12 @@ func writeExactFd(fd: i32, src: []u8) -> !void uses /fs:rw {
     }
 }
 
-func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
+func sendFrameFlags(frame_type: u8, flags: u16, seq: u32, payload: []u8) -> !void uses /fs:rw {
     let hdr = wire.CrpcFrameHdr.{
         magic: wire.CRPC_MAGIC,
         version: wire.CRPC_VERSION,
         frame_type: frame_type,
-        flags: 0u16,
+        flags: flags,
         payload_len: payload.len as u32,
         seq: seq,
     }
@@ -164,6 +192,10 @@ func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
     if payload.len > 0 {
         writeExactFd(g_io_out_fd, payload)?
     }
+}
+
+func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
+    sendFrameFlags(frame_type, 0u16, seq, payload)?
 }
 
 func sendEmptyFrame(frame_type: u8, seq: u32) -> !void uses /fs:rw {
@@ -179,20 +211,223 @@ func sendEmptyFrame(frame_type: u8, seq: u32) -> !void uses /fs:rw {
     writeExactFd(g_io_out_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
 }
 
-func sendExitFrame(seq: u32, exit_code: i32, term_signal: i32, duration_ns: u64) -> !void uses /fs:rw {
+func sendExitFrameFlags(seq: u32, flags: u16, exit_code: i32, term_signal: i32, duration_ns: u64) -> !void uses /fs:rw {
     g_exit.exit_code = exit_code
     g_exit.term_signal = term_signal
     g_exit.duration_ns = duration_ns
     g_exit.peak_memory_bytes = 0u64
     wire.EncodeCrpcExit(&g_exit, g_exit_buf[..])?
-    sendFrame(wire.CRPC_EXEC_EXIT, seq, g_exit_buf[0..wire.CRPC_EXIT_SIZE])?
+    sendFrameFlags(wire.CRPC_EXEC_EXIT, flags, seq, g_exit_buf[0..wire.CRPC_EXIT_SIZE])?
 }
 
-func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
+func landlockHandled(abi: i32) -> usize {
+    if abi >= 3 { return LANDLOCK_ALL_ABI3 }
+    if abi == 2 { return LANDLOCK_ALL_ABI2 }
+    return LANDLOCK_ALL_ABI1
+}
+
+func allowGuestPath(rules: i32, path: str, rights: usize) uses /proc:exec {
+    if path.len == 0 { return }
+    let _ = proc.cell_allow(rules, path, rights)
+}
+
+func allowGuestDev(rules: i32, path: str, dev_rw: usize) -> bool uses /fs:ro, /proc:exec {
+    if !fs.exists(path) { return true }
+    let ar = proc.cell_allow(rules, path, dev_rw)
+    return ar.err == 0
+}
+
+// runConfinedChild runs as `/init --exec-confined <cap_mask> <bin> [args...]`.
+// Confines the workload with Landlock (RO rootfs, RW /tmp + /workspace, /dev/vport0p1
+// completely blocked, /dev/vport0p2 & /dev/vport0p3 allowed ONLY when granted in cap_mask)
+// and execs the target binary in place.
+func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+    let argc = os.argc()
+    if argc < 4 {
+        return 127
+    }
+    let mask_s = os.argv(2)
+    var cap_mask: u16 = 0u16
+    if mask_s == "1" { cap_mask = 1u16 }
+    else if mask_s == "2" { cap_mask = 2u16 }
+    else if mask_s == "3" { cap_mask = 3u16 }
+    else if mask_s == "4" { cap_mask = 4u16 }
+    else if mask_s == "5" { cap_mask = 5u16 }
+    else if mask_s == "6" { cap_mask = 6u16 }
+    else if mask_s == "7" { cap_mask = 7u16 }
+
+    let bin = os.argv(3)
+    var extra_n: usize = 0
+    var i: usize = 4
+    while i < argc && extra_n < wire.CRPC_MAX_ARGS {
+        g_exec_args[extra_n] = os.argv(i)
+        extra_n += 1
+        i += 1
+    }
+
+    let abi = proc.cell_landlock()
+    if abi > 0 {
+        let handled = landlockHandled(abi)
+        let rr = proc.cell_rules(handled)
+        if rr.err != 0 {
+            return 71
+        }
+        let rules = rr.val
+        // Allow directory listing on "/" while denying writes to "/" and blocking
+        // reads/writes to /dev/vport0p1 (CELLRPC1 control channel) and ungranted ports.
+        allowGuestPath(rules, "/", LANDLOCK_FS_READ_DIR)
+        allowGuestPath(rules, "/bin", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/usr", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/lib", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/lib64", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/etc", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/toolchain", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/kuda-cache", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/proc", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/sys", LANDLOCK_RO_RIGHTS)
+        allowGuestPath(rules, "/tmp", handled)
+        // Only grant RW on /workspace when a 9p workspace is actually mounted,
+        // preventing cross-exec state persistence in no-workspace warm VMs.
+        if (cap_mask & 4u16) != 0u16 {
+            allowGuestPath(rules, "/workspace", handled)
+        }
+
+        var dev_rw: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_WRITE_FILE
+        if abi >= 3 {
+            dev_rw = dev_rw | LANDLOCK_FS_TRUNCATE
+        }
+        let _ = allowGuestDev(rules, "/dev/null", dev_rw)
+        let _ = allowGuestDev(rules, "/dev/zero", dev_rw)
+        let _ = allowGuestDev(rules, "/dev/urandom", dev_rw)
+        let _ = allowGuestDev(rules, "/dev/random", dev_rw)
+        if (cap_mask & wire.CRPC_FLAG_CAP_FACTOTUM) != 0u16 {
+            if !allowGuestDev(rules, "/dev/vport0p2", dev_rw) {
+                return 71
+            }
+        }
+        if (cap_mask & wire.CRPC_FLAG_CAP_EGRESS) != 0u16 {
+            if !allowGuestDev(rules, "/dev/vport0p3", dev_rw) {
+                return 71
+            }
+        }
+        let cr = proc.cell_confine(rules)
+        if cr.err != 0 {
+            return 71
+        }
+    }
+
+    let ex = proc.exec(bin, g_exec_args[0..extra_n])
+    if ex.err != 0 {
+        return 127
+    }
+    return 127
+}
+
+func parsePidName(name: []u8) -> i32 {
+    if name.len == 0 || name.len > 10 { return 0 }
+    var val: i32 = 0
+    for i in 0..name.len {
+        let b = name[i]
+        if b < 48u8 || b > 57u8 { return 0 }
+        val = val * 10 + ((b - 48u8) as i32)
+    }
+    return val
+}
+
+func prepareTmpKudaDirs() uses /fs:rw {
+    let _ = fs.mkdir_all("/tmp/home/.cache/kuda/build")
+    if g_kuda_cache_mounted && !fs.exists("/tmp/home/.cache/kuda/mod") {
+        let _ = fs.symlink("/kuda-cache", "/tmp/home/.cache/kuda/mod")
+    }
+}
+
+// resetGuestState runs strictly inside PID-1 /init after a warm-VM exec finishes:
+// 1. SIGKILLs & reaps every surviving user process (PID > 1) so no background
+//    child or sniffer can outlive an exec into the next warm run.
+// 2. Unmounts and mounts a brand-new tmpfs at /tmp so zero files/dotfiles/sockets
+//    can leak between consecutive warm runs.
+// Returns true iff /tmp was cleanly reset; false triggers fail-closed VM teardown.
+func resetGuestState() -> bool uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+    if !g_is_pid1 {
+        return true
+    }
+    let _ = proc.kill(-1, 9)
+    for pass in 0..3 {
+        let lr = fs.list("/proc", g_proc_list[..])
+        var saw_other = false
+        if lr.err == 0 && lr.val > 0 {
+            var it: sfs.DirIter
+            sfs.DirStart(&mut it, g_proc_list[0..lr.val])
+            while true {
+                let nxt = sfs.DirNext(&mut it)
+                guard nxt != none else { break }
+                let entry = nxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+                let pid = parsePidName(entry.name)
+                if pid > 1 {
+                    let _ = proc.kill(pid, 9)
+                    let wr = proc.try_wait(pid)
+                    if wr.err == 11 {
+                        saw_other = true
+                    }
+                }
+            }
+        }
+        if !saw_other { break }
+        if pass < 2 { clock.sleep_ms(2) }
+    }
+
+    var m_out: [128]u8
+    var m_len: usize = 0
+    let u_args: [2]str = ["umount", "/tmp"]
+    let ur = proc.run("/bin/busybox", u_args[..], b"", m_out[..], &mut m_len, 2000)
+    if ur.err != 0 || ur.val != 0 {
+        let ul_args: [3]str = ["umount", "-l", "/tmp"]
+        let ulr = proc.run("/bin/busybox", ul_args[..], b"", m_out[..], &mut m_len, 2000)
+        if ulr.err != 0 || ulr.val != 0 {
+            return false
+        }
+    }
+    let m_tmp: [7]str = ["mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp"]
+    let mr = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
+    if mr.err != 0 || mr.val != 0 {
+        return false
+    }
+    prepareTmpKudaDirs()
+    return true
+}
+
+func capMaskStr(flags: u16) -> str {
+    var m = flags & (wire.CRPC_FLAG_CAP_FACTOTUM | wire.CRPC_FLAG_CAP_EGRESS)
+    if g_ws_mounted {
+        m = m | 4u16
+    }
+    if m == 1u16 { return "1" }
+    if m == 2u16 { return "2" }
+    if m == 3u16 { return "3" }
+    if m == 4u16 { return "4" }
+    if m == 5u16 { return "5" }
+    if m == 6u16 { return "6" }
+    if m == 7u16 { return "7" }
+    return "0"
+}
+
+func startGuestChild(argc: usize, envc: usize, cwd: str, req_flags: u16, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 uses /fs:ro, /proc:exec {
+    if g_is_pid1 && fs.exists("/init") {
+        g_confined_args[0] = "--exec-confined"
+        g_confined_args[1] = capMaskStr(req_flags)
+        for i in 0..argc {
+            g_confined_args[2 + i] = g_argv[i]
+        }
+        return proc.start_pipes("/init", g_confined_args[0..2 + argc], g_envp[0..envc], cwd, stdin_w, stdout_r)
+    }
+    return proc.start_pipes(g_argv[0], g_argv[1..argc], g_envp[0..envc], cwd, stdin_w, stdout_r)
+}
+
+func serveExecReq(seq: u32, req_flags: u16) -> !void uses /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /net:rw {
     let argc = g_req.argc as usize
     let envc = g_req.envc as usize
     guard argc > 0 && argc <= wire.CRPC_MAX_ARGS && envc <= wire.CRPC_MAX_ENVS else {
-        sendExitFrame(seq, 127, 0, 0u64)?
+        sendExitFrameFlags(seq, 0u16, 127, 0, 0u64)?
         return
     }
     for i in 0..argc {
@@ -203,17 +438,18 @@ func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
     }
     let cwd = crpcReqStr(&g_req, g_req.dir_off)
     guard g_argv[0].len > 0 else {
-        sendExitFrame(seq, 127, 0, 0u64)?
+        sendExitFrameFlags(seq, 0u16, 127, 0, 0u64)?
         return
     }
 
     let t0 = clock.mono_ns()
     var child_stdin_w: i32 = -1
     var child_stdout_r: i32 = -1
-    let sp = proc.start_pipes(g_argv[0], g_argv[1..argc], g_envp[0..envc], cwd, &mut child_stdin_w, &mut child_stdout_r)
+    let sp = startGuestChild(argc, envc, cwd, req_flags, &mut child_stdin_w, &mut child_stdout_r)
     if sp.err != 0 {
-        let dur = clock.mono_ns() - t0
-        sendExitFrame(seq, 127, 0, dur)?
+        let now = clock.mono_ns()
+        let dur = if now > t0 { now - t0 } else { 0u64 }
+        sendExitFrameFlags(seq, 0u16, 127, 0, dur)?
         return
     }
     if child_stdin_w >= 0 {
@@ -228,20 +464,43 @@ func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
 
     while !exited {
         if child_stdout_r >= 0 {
-            let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
-            if rd.err == 0 && rd.val > 0 {
-                sendFrame(wire.CRPC_STDOUT_CHUNK, chunk_seq, g_chunk_buf[0..rd.val])?
-                chunk_seq += 1u32
-            } else if rd.err == 0 && rd.val == 0 {
-                fs.close(child_stdout_r)
-                child_stdout_r = -1
+            g_poll_fds[0] = child_stdout_r
+            g_poll_ev[0] = POLLIN
+            g_poll_out[0] = 0u16
+            let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], 20u32)
+            if pr.err == 0 && pr.val > 0 {
+                let rev = g_poll_out[0]
+                if (rev & POLLIN) != 0u16 {
+                    let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
+                    if rd.err == 0 && rd.val > 0 {
+                        sendFrame(wire.CRPC_STDOUT_CHUNK, chunk_seq, g_chunk_buf[0..rd.val])?
+                        chunk_seq += 1u32
+                    } else if rd.err == 0 && rd.val == 0 {
+                        fs.close(child_stdout_r)
+                        child_stdout_r = -1
+                    }
+                } else if (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0u16 {
+                    // Drain any remaining buffered bytes before closing pipe.
+                    while true {
+                        let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
+                        if rd.err != 0 || rd.val == 0 { break }
+                        sendFrame(wire.CRPC_STDOUT_CHUNK, chunk_seq, g_chunk_buf[0..rd.val])?
+                        chunk_seq += 1u32
+                    }
+                    fs.close(child_stdout_r)
+                    child_stdout_r = -1
+                }
             }
         }
 
         if g_req.timeout_ms > 0 && !timed_out {
-            let elapsed_ms = (clock.mono_ns() - t0) / 1000000u64
+            let now = clock.mono_ns()
+            let elapsed_ms = if now > t0 { (now - t0) / 1000000u64 } else { 0u64 }
             if elapsed_ms >= (g_req.timeout_ms as u64) {
                 let _ = proc.kill(pid, 9)
+                if g_is_pid1 {
+                    let _ = proc.kill(-1, 9)
+                }
                 timed_out = true
             }
         }
@@ -257,9 +516,17 @@ func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
         }
     }
 
-    // Drain any trailing bytes left in the stdout pipe after child exit.
+    // Drain any already-buffered bytes left in the stdout pipe without blocking
+    // on orphan background grandchildren that inherited stdout.
     if child_stdout_r >= 0 {
         while true {
+            g_poll_fds[0] = child_stdout_r
+            g_poll_ev[0] = POLLIN
+            g_poll_out[0] = 0u16
+            let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], 0u32)
+            if pr.err != 0 || pr.val == 0 || (g_poll_out[0] & POLLIN) == 0u16 {
+                break
+            }
             let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
             if rd.err != 0 || rd.val == 0 {
                 break
@@ -270,7 +537,8 @@ func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
         fs.close(child_stdout_r)
     }
 
-    let duration_ns = clock.mono_ns() - t0
+    let now_end = clock.mono_ns()
+    let duration_ns = if now_end > t0 { now_end - t0 } else { 0u64 }
     var term_sig: i32 = 0
     if timed_out {
         term_sig = 9
@@ -278,13 +546,24 @@ func serveExecReq(seq: u32) -> !void uses /fs:rw, /clock:ro, /proc:exec {
     } else if exit_code > 128 && exit_code < 160 {
         term_sig = exit_code - 128
     }
-    sendExitFrame(seq, exit_code, term_sig, duration_ns)?
+
+    var exit_flags: u16 = 0u16
+    if g_is_pid1 && (req_flags & wire.CRPC_FLAG_RESET_STATE) != 0u16 {
+        if !resetGuestState() {
+            exit_flags = wire.CRPC_EXIT_FLAG_DIRTY
+        }
+    }
+    sendExitFrameFlags(seq, exit_flags, exit_code, term_sig, duration_ns)?
 }
 
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec {
+@budget(threads = 1)
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /net:rw {
     if os.argc() >= 2 && os.argv(1) == "--check" {
         println("CELLS_GUEST_INIT_OK")
         return 0
+    }
+    if os.argc() >= 2 && os.argv(1) == "--exec-confined" {
+        return runConfinedChild()
     }
 
     var once = false
@@ -303,6 +582,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
 
     // Auto-detect virtio-serial control port when running as PID-1 /init inside a microVM.
     if dev_path.len == 0 && os.argc() >= 1 && os.argv(0) == "/init" {
+        g_is_pid1 = os.pid() == 1
         if fs.exists("/bin/busybox") {
             var m_out: [256]u8
             var m_len: usize = 0
@@ -311,25 +591,27 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
                 let _ = proc.run("/bin/busybox", m_dev_full[..], b"", m_out[..], &mut m_len, 2000)
             }
             let m_proc: [5]str = ["mount", "-t", "proc", "proc", "/proc"]
-            let m_tmp: [5]str = ["mount", "-t", "tmpfs", "tmpfs", "/tmp"]
+            let m_sys: [5]str = ["mount", "-t", "sysfs", "sysfs", "/sys"]
+            let m_tmp: [7]str = ["mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp"]
             let _ = proc.run("/bin/busybox", m_proc[..], b"", m_out[..], &mut m_len, 2000)
+            let _ = proc.run("/bin/busybox", m_sys[..], b"", m_out[..], &mut m_len, 2000)
             let r_tmp = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
 
             // Best-effort virtio-9p mounts for host workspace and Kuda toolchain/module cache.
             let m_ws: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", "workspace", "/workspace"]
             let m_tc: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "toolchain", "/toolchain"]
             let m_km: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "kudamod", "/kuda-cache"]
-            let _ = proc.run("/bin/busybox", m_ws[..], b"", m_out[..], &mut m_len, 2000)
+            let r_ws = proc.run("/bin/busybox", m_ws[..], b"", m_out[..], &mut m_len, 2000)
             let _ = proc.run("/bin/busybox", m_tc[..], b"", m_out[..], &mut m_len, 2000)
             let r_km = proc.run("/bin/busybox", m_km[..], b"", m_out[..], &mut m_len, 2000)
-
+            if r_ws.err == 0 && r_ws.val == 0 {
+                g_ws_mounted = true
+            }
+            if r_km.err == 0 && r_km.val == 0 {
+                g_kuda_cache_mounted = true
+            }
             if r_tmp.err == 0 && r_tmp.val == 0 {
-                let mk_cache: [3]str = ["mkdir", "-p", "/tmp/home/.cache/kuda/build"]
-                let _ = proc.run("/bin/busybox", mk_cache[..], b"", m_out[..], &mut m_len, 2000)
-                if r_km.err == 0 && r_km.val == 0 && !fs.exists("/tmp/home/.cache/kuda/mod") {
-                    let ln_km: [4]str = ["ln", "-s", "/kuda-cache", "/tmp/home/.cache/kuda/mod"]
-                    let _ = proc.run("/bin/busybox", ln_km[..], b"", m_out[..], &mut m_len, 2000)
-                }
+                prepareTmpKudaDirs()
             }
         }
         dev_path = "/dev/vport0p1"
@@ -398,12 +680,12 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         let dr = decodeCrpcReq(g_req_buf[0..plen], &mut g_req)
         if dr.err != 0 {
             eprintln("cells-guest-init: invalid CRPC_EXEC_REQ (errno {})", dr.err)
-            let _ = sendExitFrame(hdr.seq, 125, 0, 0u64)
+            let _ = sendExitFrameFlags(hdr.seq, 0u16, 125, 0, 0u64)
             if once { return 1 }
             continue
         }
 
-        let sr = serveExecReq(hdr.seq)
+        let sr = serveExecReq(hdr.seq, hdr.flags)
         if sr.err != 0 {
             eprintln("cells-guest-init: exec RPC failed (errno {})", sr.err)
             return 1

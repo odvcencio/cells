@@ -1,4 +1,4 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.8.0 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.9.0 (pure-Kuda).
 pkg main
 
 import (
@@ -64,9 +64,12 @@ func printUsage() uses /io/stdout:wo {
           backends [--json]
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--workspace <dir>] [--rootfs <dir>] [--ro <path>] [--rw <path>]
-              [--env <K=V>] [--kuda] [--memory <bytes>] [--cpu <ms>]
-              [--pids <n>] [--timeout <ms>] [--no-seccomp] -- <cmd> [args...]
-          ws <create|list|branch|run|diff|apply|rm> ...
+              [--env <K=V>] [--kuda] [--factotum-sock <path>] [--egress-sock <path>]
+              [--warm] [--vm-pool-sock <path>]
+              [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
+              [--no-seccomp] -- <cmd> [args...]
+          ws <create|list|branch|run|diff|apply|sync|rm> ...
+          vm-pool <up|status|evict|down> [options]
           pack [--name <n>] [--kind cell|cellpack] [--profile edge|dev|ci]
                [--compress] [--hugepage] <src-dir> <out.cell>
           verify [--base <base.cell>] <artifact.cell>
@@ -158,9 +161,18 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
     var workspace_dir = "."
     var workspace_explicit = false
     var rootfs_dir = ""
-    var limits = runtime.DefaultLimits()
+    var limits = runtime.Limits.{
+        memory_bytes: 0,
+        cpu_millis: runtime.DEFAULT_CPU_MILLIS,
+        max_pids: runtime.DEFAULT_MAX_PIDS,
+        timeout_ms: runtime.DEFAULT_TIMEOUT_MS,
+    }
     var seccomp_enabled = true
     var use_kuda = false
+    var factotum_sock = ""
+    var egress_sock = ""
+    var warm_vm = false
+    var vm_pool_sock = ""
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -283,6 +295,49 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
             env_n += 1
         } else if arg == "--kuda" {
             use_kuda = true
+        } else if str.starts_with(arg, "--factotum-sock=") {
+            factotum_sock = str.slice(arg, 16, arg.len)
+            guard factotum_sock.len > 0 else {
+                eprintln("cells run: --factotum-sock requires a non-empty path")
+                return 2
+            }
+        } else if arg == "--factotum-sock" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --factotum-sock requires a path")
+                return 2
+            }
+            factotum_sock = os.argv(i)
+        } else if str.starts_with(arg, "--egress-sock=") {
+            egress_sock = str.slice(arg, 14, arg.len)
+            guard egress_sock.len > 0 else {
+                eprintln("cells run: --egress-sock requires a non-empty path")
+                return 2
+            }
+        } else if arg == "--egress-sock" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --egress-sock requires a path")
+                return 2
+            }
+            egress_sock = os.argv(i)
+        } else if arg == "--warm" {
+            warm_vm = true
+        } else if str.starts_with(arg, "--vm-pool-sock=") {
+            vm_pool_sock = str.slice(arg, 15, arg.len)
+            guard vm_pool_sock.len > 0 else {
+                eprintln("cells run: --vm-pool-sock requires a non-empty path")
+                return 2
+            }
+            warm_vm = true
+        } else if arg == "--vm-pool-sock" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --vm-pool-sock requires a path")
+                return 2
+            }
+            vm_pool_sock = os.argv(i)
+            warm_vm = true
         } else if arg == "--timeout" {
             i += 1
             guard i < argc else {
@@ -391,6 +446,10 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         extra_rw: extra_rw[0..extra_rw_n],
         kuda_toolchain_dir: kbin_dir,
         kuda_mod_cache_dir: kmod_dir,
+        factotum_sock: factotum_sock,
+        egress_sock: egress_sock,
+        warm_vm: warm_vm,
+        vm_pool_sock: vm_pool_sock,
         mount_workspace: workspace_explicit,
         bin: bin,
         args: cmd_args[0..cmd_argc],
@@ -664,6 +723,184 @@ func cmdOCIImport(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stde
     return 0
 }
 
+func cmdVmPoolUsage() uses /io/stdout:wo {
+    println("""
+        Usage: cells vm-pool <up|status|evict|down> [options]
+
+        Commands:
+          up [--sock <path>] [--slots N] [--prewarm N] [--kuda] [--mem-mb N] [--idle-ms N]
+          status [--sock <path>] [--json]
+          evict [--sock <path>] [<workspace-dir>]
+          down [--sock <path>]
+        """)
+}
+
+func cmdVmPool(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /env:ro, /net:rw {
+    if start >= argc {
+        cmdVmPoolUsage()
+        return 2
+    }
+    let sub = os.argv(start)
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        cmdVmPoolUsage()
+        return 0
+    }
+    var sock_b: [512]u8
+    var sock_path = ""
+    var slots: u32 = 2u32
+    var prewarm: u32 = 1u32
+    var use_kuda = false
+    var mem_mb: u32 = 0u32
+    var idle_ms: u64 = 0u64
+    var as_json = false
+    var pos_arg = ""
+
+    var i = start + 1
+    while i < argc {
+        let arg = os.argv(i)
+        if str.starts_with(arg, "--sock=") {
+            sock_path = str.slice(arg, 7, arg.len)
+        } else if arg == "--sock" {
+            i += 1
+            guard i < argc else { eprintln("cells vm-pool: --sock requires a path"); return 2 }
+            sock_path = os.argv(i)
+        } else if arg == "--slots" {
+            i += 1
+            guard i < argc else { eprintln("cells vm-pool: --slots requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() && v.unwrap_or(0) >= 1 && v.unwrap_or(0) <= 4 else {
+                eprintln("cells vm-pool: --slots must be 1..4")
+                return 2
+            }
+            slots = v.unwrap_or(2) as u32
+        } else if arg == "--prewarm" {
+            i += 1
+            guard i < argc else { eprintln("cells vm-pool: --prewarm requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() && v.unwrap_or(99) <= 4 else {
+                eprintln("cells vm-pool: --prewarm must be 0..4")
+                return 2
+            }
+            prewarm = v.unwrap_or(1) as u32
+        } else if arg == "--mem-mb" {
+            i += 1
+            guard i < argc else { eprintln("cells vm-pool: --mem-mb requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() && v.unwrap_or(0) >= 128 && v.unwrap_or(0) <= 2048 else {
+                eprintln("cells vm-pool: --mem-mb must be 128..2048")
+                return 2
+            }
+            mem_mb = v.unwrap_or(256) as u32
+        } else if arg == "--idle-ms" {
+            i += 1
+            guard i < argc else { eprintln("cells vm-pool: --idle-ms requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells vm-pool: invalid --idle-ms"); return 2 }
+            idle_ms = v.unwrap_or(0)
+        } else if arg == "--kuda" {
+            use_kuda = true
+        } else if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells vm-pool: unknown flag {}", arg)
+            return 2
+        } else if pos_arg.len == 0 {
+            pos_arg = arg
+        } else {
+            eprintln("cells vm-pool: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+
+    if sock_path.len == 0 {
+        let sn = runtime.DefaultVmPoolSock(sock_b[..])
+        sock_path = str.from_bytes(sock_b[0..sn])
+    } else {
+        sock_path = wsAbsPath(sock_path, sock_b[..])
+    }
+    if prewarm > slots {
+        prewarm = slots
+    }
+
+    if sub == "up" {
+        let st = runtime.VmPoolEnsureStarted(sock_path, slots, prewarm, use_kuda, mem_mb, idle_ms)
+        if st.err != 0 {
+            eprintln("cells vm-pool up: failed (errno {})", st.err)
+            return 1
+        }
+        println(
+            "vm-pool ready sock={} pid={} slots={} ready={} warm_hits={} cold_boots={}",
+            sock_path,
+            st.val.pid,
+            st.val.slots_total,
+            st.val.slots_ready,
+            st.val.warm_hits,
+            st.val.cold_boots,
+        )
+        return 0
+    }
+    if sub == "status" {
+        let st = runtime.VmPoolQueryStatus(sock_path)
+        if st.err != 0 {
+            if as_json {
+                println("{\"running\":false,\"sock\":\"{}\"}\n", sock_path)
+            } else {
+                println("vm-pool stopped sock={}", sock_path)
+            }
+            return 1
+        }
+        if as_json {
+            println(
+                "{\"running\":true,\"pid\":{},\"slots_total\":{},\"slots_ready\":{},\"exec_count\":{},\"warm_hits\":{},\"cold_boots\":{},\"evictions\":{}}",
+                st.val.pid,
+                st.val.slots_total,
+                st.val.slots_ready,
+                st.val.exec_count,
+                st.val.warm_hits,
+                st.val.cold_boots,
+                st.val.evictions,
+            )
+        } else {
+            println(
+                "vm-pool running sock={} pid={} slots={} ready={} execs={} warm_hits={} cold_boots={} evictions={}",
+                sock_path,
+                st.val.pid,
+                st.val.slots_total,
+                st.val.slots_ready,
+                st.val.exec_count,
+                st.val.warm_hits,
+                st.val.cold_boots,
+                st.val.evictions,
+            )
+        }
+        return 0
+    }
+    if sub == "evict" {
+        var ev_b: [512]u8
+        let target = if pos_arg.len > 0 { wsAbsPath(pos_arg, ev_b[..]) } else { "" }
+        let er = runtime.VmPoolEvict(sock_path, target)
+        if er.err != 0 {
+            eprintln("cells vm-pool evict: failed (errno {})", er.err)
+            return 1
+        }
+        println("vm-pool evicted sock={}", sock_path)
+        return 0
+    }
+    if sub == "down" {
+        let sr = runtime.VmPoolShutdown(sock_path)
+        if sr.err != 0 {
+            eprintln("cells vm-pool down: failed (errno {})", sr.err)
+            return 1
+        }
+        println("vm-pool stopped sock={}", sock_path)
+        return 0
+    }
+    eprintln("cells vm-pool: unknown subcommand {}", sub)
+    cmdVmPoolUsage()
+    return 2
+}
+
 @budget(threads = 1)
 func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
     let argc = os.argc()
@@ -677,7 +914,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.8.0 (pure-Kuda)")
+        println("cells 0.9.0 (pure-Kuda)")
         return 0
     }
     if cmd == "doctor" {
@@ -691,6 +928,9 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
     }
     if cmd == "ws" {
         return cmdWs(argc, 2)
+    }
+    if cmd == "vm-pool" {
+        return cmdVmPool(argc, 2)
     }
     if cmd == "pack" {
         return cmdPack(argc, 2)

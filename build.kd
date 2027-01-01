@@ -1,4 +1,4 @@
-// build.kd — pure-Kuda build, facts-audit, and test driver for cells v0.6.0.
+// build.kd — pure-Kuda build, facts-audit, and test driver for cells v0.9.0.
 // Usage: kuda run build.kd -- [build|test|facts]
 pkg cells_build
 
@@ -7,14 +7,14 @@ import std.json
 
 const (
     OUT_BUF_CAP: usize = 65536
-    FACTS_BUF_CAP: usize = 131072
+    FACTS_BUF_CAP: usize = 524288
     BUILD_TIMEOUT_MS: u64 = 120000
     ERR_FAIL: i32 = 1
     ERR_INVAL: i32 = 22
 )
 
 var g_out: [65536]u8
-var g_facts: [131072]u8
+var g_facts: [524288]u8
 
 func runKuda(kuda_bin: str, args: []str) -> !i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var n: usize = 0
@@ -98,25 +98,28 @@ func buildTarget(kuda_bin: str, src: str, out_bin: str, with_facts: bool) -> !vo
 
 func cmdFacts(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     stdfs.EnsureDir("dist")?
-    let srcs: [4]str = [
+    let srcs: [5]str = [
         "cmd/cells-shim",
         "cmd/cells-zygote",
         "cmd/cells-guest-init",
         "cmd/cells-cellmount",
+        "cmd/cells-vm-zygote",
     ]
-    let bins: [4]str = [
+    let bins: [5]str = [
         "dist/cells-shim",
         "dist/cells-zygote",
         "dist/cells-guest-init",
         "dist/cells-cellmount",
+        "dist/cells-vm-zygote",
     ]
-    let facts_files: [4]str = [
+    let facts_files: [5]str = [
         "dist/cells-shim.facts.json",
         "dist/cells-zygote.facts.json",
         "dist/cells-guest-init.facts.json",
         "dist/cells-cellmount.facts.json",
+        "dist/cells-vm-zygote.facts.json",
     ]
-    for i in 0..4 {
+    for i in 0..5 {
         buildTarget(kuda_bin, srcs[i], bins[i], true)?
         if fs.exists(facts_files[i]) {
             auditFactsFile(facts_files[i], bins[i])?

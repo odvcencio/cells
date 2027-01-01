@@ -317,6 +317,17 @@ func scanBaseDeletes(baseRoot: []u8, upperRoot: []u8, mut out: []mut Change, cou
             if !isBaseLink {
                 let bmr = lstatMode(childPath)?
                 if (bmr & MODE_TYPE_MASK) == MODE_DIR {
+                    let ulr = fs.readlink(upStr, linkBuf)
+                    let umr = lstatMode(upStr)
+                    if ulr.err != 0 && (umr.err == ERR_NOENT || umr.err == ERR_NOTDIR) {
+                        var ch = Change.{  }
+                        clearChange(&mut ch)
+                        ch.kind = CHANGE_DEL
+                        setChangePath(&mut ch, childRel)?
+                        ch.is_symlink = false
+                        ch.mode = (bmr & MODE_PERM_MASK) as u32
+                        pushChange(out, count, &ch)?
+                    }
                     guard depth < MAX_DEPTH else {
                         fail ERR_ELOOP
                     }

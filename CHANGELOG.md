@@ -2,6 +2,28 @@
 
 All notable changes to Cells are documented in this file.
 
+## [0.9.0] - 2027-01-01
+
+### Added
+
+- **Warm KVM MicroVM Pool (`cells-vm-zygote`, `allocs=0`)**: persistent warm pool daemon holding pre-booted QEMU/KVM guests idling at `CRPC_HELLO_READY` and reusing them across `CELLRPC1` execs (`cells vm-pool up|status|evict|down`, `--warm`, `--vm-pool-sock`, `CELLS_VM_WARM=1`, `CELLS_VM_POOL_SOCK`), dropping Tier-2 KVM exec latency from ~923 ms cold boot to ~15–20 ms warm reuse while keeping cold single-shot `ExecKVMCell` intact.
+- **Airgapped `virtio-serial` capability bridge**: `--factotum-sock <path>` (`org.cells.cap.0` -> `/dev/vport0p2`, `CELLS_FACTOTUM_DEV`) and `--egress-sock <path>` (`org.cells.egress.0` -> `/dev/vport0p3`, `CELLS_EGRESS_DEV`) on `cells run` and `cells ws run` with host lazy-dial Unix socket proxying, clean EOF signaling, strict `S_IFSOCK` validation, and zero NIC (`-nic none`).
+- **Guest per-exec Landlock & atomic warm reset (`cells-guest-init`, `allocs=0`)**: single-threaded `@budget(threads = 1)` PID-1 guest init confining workloads with Landlock (RO `/`, unmounted `/workspace` RO, `/dev/vport0p1` denied, `/dev/vport0p2`/`p3` strictly gated by per-exec capability flags), `SIGKILL` + `/proc` reap of orphan processes, and atomic `umount /tmp && mount -t tmpfs` reset between warm runs (failing closed with `CRPC_EXIT_FLAG_DIRTY` on reset failure).
+- **Bidirectional Tier-1 <-> Tier-2 `ws` sync**: `cells ws sync [--to=overlay|stage] <name>` folding `vmstage` edits and file deletions (via real kernel OverlayFS whiteouts) back into `upper/` so Tier-1 runs resume cleanly; `ws branch` also preserves OverlayFS whiteouts.
+
+### Fixed
+
+- Upgraded full build, `--facts` buffer (`512 KiB`), and all 5 test suites cleanly to Kuda `0.25.0`.
+- `workspace/diff.kd` (`scanBaseDeletes`) now emits `CHANGE_DEL` for deleted directories and `workspace/patch.kd` (`ApplyPatch`) prunes deletions deepest-first with symlink-parent escape checks and safe `RemoveTree` fallback on OverlayFS directory whiteouts.
+- `cmd/cells/ws.kd` (`cmdWsCreate`) verifies `S_IFREG` regular-file mode before unpacking `*.cell` artifacts so directories ending in `.cell` are handled cleanly.
+- `tests/test_runtime_cli.kd` isolates `CELLS_STATE_DIR` to temporary per-test directories so test runs never touch `~/.cells/workspaces`.
+
+## [0.8.0] - 2026-12-30
+
+### Added
+
+- Persistent CoW Kuda worktrees (`cells ws create|list|branch|run|diff|apply|rm`) across Tier-1 OverlayFS and Tier-2 KVM `virtio-9p` with `--kuda` toolchain/cache mounting.
+
 ## [0.7.1] - 2026-12-30
 
 ### Changed

@@ -38,6 +38,7 @@ const (
     ERR_INVAL: i32 = 22
     ERR_NOSPC: i32 = 28
     ERR_NAMETOOLONG: i32 = 36
+    ERR_NOTEMPTY: i32 = 39
     ERR_ELOOP: i32 = 40
 
     BYTE_NUL: u8 = 0

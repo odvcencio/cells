@@ -68,6 +68,29 @@ const (
     CRPC_STDOUT_CHUNK: u8 = 3
     CRPC_STDERR_CHUNK: u8 = 4
     CRPC_EXEC_EXIT: u8 = 5
+    CRPC_POOL_EXEC: u8 = 6
+    CRPC_POOL_STATUS: u8 = 7
+    CRPC_POOL_EVICT: u8 = 8
+    CRPC_POOL_SHUTDOWN: u8 = 9
+
+    // CELLRPC1 per-exec header flags (CrpcFrameHdr.flags).
+    CRPC_FLAG_CAP_FACTOTUM: u16 = 1u16
+    CRPC_FLAG_CAP_EGRESS: u16 = 2u16
+    CRPC_FLAG_RESET_STATE: u16 = 4u16
+
+    // CRPC_EXEC_EXIT header flags (CrpcFrameHdr.flags).
+    CRPC_EXIT_FLAG_DIRTY: u16 = 1u16
+
+    // Warm VM pool exec request layout (fixed zero-alloc wire payload).
+    CRPC_POOL_REQ_HDR_LEN: usize = 164
+    CRPC_POOL_STRTAB_CAP: usize = 3584
+    CRPC_POOL_REQ_MAX: usize = 3748
+    CRPC_POOL_STATUS_SIZE: usize = 48
+
+    // CrpcPoolExecReq.flags bits.
+    POOL_FLAG_CAP_FACTOTUM: u32 = 1u32
+    POOL_FLAG_CAP_EGRESS: u32 = 2u32
+    POOL_FLAG_MOUNT_WS: u32 = 4u32
 
     // POSIX errno codes used for codec failures.
     ERR_INVAL: i32 = 22
@@ -147,6 +170,37 @@ struct CrpcExecExit {
     term_signal: i32,
     duration_ns: u64,
     peak_memory_bytes: u64,
+}
+
+// Flat zero-alloc warm VM pool exec request (CRPC_POOL_EXEC payload).
+struct CrpcPoolExecReq {
+    timeout_ms: i64,
+    mem_mb: u32,
+    net_mode: i32,
+    flags: u32,
+    argc: u16,
+    envc: u16,
+    ws_dir_off: u16,
+    tc_dir_off: u16,
+    mod_dir_off: u16,
+    factotum_sock_off: u16,
+    egress_sock_off: u16,
+    strtab_len: u16,
+    argv_off: [32]u16,
+    envp_off: [32]u16,
+    strtab: [3584]u8,
+}
+
+// Fixed 48-byte LE warm VM pool status snapshot (CRPC_POOL_STATUS reply).
+struct CrpcPoolStatus {
+    pid: u32,
+    slots_total: u32,
+    slots_ready: u32,
+    reserved: u32,
+    exec_count: u64,
+    warm_hits: u64,
+    cold_boots: u64,
+    evictions: u64,
 }
 
 // ── Little-endian helpers ────────────────────────────────────────────────────
@@ -522,7 +576,7 @@ func DecodeCrpcHdr(data: []u8) -> !CrpcFrameHdr {
         fail ERR_INVAL
     }
     let frame_type = data[5]
-    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_EXEC_EXIT else {
+    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_POOL_SHUTDOWN else {
         fail ERR_INVAL
     }
     return CrpcFrameHdr.{
@@ -554,6 +608,199 @@ func DecodeCrpcExit(data: []u8) -> !CrpcExecExit {
         term_signal: getU32(data, 4) as i32,
         duration_ns: getU64(data, 8),
         peak_memory_bytes: getU64(data, 16),
+    }
+}
+
+// ── Warm VM Pool Wire Codecs (zero-alloc) ────────────────────────────────────
+
+func PoolReqInit(req: &mut CrpcPoolExecReq) {
+    req.timeout_ms = 30000
+    req.mem_mb = 256u32
+    req.net_mode = 0
+    req.flags = 0u32
+    req.argc = 0u16
+    req.envc = 0u16
+    req.ws_dir_off = 0u16
+    req.tc_dir_off = 0u16
+    req.mod_dir_off = 0u16
+    req.factotum_sock_off = 0u16
+    req.egress_sock_off = 0u16
+    req.strtab_len = 1u16
+    for i in 0..CRPC_MAX_ARGS {
+        req.argv_off[i] = 0u16
+    }
+    for i in 0..CRPC_MAX_ENVS {
+        req.envp_off[i] = 0u16
+    }
+    for i in 0..CRPC_POOL_STRTAB_CAP {
+        req.strtab[i] = 0u8
+    }
+}
+
+func PoolReqIntern(req: &mut CrpcPoolExecReq, s: str) -> u16 {
+    let raw = s.bytes()
+    if raw.len == 0 {
+        return 0u16
+    }
+    for i in 0..raw.len {
+        if raw[i] == 0u8 {
+            return 0u16
+        }
+    }
+    let cur = req.strtab_len as usize
+    if cur == 0 || cur > CRPC_POOL_STRTAB_CAP {
+        return 0u16
+    }
+    if raw.len >= CRPC_POOL_STRTAB_CAP - cur {
+        return 0u16
+    }
+    let off = cur as u16
+    for i in 0..raw.len {
+        req.strtab[cur + i] = raw[i]
+    }
+    req.strtab[cur + raw.len] = 0u8
+    req.strtab_len = (cur + raw.len + 1) as u16
+    return off
+}
+
+func PoolReqStr(req: &CrpcPoolExecReq, off: u16) -> str {
+    let start = off as usize
+    let limit = req.strtab_len as usize
+    if start == 0 || start >= limit || limit > CRPC_POOL_STRTAB_CAP {
+        return ""
+    }
+    var end = start
+    while end < limit && req.strtab[end] != 0u8 {
+        end += 1
+    }
+    return req.strtab[start..end].as_str()
+}
+
+func EncodePoolReq(req: &CrpcPoolExecReq, mut out: []mut u8) -> !usize {
+    let slen = req.strtab_len as usize
+    guard slen >= 1 && slen <= CRPC_POOL_STRTAB_CAP else {
+        fail ERR_INVAL
+    }
+    guard (req.argc as usize) <= CRPC_MAX_ARGS && (req.envc as usize) <= CRPC_MAX_ENVS else {
+        fail ERR_INVAL
+    }
+    let total = CRPC_POOL_REQ_HDR_LEN + slen
+    guard out.len >= total else {
+        fail ERR_NOSPC
+    }
+    putU64(out, 0, req.timeout_ms as u64)
+    putU32(out, 8, req.mem_mb)
+    putU32(out, 12, req.net_mode as u32)
+    putU32(out, 16, req.flags)
+    putU16(out, 20, req.argc)
+    putU16(out, 22, req.envc)
+    putU16(out, 24, req.ws_dir_off)
+    putU16(out, 26, req.tc_dir_off)
+    putU16(out, 28, req.mod_dir_off)
+    putU16(out, 30, req.factotum_sock_off)
+    putU16(out, 32, req.egress_sock_off)
+    putU16(out, 34, req.strtab_len)
+    for i in 0..CRPC_MAX_ARGS {
+        putU16(out, 36 + i * 2, req.argv_off[i])
+    }
+    for i in 0..CRPC_MAX_ENVS {
+        putU16(out, 100 + i * 2, req.envp_off[i])
+    }
+    for i in 0..slen {
+        out[CRPC_POOL_REQ_HDR_LEN + i] = req.strtab[i]
+    }
+    return total
+}
+
+func DecodePoolReq(data: []u8, req: &mut CrpcPoolExecReq) -> !void {
+    guard data.len >= CRPC_POOL_REQ_HDR_LEN && data.len <= CRPC_POOL_REQ_MAX else {
+        fail ERR_INVAL
+    }
+    let argc = getU16(data, 20)
+    let envc = getU16(data, 22)
+    let ws_off = getU16(data, 24)
+    let tc_off = getU16(data, 26)
+    let mod_off = getU16(data, 28)
+    let fact_off = getU16(data, 30)
+    let egr_off = getU16(data, 32)
+    let strtab_len = getU16(data, 34)
+    let slen = strtab_len as usize
+    guard (argc as usize) <= CRPC_MAX_ARGS && (envc as usize) <= CRPC_MAX_ENVS else {
+        fail ERR_INVAL
+    }
+    guard slen >= 1 && slen <= CRPC_POOL_STRTAB_CAP else {
+        fail ERR_INVAL
+    }
+    guard CRPC_POOL_REQ_HDR_LEN + slen <= data.len else {
+        fail ERR_INVAL
+    }
+    guard data[CRPC_POOL_REQ_HDR_LEN] == 0u8 && data[CRPC_POOL_REQ_HDR_LEN + slen - 1] == 0u8 else {
+        fail ERR_INVAL
+    }
+    guard validStrOff(ws_off, slen) && validStrOff(tc_off, slen) && validStrOff(mod_off, slen) && validStrOff(fact_off, slen) && validStrOff(egr_off, slen) else {
+        fail ERR_INVAL
+    }
+    req.timeout_ms = getU64(data, 0) as i64
+    req.mem_mb = getU32(data, 8)
+    req.net_mode = getU32(data, 12) as i32
+    req.flags = getU32(data, 16)
+    req.argc = argc
+    req.envc = envc
+    req.ws_dir_off = ws_off
+    req.tc_dir_off = tc_off
+    req.mod_dir_off = mod_off
+    req.factotum_sock_off = fact_off
+    req.egress_sock_off = egr_off
+    req.strtab_len = strtab_len
+    for i in 0..CRPC_MAX_ARGS {
+        let off = getU16(data, 36 + i * 2)
+        if i < (argc as usize) {
+            guard validStrOff(off, slen) else { fail ERR_INVAL }
+        }
+        req.argv_off[i] = off
+    }
+    for i in 0..CRPC_MAX_ENVS {
+        let off = getU16(data, 100 + i * 2)
+        if i < (envc as usize) {
+            guard validStrOff(off, slen) else { fail ERR_INVAL }
+        }
+        req.envp_off[i] = off
+    }
+    for i in 0..slen {
+        req.strtab[i] = data[CRPC_POOL_REQ_HDR_LEN + i]
+    }
+    for i in slen..CRPC_POOL_STRTAB_CAP {
+        req.strtab[i] = 0u8
+    }
+}
+
+func EncodePoolStatus(st: &CrpcPoolStatus, mut out: []mut u8) -> !void {
+    guard out.len >= CRPC_POOL_STATUS_SIZE else {
+        fail ERR_NOSPC
+    }
+    putU32(out, 0, st.pid)
+    putU32(out, 4, st.slots_total)
+    putU32(out, 8, st.slots_ready)
+    putU32(out, 12, st.reserved)
+    putU64(out, 16, st.exec_count)
+    putU64(out, 24, st.warm_hits)
+    putU64(out, 32, st.cold_boots)
+    putU64(out, 40, st.evictions)
+}
+
+func DecodePoolStatus(data: []u8) -> !CrpcPoolStatus {
+    guard data.len >= CRPC_POOL_STATUS_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    return CrpcPoolStatus.{
+        pid: getU32(data, 0),
+        slots_total: getU32(data, 4),
+        slots_ready: getU32(data, 8),
+        reserved: getU32(data, 12),
+        exec_count: getU64(data, 16),
+        warm_hits: getU64(data, 24),
+        cold_boots: getU64(data, 32),
+        evictions: getU64(data, 40),
     }
 }
 

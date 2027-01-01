@@ -16,6 +16,8 @@ const (
     DEFAULT_VM_MEM_MIB: u64 = 1024
     DEFAULT_VSOCK_CID: u32 = 3
     VIRTIO_SERIAL_PORT_NAME: str = "org.cells.rpc.0"
+    VIRTIO_SERIAL_CAP_PORT_NAME: str = "org.cells.cap.0"
+    VIRTIO_SERIAL_EGRESS_PORT_NAME: str = "org.cells.egress.0"
 )
 
 // VMConfig carries unified hypervisor parameters for Tier-2 CELLRPC1 guests.
