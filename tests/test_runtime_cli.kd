@@ -2236,7 +2236,8 @@ func readExactNet_t(fd: i32, mut dst: []mut u8, timeout_ms: u32) -> bool uses /n
     return true
 }
 
-func serveOneFactotum9PConn_t(cfd: i32, vault: &mut factotum.Vault) uses /net:rw {
+func serveOneFactotum9PConn_t(cfd: i32, vault: &mut factotum.Vault, mode: u8) uses /net:rw {
+    // mode: 0 = normal std.factotum, 1 = hostile oversized Tclunk reply, 2 = wrong-tag Rlerror on Twalk
     var st: factotum.ServerState
     factotum.ServerInit(&mut st)
     var req_buf: [4608]u8
@@ -2246,18 +2247,32 @@ func serveOneFactotum9PConn_t(cfd: i32, vault: &mut factotum.Vault) uses /net:rw
         let total = get32LE_t(req_buf[..], 0) as usize
         if total < p9.P9_HDR_SIZE || total > req_buf.len { break }
         if !readExactNet_t(cfd, req_buf[4..total], 1000u32) { break }
-        let rlen = factotum.HandleFrame(vault, &mut st, req_buf[0..total], resp_buf[..])
-        if rlen.err != 0 || rlen.val == 0 { break }
+        var rlen_val: usize = 0
+        if mode == 1u8 && req_buf[4] == p9.P9_TCLUNK {
+            // Send an oversized 75-byte reply to Tclunk carrying poison bytes past byte 11.
+            let poison = b"CORRUPTED_BY_TCLUNK_REPLY_0123456789_CORRUPTED_BY_TCLUNK_REPLY!!"
+            let hr = p9.ParseHeader(req_buf[0..total])
+            let tag = if hr.err == 0 { hr.val.tag } else { 6u16 }
+            rlen_val = p9.EncodeRread(resp_buf[..], tag, poison).unwrap_or(0)
+        } else if mode == 2u8 && req_buf[4] == p9.P9_TWALK {
+            // Send Rlerror(ENOENT=2) with mismatched tag (0x1234 != 2).
+            rlen_val = p9.EncodeRlerror(resp_buf[..], 0x1234u16, 2u32).unwrap_or(0)
+        } else {
+            let rlen = factotum.HandleFrame(vault, &mut st, req_buf[0..total], resp_buf[..])
+            if rlen.err != 0 || rlen.val == 0 { break }
+            rlen_val = rlen.val
+        }
+        if rlen_val == 0 { break }
         var sent: usize = 0
-        while sent < rlen.val {
-            let wr = net.write_timeout(cfd, resp_buf[sent..rlen.val], 1000u32)
+        while sent < rlen_val {
+            let wr = net.write_timeout(cfd, resp_buf[sent..rlen_val], 1000u32)
             if wr.err != 0 || wr.val == 0 { return }
             sent += wr.val
         }
     }
 }
 
-func sendRecv9pFrameFactotum_t(
+func sendRecv9pFrameFactotumMode_t(
     in_w: i32,
     out_r: i32,
     req: []u8,
@@ -2265,6 +2280,7 @@ func sendRecv9pFrameFactotum_t(
     fact_lfd: i32,
     vault: &mut factotum.Vault,
     fact_hits: &mut usize,
+    mode: u8,
 ) -> usize uses /fs:rw, /net:rw {
     if !writeExactPipe(in_w, req) { return 0 }
     var got: usize = 0
@@ -2274,7 +2290,7 @@ func sendRecv9pFrameFactotum_t(
             let cfd = net.accept_timeout(fact_lfd, 0u32) ?? -1i32
             if cfd >= 0 {
                 *fact_hits += 1
-                serveOneFactotum9PConn_t(cfd, vault)
+                serveOneFactotum9PConn_t(cfd, vault, mode)
                 net.close(cfd)
             }
         }
@@ -2293,6 +2309,18 @@ func sendRecv9pFrameFactotum_t(
         }
     }
     return need
+}
+
+func sendRecv9pFrameFactotum_t(
+    in_w: i32,
+    out_r: i32,
+    req: []u8,
+    mut resp: []mut u8,
+    fact_lfd: i32,
+    vault: &mut factotum.Vault,
+    fact_hits: &mut usize,
+) -> usize uses /fs:rw, /net:rw {
+    return sendRecv9pFrameFactotumMode_t(in_w, out_r, req, resp, fact_lfd, vault, fact_hits, 0u8)
 }
 
 test "cells_cellmount_synth9p_std_factotum_interop_live" {
@@ -2465,6 +2493,18 @@ test "cells_cellmount_synth9p_std_factotum_interop_live" {
     let bad_cmd = sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
     assert(bad_cmd > 0 && resp[4] == p9.P9_RLERROR && (p9.DecodeRlerror(resp[0..bad_cmd]) ?? 0u32) == 22u32, "incomplete sign cmd must return EINVAL=22")
     assert(fact_hits == hits_before_bad, "invalid command under --factotum-proto factotum must not dial socket")
+
+    // Hostile peer regression 1: oversized >11-byte Tclunk reply must NEVER clobber Rread payload!
+    rlen = p9.EncodeTwrite(req[..], 7u16, 2u32, 0u64, b"sign SIGN_KEY hello-cells-9p")?
+    assert(sendRecv9pFrameFactotumMode_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits, 1u8) > 0 && resp[4] == p9.P9_RWRITE)
+    rlen = p9.EncodeTread(req[..], 8u16, 2u32, 0u64, 512u32)?
+    let rd_cl = sendRecv9pFrameFactotumMode_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits, 1u8)
+    assert(rd_cl > 0 && resp[4] == p9.P9_RREAD && p9.DecodeRread(resp[0..rd_cl])?.as_str() == exp_sig_line, "oversized Tclunk reply must never clobber copied Rread signature")
+
+    // Hostile peer regression 2: wrong-tag Rlerror must return EIO=5 (not peer's spoofed errno=2)!
+    rlen = p9.EncodeTwrite(req[..], 9u16, 2u32, 0u64, b"sign SIGN_KEY hello-cells-9p")?
+    let rd_wt = sendRecv9pFrameFactotumMode_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits, 2u8)
+    assert(rd_wt > 0 && resp[4] == p9.P9_RLERROR && (p9.DecodeRlerror(resp[0..rd_wt]) ?? 0u32) == 5u32, "wrong-tag Rlerror must fail closed with EIO=5")
 
     fs.close(cm_in2)
     cm_in2 = -1

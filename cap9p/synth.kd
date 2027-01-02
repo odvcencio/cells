@@ -525,7 +525,7 @@ func synthP9Exchange(fd: i32, req_len: usize, want_type: u8, want_tag: u16, time
         return (0, ERRNO_EIO)
     }
     let hr = p9.ParseHeader(g_synth.fact_p9_rx[0..total])
-    if hr.err != 0 {
+    if hr.err != 0 || hr.val.tag != want_tag {
         return (0, ERRNO_EIO)
     }
     if hr.val.msg_type == p9.P9_RLERROR {
@@ -535,7 +535,7 @@ func synthP9Exchange(fd: i32, req_len: usize, want_type: u8, want_tag: u16, time
         }
         return (0, ERRNO_EIO)
     }
-    if hr.val.msg_type != want_type || hr.val.tag != want_tag {
+    if hr.val.msg_type != want_type {
         return (0, ERRNO_EIO)
     }
     return (total, 0u32)
@@ -611,19 +611,20 @@ func synthFactotumTry9P(fd: i32, challenge: []u8, ver_timeout_ms: u32) -> (u32, 
     if reno != 0u32 { return (reno, true) }
     let dr = p9.DecodeRread(g_synth.fact_p9_rx[0..rrx])
     if dr.err != 0 { return (ERRNO_EIO, true) }
-
-    let clen = p9.EncodeTclunk(g_synth.fact_p9_tx[..], 6u16, 2u32)
-    if clen.err == 0 {
-        let (_, _) = synthP9Exchange(fd, clen.val, p9.P9_RCLUNK, 6u16, 500u32)
-    }
-
-    if dr.val.len == 0 && !is_keys {
+    if (dr.val.len == 0 && !is_keys) || dr.val.len > SYNTH_FACT_RESP_CAP - 1 {
         return (ERRNO_EIO, true)
     }
+    // Copy Rread payload out of fact_p9_rx BEFORE sending Tclunk so any peer
+    // Tclunk response can never overwrite the borrowed dr.val slice.
     var ncopy = synthCopyBytes(g_synth.fact_resp[0..SYNTH_FACT_RESP_CAP - 1], dr.val)
     if ncopy > 0 && g_synth.fact_resp[ncopy - 1] != 10u8 {
         g_synth.fact_resp[ncopy] = 10u8
         ncopy += 1
+    }
+
+    let clen = p9.EncodeTclunk(g_synth.fact_p9_tx[..], 6u16, 2u32)
+    if clen.err == 0 {
+        let (_, _) = synthP9Exchange(fd, clen.val, p9.P9_RCLUNK, 6u16, 500u32)
     }
     synthWipeP9Scratch()
     g_synth.fact_resp_len = ncopy
