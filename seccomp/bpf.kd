@@ -366,3 +366,62 @@ func InstallForArch(arch: str, net_mode: i32, post_pivot: bool, block_io_uring: 
     let n = BuildFilterForArch(arch, net_mode, post_pivot, block_io_uring, insns[..])?
     proc.cell_seccomp(insns[0..n])?
 }
+
+// BuildGuestFilterX86_64 compiles the hardened cBPF seccomp filter installed
+// inside Tier-2 KVM guests by cells-guest-init before execing workloads.
+// Blocks all Tier-1 escape/mount/namespace/io_uring syscalls PLUS device node
+// creation (mknod/mknodat), hostname/domain mutation (sethostname/setdomainname),
+// kernel log/clock tampering, and non-AF_UNIX sockets when airgapped.
+func BuildGuestFilterX86_64(net_mode: i32, mut out: []mut u64) -> !usize {
+    guard validNetMode(net_mode) else {
+        fail ERR_INVAL
+    }
+    var b: BpfBuilder
+    b.len = 0
+
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARCH)?
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, LBL_NEXT, LBL_KILL_ARCH)?
+
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_NR)?
+    emitJmp(&mut b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, LBL_DENY_EPERM, LBL_NEXT)?
+
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, 41, LBL_CHECK_SOCK, LBL_NEXT)?
+
+    let guest_deny: [55]u32 = [
+        // 21 always-denied attack-surface syscalls
+        246, 320, 321, 323, 298, 101, 310, 311, 175, 313, 176,
+        304, 248, 249, 250, 163, 167, 168, 169, 172, 173,
+        // 13 mount/namespace seal syscalls
+        165, 166, 155, 161, 272, 308, 428, 429, 430, 431, 432, 433, 442,
+        // 9 guest-specific device/UTS/clock/klog lockdown syscalls:
+        133, // mknod
+        259, // mknodat
+        170, // sethostname
+        171, // setdomainname
+        103, // syslog
+        164, // settimeofday
+        227, // clock_settime
+        159, // adjtimex
+        305, // clock_adjtime
+        // 12 SysV IPC & POSIX mqueue syscalls (prevent cross-exec kernel IPC persistence):
+        29, 30, 31, 64, 65, 66, 68, 69, 70, 71, 240, 241,
+    ]
+    for i in 0..55 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, guest_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+    }
+
+    let uring_deny: [3]u32 = [425, 426, 427]
+    for i in 0..3 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, uring_deny[i], LBL_DENY_ENOSYS, LBL_NEXT)?
+    }
+
+    emitSocketAndTerminals(&mut b, net_mode)?
+    return resolveFilter(&b, out)
+}
+
+// InstallGuest installs the zero-alloc Tier-2 guest seccomp-BPF filter.
+func InstallGuest(net_mode: i32) -> !void uses /proc:exec {
+    var insns: [128]u64
+    let n = BuildGuestFilterX86_64(net_mode, insns[..])?
+    proc.cell_seccomp(insns[0..n])?
+}

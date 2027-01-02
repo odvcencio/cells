@@ -231,6 +231,75 @@ func wsPrintChanges(n: usize) uses /io/stdout:wo {
     println("added={} modified={} deleted={}", added, modified, deleted)
 }
 
+func wsApplyChangesToUpper(
+    base_dir: str,
+    src_dir: str,
+    upper_dir: str,
+    work_dir: str,
+    merged_dir: str,
+    changes: []workspace.Change,
+) -> !void uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+    if changes.len == 0 {
+        return
+    }
+    var has_del = false
+    for i in 0..changes.len {
+        if changes[i].kind == workspace.CHANGE_DEL {
+            has_del = true
+            break
+        }
+    }
+    if !has_del {
+        let _ = workspace.ApplyPatch(upper_dir, src_dir, changes)?
+        return
+    }
+
+    fs.mkdir_all(upper_dir)?
+    fs.mkdir_all(work_dir)?
+    fs.mkdir_all(merged_dir)?
+    let pid = proc.fork()?
+    if pid == 0 {
+        let sp = proc.cell_spaces(false)
+        if sp.err != 0 { os.exit(71) }
+        let ov = proc.cell_overlay(base_dir, upper_dir, work_dir, merged_dir)
+        if ov.err != 0 { os.exit(72) }
+        let ap = workspace.ApplyPatch(merged_dir, src_dir, changes)
+        if ap.err != 0 {
+            if ap.err == workspace.ERR_EIO { os.exit(74) }
+            os.exit(73)
+        }
+        os.exit(0)
+    }
+
+    var exit_code: i32 = 125
+    let t0 = clock.mono_ns()
+    while true {
+        let wr = proc.wait_nb(pid, &mut exit_code)
+        if wr.err != 0 {
+            fail workspace.ERR_EIO
+        }
+        if wr.val {
+            break
+        }
+        if (clock.mono_ns() - t0) >= 30000000000u64 {
+            let _ = proc.kill(pid, 9)
+            for _ in 0..50 {
+                let rr = proc.wait_nb(pid, &mut exit_code)
+                if rr.err != 0 || rr.val { break }
+                clock.sleep_ms(2)
+            }
+            fail workspace.ERR_EIO
+        }
+        clock.sleep_ms(1)
+    }
+    if exit_code == 74 {
+        fail workspace.ERR_EIO
+    }
+    if exit_code != 0 {
+        fail workspace.ERR_PERM
+    }
+}
+
 func cmdWsUsage() uses /io/stdout:wo {
     println("""
         Usage: cells ws <command> [options]
@@ -241,10 +310,13 @@ func cmdWsUsage() uses /io/stdout:wo {
           branch <src> <dst>
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--ro <path>] [--rw <path>] [--env <K=V>] [--kuda]
+              [--factotum-sock <path>] [--egress-sock <path>]
+              [--warm] [--vm-pool-sock <path>]
               [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
               [--no-seccomp] <name> -- <cmd> [args...]
           diff <name>
           apply <name> [<target-dir>]
+          sync [--to=overlay|stage] <name>
           rm <name>
         """)
 }
@@ -275,7 +347,24 @@ func cmdWsCreate(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
 
     var base_b: [640]u8
     var abs_base = ""
+    var is_cell_file = false
     if str.ends_with(src, ".cell") {
+        let mr = fs.mode(src)
+        if mr.err != 0 {
+            let _ = workspace.RemoveTree(ws_dir)
+            eprintln("cells ws create: source not found: {}", src)
+            return 1
+        }
+        let ftype = mr.val & workspace.MODE_TYPE_MASK
+        if ftype == workspace.MODE_REG {
+            is_cell_file = true
+        } else if ftype != workspace.MODE_DIR {
+            let _ = workspace.RemoveTree(ws_dir)
+            eprintln("cells ws create: '{}' is not a regular .cell file or directory", src)
+            return 1
+        }
+    }
+    if is_cell_file {
         let local_base = wsJoin(ws_dir, "base", base_b[..])
         let ur = format.UnpackFile(src, local_base)
         if ur.err != 0 {
@@ -343,7 +432,7 @@ func cmdWsList() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /
     return 0
 }
 
-func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /env:ro {
     guard argc - start == 2 else {
         eprintln("cells ws branch: usage: ws branch <src> <dst>")
         return 2
@@ -374,11 +463,12 @@ func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
     var dst_local_b: [704]u8
     let src_local_base = wsJoin(src_dir, "base", src_local_b[..])
     var eff_base_dir = src_base_dir
+    var su_b: [704]u8
+    let src_upper = wsJoin(src_dir, "upper", su_b[..])
     var src_ws = workspace.Workspace.{  }
     src_ws.active = true
     src_ws.base_len = wsCopyStr(src_ws.base_dir[..], src_base_dir)
-    var su_b: [704]u8
-    src_ws.upper_len = wsCopyStr(src_ws.upper_dir[..], wsJoin(src_dir, "upper", su_b[..]))
+    src_ws.upper_len = wsCopyStr(src_ws.upper_dir[..], src_upper)
     let br = workspace.Branch(&src_ws, state_dir, dst_name)
     if br.err != 0 {
         eprintln("cells ws branch: failed (errno {})", br.err)
@@ -405,6 +495,33 @@ func cmdWsBranch(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
             eprintln("cells ws branch: failed copying vmstage (errno {})", cr.err)
             return 1
         }
+    } else if fs.exists(src_upper) {
+        // Preserve OverlayFS whiteout deletions that plain CopyTree cannot mknod.
+        let dr = workspace.DiffOverlayUpper(src_base_dir, src_upper, g_changes[..])
+        if dr.err == 0 && dr.val > 0 {
+            var del_n: usize = 0
+            for i in 0..dr.val {
+                if g_changes[i].kind == workspace.CHANGE_DEL {
+                    del_n += 1
+                }
+            }
+            if del_n > 0 {
+                var du_b: [704]u8
+                var dw_b: [704]u8
+                var dm_b: [704]u8
+                let dst_up = wsJoin(dst_dir, "upper", du_b[..])
+                let dst_wk = wsJoin(dst_dir, "work.br.tmp", dw_b[..])
+                let dst_mg = wsJoin(dst_dir, "merged.br.tmp", dm_b[..])
+                let ar = wsApplyChangesToUpper(eff_base_dir, src_upper, dst_up, dst_wk, dst_mg, g_changes[0..dr.val])
+                let _ = workspace.RemoveTree(dst_wk)
+                let _ = workspace.RemoveTree(dst_mg)
+                if ar.err != 0 {
+                    let _ = workspace.RemoveTree(dst_dir)
+                    eprintln("cells ws branch: failed reproducing overlay whiteouts (errno {})", ar.err)
+                    return 1
+                }
+            }
+        }
     }
     var tmp_b: [704]u8
     let _ = fs.mkdir_all(wsJoin(dst_dir, "tmp", tmp_b[..]))
@@ -430,6 +547,10 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
     }
     var seccomp_enabled = true
     var use_kuda = false
+    var factotum_sock = ""
+    var egress_sock = ""
+    var warm_vm = false
+    var vm_pool_sock = ""
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -496,6 +617,31 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
             env_n += 1
         } else if arg == "--kuda" {
             use_kuda = true
+        } else if str.starts_with(arg, "--factotum-sock=") {
+            factotum_sock = str.slice(arg, 16, arg.len)
+            guard factotum_sock.len > 0 else { eprintln("cells ws run: --factotum-sock requires a non-empty path"); return 2 }
+        } else if arg == "--factotum-sock" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --factotum-sock requires a path"); return 2 }
+            factotum_sock = os.argv(i)
+        } else if str.starts_with(arg, "--egress-sock=") {
+            egress_sock = str.slice(arg, 14, arg.len)
+            guard egress_sock.len > 0 else { eprintln("cells ws run: --egress-sock requires a non-empty path"); return 2 }
+        } else if arg == "--egress-sock" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --egress-sock requires a path"); return 2 }
+            egress_sock = os.argv(i)
+        } else if arg == "--warm" {
+            warm_vm = true
+        } else if str.starts_with(arg, "--vm-pool-sock=") {
+            vm_pool_sock = str.slice(arg, 15, arg.len)
+            guard vm_pool_sock.len > 0 else { eprintln("cells ws run: --vm-pool-sock requires a non-empty path"); return 2 }
+            warm_vm = true
+        } else if arg == "--vm-pool-sock" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --vm-pool-sock requires a path"); return 2 }
+            vm_pool_sock = os.argv(i)
+            warm_vm = true
         } else if arg == "--memory" {
             i += 1
             guard i < argc else { eprintln("cells ws run: --memory requires a value"); return 2 }
@@ -612,7 +758,7 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         }
         spec_ws = stage_dir
     } else if fs.exists(stage_dir) {
-        eprintln("cells ws run: workspace '{}' is staged for Tier-2 KVM; use --tier=2 (or branch before running Tier-1)", ws_name)
+        eprintln("cells ws run: workspace '{}' is staged for Tier-2 KVM; run 'cells ws sync {}' to switch back to Tier-1 overlay or pass --tier=2", ws_name, ws_name)
         return 125
     } else {
         spec_up = upper_dir
@@ -634,6 +780,10 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         extra_rw: extra_rw[0..extra_rw_n],
         kuda_toolchain_dir: kbin_dir,
         kuda_mod_cache_dir: kmod_dir,
+        factotum_sock: factotum_sock,
+        egress_sock: egress_sock,
+        warm_vm: warm_vm,
+        vm_pool_sock: vm_pool_sock,
         mount_workspace: true,
         bin: bin,
         args: cmd_args[0..cmd_argc],
@@ -750,7 +900,163 @@ func cmdWsApply(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr
     return 0
 }
 
-func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+func wsEvictWarmPoolIfRunning(stage_dir: str) uses /fs:ro, /env:ro, /net:rw, /clock:ro {
+    if stage_dir.len == 0 { return }
+    var ps_b: [512]u8
+    let sn = runtime.DefaultVmPoolSock(ps_b[..])
+    if sn == 0 { return }
+    let psock = str.from_bytes(ps_b[0..sn])
+    if fs.exists(psock) {
+        let _ = runtime.VmPoolEvict(psock, stage_dir)
+    }
+}
+
+func cmdWsSync(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /env:ro, /net:rw {
+    var target_mode = "auto"
+    var name = ""
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if str.starts_with(arg, "--to=") {
+            target_mode = str.slice(arg, 5, arg.len)
+        } else if arg == "--to" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells ws sync: --to requires overlay|stage")
+                return 2
+            }
+            target_mode = os.argv(i)
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells ws sync: unknown flag {}", arg)
+            return 2
+        } else if name.len == 0 {
+            name = arg
+        } else {
+            eprintln("cells ws sync: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard name.len > 0 && wsValidName(name) else {
+        eprintln("cells ws sync: usage: ws sync [--to=overlay|stage] <name>")
+        return 2
+    }
+    guard target_mode == "auto" || target_mode == "overlay" || target_mode == "stage" else {
+        eprintln("cells ws sync: invalid --to '{}' (want overlay|stage)", target_mode)
+        return 2
+    }
+
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var up_b: [704]u8
+    var wk_b: [704]u8
+    var st_b: [704]u8
+    let ws_dir = wsJoin(state_dir, name, ws_b[..])
+    let bn = wsReadMetaBase(ws_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws sync: workspace '{}' not found", name)
+        return 1
+    }
+    let base_dir = base_b[0..bn].as_str()
+    let upper_dir = wsJoin(ws_dir, "upper", up_b[..])
+    let work_dir = wsJoin(ws_dir, "work", wk_b[..])
+    let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
+
+    if target_mode == "stage" {
+        if fs.exists(stage_dir) {
+            println("workspace {} already in stage mode", name)
+            return 0
+        }
+        let mr = wsMaterializeStage(base_dir, upper_dir, stage_dir)
+        if mr.err != 0 {
+            eprintln("cells ws sync: failed materializing vmstage (errno {})", mr.err)
+            return 1
+        }
+        println("synced workspace {} overlay -> stage", name)
+        return 0
+    }
+
+    if !fs.exists(stage_dir) {
+        println("workspace {} already in overlay mode", name)
+        return 0
+    }
+
+    // Sync Tier-2 vmstage -> Tier-1 OverlayFS upper atomically.
+    let dr = workspace.DiffDirs(base_dir, stage_dir, g_changes[..])
+    if dr.err != 0 {
+        eprintln("cells ws sync: diff failed (errno {})", dr.err)
+        return 1
+    }
+    let ch_n = dr.val
+
+    var up_tmp_b: [768]u8
+    var wk_tmp_b: [768]u8
+    var mg_tmp_b: [768]u8
+    var up_old_b: [768]u8
+    let upper_tmp = wsJoin(ws_dir, "upper.sync.tmp", up_tmp_b[..])
+    let work_tmp = wsJoin(ws_dir, "work.sync.tmp", wk_tmp_b[..])
+    let merged_tmp = wsJoin(ws_dir, "merged.sync.tmp", mg_tmp_b[..])
+    let upper_old = wsJoin(ws_dir, "upper.sync.old", up_old_b[..])
+
+    let _ = workspace.RemoveTree(upper_tmp)
+    let _ = workspace.RemoveTree(work_tmp)
+    let _ = workspace.RemoveTree(merged_tmp)
+    let _ = workspace.RemoveTree(upper_old)
+    let mk_u = fs.mkdir_all(upper_tmp)
+    if mk_u.err != 0 {
+        eprintln("cells ws sync: mkdir upper.sync.tmp failed (errno {})", mk_u.err)
+        return 1
+    }
+
+    let ar = wsApplyChangesToUpper(base_dir, stage_dir, upper_tmp, work_tmp, merged_tmp, g_changes[0..ch_n])
+    let _ = workspace.RemoveTree(work_tmp)
+    let _ = workspace.RemoveTree(merged_tmp)
+    if ar.err != 0 {
+        let _ = workspace.RemoveTree(upper_tmp)
+        if ar.err == workspace.ERR_EIO {
+            eprintln("cells ws sync: failed (errno 5): unprivileged overlayfs cannot represent deleted base directories; run 'cells ws apply {}' from stage mode", name)
+        } else {
+            eprintln("cells ws sync: failed folding vmstage into upper (errno {})", ar.err)
+        }
+        return 1
+    }
+
+    var moved_old = false
+    if fs.exists(upper_dir) {
+        let mv1 = fs.rename(upper_dir, upper_old)
+        if mv1.err != 0 {
+            let _ = workspace.RemoveTree(upper_tmp)
+            eprintln("cells ws sync: failed rotating upper dir (errno {})", mv1.err)
+            return 1
+        }
+        moved_old = true
+    }
+    let mv2 = fs.rename(upper_tmp, upper_dir)
+    if mv2.err != 0 {
+        if moved_old {
+            let _ = fs.rename(upper_old, upper_dir)
+        }
+        let _ = workspace.RemoveTree(upper_tmp)
+        eprintln("cells ws sync: failed activating synced upper dir (errno {})", mv2.err)
+        return 1
+    }
+    if moved_old {
+        let _ = workspace.RemoveTree(upper_old)
+    }
+    let _ = workspace.RemoveTree(work_dir)
+    let _ = fs.mkdir_all(work_dir)
+    wsEvictWarmPoolIfRunning(stage_dir)
+    let rm_st = workspace.RemoveTree(stage_dir)
+    if rm_st.err != 0 {
+        eprintln("cells ws sync: warning: failed removing vmstage (errno {})", rm_st.err)
+        return 1
+    }
+    println("synced workspace {} stage -> overlay ({} change(s))", name, ch_n)
+    return 0
+}
+
+func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /clock:ro, /env:ro, /net:rw {
     guard argc - start == 1 else {
         eprintln("cells ws rm: usage: ws rm <name>")
         return 2
@@ -762,10 +1068,15 @@ func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo
     }
     let state_dir = wsStateDir(g_ws_state_buf[..])
     var ws_b: [640]u8
+    var st_b: [704]u8
     let ws_dir = wsJoin(state_dir, name, ws_b[..])
     if !fs.exists(ws_dir) {
         eprintln("cells ws rm: workspace '{}' not found", name)
         return 1
+    }
+    let stage_dir = wsJoin(ws_dir, "vmstage", st_b[..])
+    if fs.exists(stage_dir) {
+        wsEvictWarmPoolIfRunning(stage_dir)
     }
     let rr = workspace.RemoveTree(ws_dir)
     if rr.err != 0 {
@@ -792,6 +1103,7 @@ func cmdWs(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, 
     if sub == "run" { return cmdWsRun(argc, start + 1) }
     if sub == "diff" { return cmdWsDiff(argc, start + 1) }
     if sub == "apply" { return cmdWsApply(argc, start + 1) }
+    if sub == "sync" { return cmdWsSync(argc, start + 1) }
     if sub == "rm" || sub == "remove" { return cmdWsRm(argc, start + 1) }
     eprintln("cells ws: unknown subcommand {}", sub)
     cmdWsUsage()

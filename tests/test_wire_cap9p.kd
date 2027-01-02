@@ -147,6 +147,68 @@ test "wire_cellrpc1_all_frame_types_and_exit" {
     assert(wire.EncodeCrpcExit(&ex, ebuf[..]).err == 0)
     let edec = wire.DecodeCrpcExit(ebuf[..])
     assert(edec.err == 0 && edec.val.exit_code == 7 && edec.val.peak_memory_bytes == 2097152u64)
+
+    // Warm VM pool control frames, CrpcPoolExecReq, and CrpcPoolStatus round-trip.
+    let ptypes: [4]u8 = [
+        wire.CRPC_POOL_EXEC,
+        wire.CRPC_POOL_STATUS,
+        wire.CRPC_POOL_EVICT,
+        wire.CRPC_POOL_SHUTDOWN,
+    ]
+    for i in 0..4 {
+        let phdr = wire.CrpcFrameHdr.{
+            magic: wire.CRPC_MAGIC,
+            version: wire.CRPC_VERSION,
+            frame_type: ptypes[i],
+            flags: wire.CRPC_FLAG_CAP_FACTOTUM | wire.CRPC_FLAG_CAP_EGRESS | wire.CRPC_FLAG_RESET_STATE,
+            payload_len: 48u32,
+            seq: (10 + i) as u32,
+        }
+        assert(wire.EncodeCrpcHdr(&phdr, hbuf[..]).err == 0)
+        let pdec = wire.DecodeCrpcHdr(hbuf[..])
+        assert(pdec.err == 0 && pdec.val.frame_type == ptypes[i] && pdec.val.flags == 7u16)
+    }
+
+    var preq: wire.CrpcPoolExecReq
+    wire.PoolReqInit(&mut preq)
+    preq.timeout_ms = 12345
+    preq.mem_mb = 512u32
+    preq.net_mode = 0
+    preq.flags = wire.POOL_FLAG_CAP_FACTOTUM | wire.POOL_FLAG_CAP_EGRESS | wire.POOL_FLAG_MOUNT_WS
+    preq.ws_dir_off = wire.PoolReqIntern(&mut preq, "/tmp/ws")
+    preq.factotum_sock_off = wire.PoolReqIntern(&mut preq, "/tmp/f.sock")
+    preq.egress_sock_off = wire.PoolReqIntern(&mut preq, "/tmp/e.sock")
+    preq.argc = 2u16
+    preq.argv_off[0] = wire.PoolReqIntern(&mut preq, "/bin/echo")
+    preq.argv_off[1] = wire.PoolReqIntern(&mut preq, "warm")
+    preq.envc = 1u16
+    preq.envp_off[0] = wire.PoolReqIntern(&mut preq, "K=V")
+    var pbuf: [3748]u8
+    let plen = wire.EncodePoolReq(&preq, pbuf[..])
+    assert(plen.err == 0 && plen.val > wire.CRPC_POOL_REQ_HDR_LEN)
+    var pdec_req: wire.CrpcPoolExecReq
+    assert(wire.DecodePoolReq(pbuf[0..plen.val], &mut pdec_req).err == 0)
+    assert(pdec_req.timeout_ms == 12345 && pdec_req.mem_mb == 512u32)
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.ws_dir_off) == "/tmp/ws")
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.factotum_sock_off) == "/tmp/f.sock")
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.egress_sock_off) == "/tmp/e.sock")
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.argv_off[1]) == "warm")
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.envp_off[0]) == "K=V")
+
+    let pst = wire.CrpcPoolStatus.{
+        pid: 4242u32,
+        slots_total: 2u32,
+        slots_ready: 1u32,
+        reserved: 0u32,
+        exec_count: 10u64,
+        warm_hits: 9u64,
+        cold_boots: 1u64,
+        evictions: 0u64,
+    }
+    var sbuf: [48]u8
+    assert(wire.EncodePoolStatus(&pst, sbuf[..]).err == 0)
+    let sdec = wire.DecodePoolStatus(sbuf[..])
+    assert(sdec.err == 0 && sdec.val.pid == 4242u32 && sdec.val.warm_hits == 9u64 && sdec.val.cold_boots == 1u64)
 }
 
 test "cap9p_9p2000l_vfs_lifecycle_and_ro_erofs" {

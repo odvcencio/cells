@@ -1,11 +1,11 @@
-# AGENTS.md — Contributing to Cells (`v0.7.1`, pure Kuda `0.21.0`)
+# AGENTS.md — Contributing to Cells (`v0.9.0`, pure Kuda `0.25.0`)
 
 Work incrementally: understand, implement, verify, report. Check `git status` before and after every change.
 
 ## Architecture Rules
 
 - **100% pure Kuda (`edition = "2026"`)**: Keep the entire repository free of foreign toolchains, C bindings, shell scripts, and build Makefiles. Build and test strictly via `kuda`.
-- **Zero-allocation dataplane**: Keep `seccomp/`, `wire/`, `cap9p/`, and the four dataplane binaries (`cmd/cells-shim`, `cmd/cells-zygote`, `cmd/cells-guest-init`, `cmd/cells-cellmount`) zero-heap-allocating and audited by `kuda run build.kd -- facts`.
+- **Zero-allocation dataplane**: Keep `seccomp/`, `wire/`, `cap9p/`, and all five dataplane binaries (`cmd/cells-shim`, `cmd/cells-zygote`, `cmd/cells-guest-init`, `cmd/cells-cellmount`, `cmd/cells-vm-zygote`) zero-heap-allocating and audited by `kuda run build.kd -- facts`.
 - **Honest isolation & fail-closed tiers**: Never silently downgrade isolation tiers (`TIER_WORKSPACE`, `TIER_HARDENED`, `TIER_DEDICATED_VM`). Never report `multi_tenant_safe = true` or `max_tier = 2` solely because `/dev/kvm` exists; Tier-2 remains honestly marked experimental until a verified live guest runner is enabled.
 - **No path or symlink escapes**: Reject `..`, leading `/`, NUL bytes, backslashes, and escaping symlink targets in `format/`, `workspace/`, `cap9p/`, and `runtime/oci.kd`. Always remove `0000`-permission overlayfs `work` directories with `workspace.RemoveTree` without following or chmodding symlinks.
 - **`CELLBIN\x01` v1 wire ABI compatibility**: Preserve the exact 152-byte little-endian header layout inside page 0 (`4096` bytes):
@@ -30,19 +30,20 @@ Work incrementally: understand, implement, verify, report. Check `git status` be
 
 | Path | Role |
 |---|---|
-| `kuda.toml` | Package manifest (`cells v0.7.1`) and `[capabilities]` allowlist |
+| `kuda.toml` | Package manifest (`cells v0.9.0`) and `[capabilities]` allowlist |
 | `build.kd` | Pure-Kuda build, `--facts` zero-alloc audit, and test driver |
 | `format/` | `CELLBIN\x01` v1 header, profiles (`edge`/`dev`/`ci`), packer, verifier, unpacker |
 | `seccomp/` | Zero-alloc cBPF filter builder (`52` insns `NET_NONE`/`NET_GATEWAY`, `54` insns `NET_HOST`) and `proc.cell_seccomp` installer |
-| `workspace/` | CoW workspace creation, branching, `EscapeOverlayOpt`, `DiffDirs`, safe `ApplyPatch`, `TreeDigest`, `RemoveTree` |
-| `wire/` | `CELLREQ1` (3840 B) / `CELLRSP1` (64 B) and unified streaming `CELLRPC1` (magic `0x43505243`) codecs |
+| `workspace/` | CoW workspace creation, branching, `EscapeOverlayOpt`, `DiffDirs`, `DiffOverlayUpper`, deepest-first safe `ApplyPatch`, `TreeDigest`, `RemoveTree` |
+| `wire/` | `CELLREQ1` (3840 B) / `CELLRSP1` (64 B) and unified streaming `CELLRPC1` (magic `0x43505243`, incl. warm pool `CRPC_POOL_*`) codecs |
 | `cap9p/` | Bounded-fid `9P2000.L` VFS and stateless request server with strict root-jailed traversal checks |
-| `runtime/` | Honest capability probing, fail-closed tier enforcement, egress gateway allowlist, OCI layout verifier, Linux runner |
-| `cmd/cells/` | Unified `cells` CLI (`version`, `doctor`, `backends`, `run`, `pack`, `verify`, `inspect`, `unpack`, `diff`, `apply`, `oci-import`) |
+| `runtime/` | Honest capability probing, fail-closed tier enforcement, egress gateway allowlist, OCI layout verifier, Linux runner, live Tier-2 KVM cold & warm runner + airgapped `virtio-serial` capability bridge |
+| `cmd/cells/` | Unified `cells` CLI (`version`, `doctor`, `backends`, `run`, `ws`, `vm-pool`, `pack`, `verify`, `inspect`, `unpack`, `diff`, `apply`, `oci-import`) |
 | `cmd/cells-shim/` | Zero-alloc execution shim dataplane binary (`--check`) |
-| `cmd/cells-zygote/` | Zero-alloc warm zygote dataplane binary (`--check`) |
-| `cmd/cells-guest-init/` | Zero-alloc `CELLRPC1` guest init dataplane binary (`--check`) |
+| `cmd/cells-zygote/` | Zero-alloc warm fork zygote dataplane binary (`--check`) |
+| `cmd/cells-guest-init/` | Zero-alloc PID-1 `CELLRPC1` guest init with per-exec Landlock, capability-port gating, and atomic warm state reset (`--check`) |
 | `cmd/cells-cellmount/` | Zero-alloc `CELLBIN\x01` & `9P2000.L` mounter/verifier binary (`--check`) |
+| `cmd/cells-vm-zygote/` | Zero-alloc persistent warm KVM microVM pool daemon (`--check`) |
 | `tests/` | Pure-Kuda test suites covering format, seccomp (including live kernel tests), workspace, wire/cap9p, runtime/CLI |
 
 ## Build & Verification Commands

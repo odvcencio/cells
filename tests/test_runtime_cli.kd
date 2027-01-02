@@ -124,7 +124,7 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_ver: [1]str = ["version"]
     assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
-    assert(str.contains(out[0..n].as_str(), "0.8.0"), "cells version must report 0.8.0")
+    assert(str.contains(out[0..n].as_str(), "0.9.0"), "cells version must report 0.9.0")
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
@@ -153,15 +153,16 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
     }
     let _ = dis_env
 
-    // --check smoke verification on all 4 dataplane binaries.
-    let bins: [4]str = [
+    // --check smoke verification on all 5 dataplane binaries.
+    let bins: [5]str = [
         "dist/cells-shim",
         "dist/cells-zygote",
         "dist/cells-guest-init",
         "dist/cells-cellmount",
+        "dist/cells-vm-zygote",
     ]
     let chk_args: [1]str = ["--check"]
-    for i in 0..4 {
+    for i in 0..5 {
         if fs.exists(bins[i]) {
             assert(runCmd(bins[i], chk_args[..], out[..], &mut n) == 0, "dataplane --check must exit 0")
         }
@@ -425,6 +426,9 @@ test "cells_tier2_kvm_microvm_live" {
     let a_vm: [6]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c"]
     var args_ok: [7]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c", "echo TIER2_VM_OK && uname -r && id"]
     let rc_ok = runCmd("dist/cells", args_ok[..], out[..], &mut n)
+    if rc_ok != 0 {
+        eprintln("cells_tier2_kvm_microvm_live failed (rc={}):\n{}", rc_ok, out[0..n].as_str())
+    }
     assert(rc_ok == 0, "live Tier-2 KVM microVM exec must exit 0")
     let sout = out[0..n].as_str()
     assert(str.contains(sout, "TIER2_VM_OK"), "Tier-2 VM must return stdout marker")
@@ -432,6 +436,9 @@ test "cells_tier2_kvm_microvm_live" {
 
     var args_nz: [7]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/sh", "-c", "echo VM_NZ && exit 7"]
     let rc_nz = runCmd("dist/cells", args_nz[..], out[..], &mut n)
+    if rc_nz != 7 {
+        eprintln("cells_tier2_kvm_microvm_live nz failed (rc={}):\n{}", rc_nz, out[0..n].as_str())
+    }
     assert(rc_nz == 7, "Tier-2 VM must propagate non-zero exit code 7")
     assert(str.contains(out[0..n].as_str(), "VM_NZ"), "Tier-2 VM must stream stdout on non-zero exit")
     let _ = a_vm
@@ -446,6 +453,139 @@ func runCmdLong(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -
     return res.val
 }
 
+func runCmdWithEnv(bin: str, args: []str, extra_env: []str, timeout_ms: u64, mut out: []mut u8, out_len: &mut usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /net:rw {
+    *out_len = 0
+    var env_arr: [16]str
+    var ec: usize = 0
+    var home_b: [512]u8
+    var path_b: [1024]u8
+    var kbin_b: [512]u8
+    var vmk_b: [512]u8
+    var xdg_b: [512]u8
+    var ginit_b: [512]u8
+    var shim_b: [512]u8
+    var vmz_b: [512]u8
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 && ec < 16 {
+        env_arr[ec] = format(home_b[..], "HOME={home}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let path = os.env("PATH") ?? ""
+    if path.len > 0 && ec < 16 {
+        env_arr[ec] = format(path_b[..], "PATH={path}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let kbin = os.env("KUDA_BIN") ?? ""
+    if kbin.len > 0 && ec < 16 {
+        env_arr[ec] = format(kbin_b[..], "KUDA_BIN={kbin}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let vmk = os.env("CELLS_VM_KERNEL") ?? ""
+    if vmk.len > 0 && ec < 16 {
+        env_arr[ec] = format(vmk_b[..], "CELLS_VM_KERNEL={vmk}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 && ec < 16 {
+        env_arr[ec] = format(xdg_b[..], "XDG_CACHE_HOME={xdg}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let ginit = os.env("CELLS_GUEST_INIT_BIN") ?? ""
+    if ginit.len > 0 && ec < 16 {
+        env_arr[ec] = format(ginit_b[..], "CELLS_GUEST_INIT_BIN={ginit}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let shim = os.env("CELLS_SHIM_BIN") ?? ""
+    if shim.len > 0 && ec < 16 {
+        env_arr[ec] = format(shim_b[..], "CELLS_SHIM_BIN={shim}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    let vmz = os.env("CELLS_VM_ZYGOTE_BIN") ?? ""
+    if vmz.len > 0 && ec < 16 {
+        env_arr[ec] = format(vmz_b[..], "CELLS_VM_ZYGOTE_BIN={vmz}").unwrap_or("")
+        if env_arr[ec].len > 0 { ec += 1 }
+    }
+    for i in 0..extra_env.len {
+        if ec < 16 && extra_env[i].len > 0 {
+            env_arr[ec] = extra_env[i]
+            ec += 1
+        }
+    }
+
+    var in_w: i32 = -1
+    var out_r: i32 = -1
+    let sp = proc.start_pipes(bin, args, env_arr[0..ec], "", &mut in_w, &mut out_r)
+    if sp.err != 0 || sp.val <= 0 {
+        return -1
+    }
+    if in_w >= 0 { fs.close(in_w) }
+    let pid = sp.val
+    let t0 = clock.mono_ns()
+    var pos: usize = 0
+    var exit_code: i32 = -1
+    var exited = false
+    var p_fds: [1]i32 = [out_r]
+    var p_ev: [1]u16 = [1u16]
+    var p_out: [1]u16 = [0u16]
+    while !exited {
+        if out_r >= 0 {
+            p_fds[0] = out_r
+            p_out[0] = 0u16
+            let pr = net.poll(p_fds[..], p_ev[..], p_out[..], 10u32)
+            if pr.err == 0 && pr.val > 0 {
+                if (p_out[0] & 1u16) != 0u16 {
+                    var chunk: [4096]u8
+                    let rr = fs.read_fd(out_r, chunk[..])
+                    if rr.err == 0 && rr.val > 0 {
+                        var take = rr.val
+                        if pos + take > out.len { take = out.len - pos }
+                        for i in 0..take { out[pos + i] = chunk[i] }
+                        pos += take
+                    } else {
+                        fs.close(out_r)
+                        out_r = -1
+                    }
+                } else if (p_out[0] & (8u16 | 16u16 | 32u16)) != 0u16 {
+                    fs.close(out_r)
+                    out_r = -1
+                }
+            }
+        }
+        let wr = proc.wait_nb(pid, &mut exit_code)
+        if wr.err != 0 {
+            exit_code = -1
+            exited = true
+        } else if wr.val {
+            exited = true
+        } else if timeout_ms > 0 && ((clock.mono_ns() - t0) / 1000000u64) >= timeout_ms {
+            let _ = proc.kill(pid, 9)
+            for _ in 0..50 {
+                let rr2 = proc.wait_nb(pid, &mut exit_code)
+                if rr2.err != 0 || rr2.val { break }
+                clock.sleep_ms(2)
+            }
+            exit_code = 124
+            exited = true
+        } else if out_r < 0 {
+            clock.sleep_ms(5)
+        }
+    }
+    if out_r >= 0 {
+        while true {
+            var chunk: [4096]u8
+            let rr = fs.read_fd(out_r, chunk[..])
+            if rr.err != 0 || rr.val == 0 { break }
+            var take = rr.val
+            if pos + take > out.len { take = out.len - pos }
+            for i in 0..take { out[pos + i] = chunk[i] }
+            pos += take
+        }
+        fs.close(out_r)
+    }
+    *out_len = pos
+    return exit_code
+}
+
 test "cells_ws_tier1_kuda_worktree_live" {
     if !fs.exists("dist/cells") || !fs.exists("dist/cells-shim") {
         return
@@ -458,49 +598,76 @@ test "cells_ws_tier1_kuda_worktree_live" {
     }
 
     let pid = os.pid()
+    var state_b: [256]u8
+    var state_env_b: [320]u8
     var base_b: [256]u8
     var apply_b: [256]u8
+    var celldir_b: [256]u8
     var main_b: [320]u8
     var toml_b: [320]u8
+    var sub_b: [320]u8
+    var subf_b: [320]u8
     var amain_b: [320]u8
+    var asub_b: [320]u8
+    var asubf_b: [320]u8
     var name_b: [64]u8
     var br_b: [64]u8
+    var cdir_ws_b: [64]u8
+    let state_dir = format(state_b[..], "/tmp/cells_ws_t1_state_{pid}").unwrap_or("")
+    let state_env = format(state_env_b[..], "CELLS_STATE_DIR={state_dir}").unwrap_or("")
+    let ws_env: [1]str = [state_env]
     let base_dir = format(base_b[..], "/tmp/cells_ws_t1_base_{pid}").unwrap_or("")
     let apply_dir = format(apply_b[..], "/tmp/cells_ws_t1_apply_{pid}").unwrap_or("")
+    let celldir_base = format(celldir_b[..], "/tmp/cells_ws_t1_dir_{pid}.cell").unwrap_or("")
     let main_path = format(main_b[..], "{base_dir}/main.kd").unwrap_or("")
     let toml_path = format(toml_b[..], "{base_dir}/kuda.toml").unwrap_or("")
+    let sub_dir = format(sub_b[..], "{base_dir}/obsolete").unwrap_or("")
+    let sub_file = format(subf_b[..], "{sub_dir}/old.txt").unwrap_or("")
     let amain_path = format(amain_b[..], "{apply_dir}/main.kd").unwrap_or("")
+    let asub_dir = format(asub_b[..], "{apply_dir}/obsolete").unwrap_or("")
+    let asub_file = format(asubf_b[..], "{asub_dir}/old.txt").unwrap_or("")
     let ws_name = format(name_b[..], "ws-t1-{pid}").unwrap_or("")
     let br_name = format(br_b[..], "ws-t1-br-{pid}").unwrap_or("")
+    let cdir_ws_name = format(cdir_ws_b[..], "ws-t1-cdir-{pid}").unwrap_or("")
 
-    let _ = fs.mkdir_all(base_dir)
-    let _ = fs.mkdir_all(apply_dir)
+    let _ = fs.mkdir_all(state_dir)
+    let _ = fs.mkdir_all(sub_dir)
+    let _ = fs.mkdir_all(asub_dir)
+    let _ = fs.mkdir_all(celldir_base)
     let proj_toml = b"[package]\nname = \"cellproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
     let proj_main = b"pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"CELL_KUDA_OK\")\n    return 0\n}\n\ntest \"hello\" {\n    assert(1 + 1 == 2)\n}\n"
     assert(fs.write_file(toml_path, proj_toml).err == 0)
     assert(fs.write_file(main_path, proj_main).err == 0)
+    assert(fs.write_file(sub_file, b"remove-me").err == 0)
     assert(fs.write_file(amain_path, proj_main).err == 0)
+    assert(fs.write_file(asub_file, b"remove-me").err == 0)
 
     var out: [32768]u8
     var n: usize = 0
     defer {
         let rm1: [3]str = ["ws", "rm", ws_name]
         let rm2: [3]str = ["ws", "rm", br_name]
-        let _ = runCmd("dist/cells", rm1[..], out[..], &mut n)
-        let _ = runCmd("dist/cells", rm2[..], out[..], &mut n)
-        var rm_args: [3]str = ["-rf", base_dir, apply_dir]
+        let rm3: [3]str = ["ws", "rm", cdir_ws_name]
+        let _ = runCmdWithEnv("dist/cells", rm1[..], ws_env[..], 15000u64, out[..], &mut n)
+        let _ = runCmdWithEnv("dist/cells", rm2[..], ws_env[..], 15000u64, out[..], &mut n)
+        let _ = runCmdWithEnv("dist/cells", rm3[..], ws_env[..], 15000u64, out[..], &mut n)
+        var rm_args: [5]str = ["-rf", base_dir, apply_dir, state_dir, celldir_base]
         let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
     }
 
+    // Verify a directory whose name ends with .cell is treated as a directory (not unpacked as a .cell archive).
+    let cd_args: [4]str = ["ws", "create", cdir_ws_name, celldir_base]
+    assert(runCmdWithEnv("dist/cells", cd_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws create on *.cell directory must succeed")
+
     let c_args: [4]str = ["ws", "create", ws_name, base_dir]
-    assert(runCmd("dist/cells", c_args[..], out[..], &mut n) == 0, "ws create must succeed")
+    assert(runCmdWithEnv("dist/cells", c_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws create must succeed")
 
     let r_args: [9]str = [
         "ws", "run", "--tier=1", "--kuda", ws_name, "--",
         "/bin/sh", "-c",
-        "printf '// t1-edit\\n' >> main.kd && kuda test main.kd && kuda build -o app main.kd && ./app",
+        "rm obsolete/old.txt && printf '// t1-edit\\n' >> main.kd && kuda test main.kd && kuda build -o app main.kd && ./app",
     ]
-    let r_rc = runCmdLong("dist/cells", r_args[..], out[..], &mut n)
+    let r_rc = runCmdWithEnv("dist/cells", r_args[..], ws_env[..], 60000u64, out[..], &mut n)
     let r_out = out[0..n].as_str()
     if r_rc != 0 {
         eprintln("cells_ws_tier1_kuda_worktree_live output (rc={}):\n{}", r_rc, r_out)
@@ -512,22 +679,25 @@ test "cells_ws_tier1_kuda_worktree_live" {
     var hbuf: [4096]u8
     let hn = readSmallFile(main_path, hbuf[..])
     assert(!str.contains(hbuf[0..hn].as_str(), "// t1-edit"), "host base must not be mutated")
+    assert(fs.exists(sub_file), "host base obsolete/old.txt must not be deleted")
 
-    // Sparse overlay diff must show M main.kd and A app (and not delete untouched kuda.toml).
+    // Sparse overlay diff must show M main.kd, A app, D obsolete/old.txt (and not delete untouched kuda.toml).
     let d_args: [3]str = ["ws", "diff", ws_name]
-    assert(runCmd("dist/cells", d_args[..], out[..], &mut n) == 0, "ws diff must succeed")
+    assert(runCmdWithEnv("dist/cells", d_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws diff must succeed")
     let d_out = out[0..n].as_str()
     assert(str.contains(d_out, "M main.kd"), "ws diff must show M main.kd")
     assert(str.contains(d_out, "A app"), "ws diff must show A app")
+    assert(str.contains(d_out, "D obsolete/old.txt"), "ws diff must show D obsolete/old.txt")
     assert(!str.contains(d_out, "D kuda.toml"), "ws diff must not mark untouched base files deleted")
 
-    // Branch + apply into a separate target directory.
+    // Branch + apply into a separate target directory (must also delete obsolete/old.txt!).
     let b_args: [4]str = ["ws", "branch", ws_name, br_name]
-    assert(runCmd("dist/cells", b_args[..], out[..], &mut n) == 0, "ws branch must succeed")
+    assert(runCmdWithEnv("dist/cells", b_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws branch must succeed")
     let a_args: [4]str = ["ws", "apply", br_name, apply_dir]
-    assert(runCmd("dist/cells", a_args[..], out[..], &mut n) == 0, "ws apply must succeed")
+    assert(runCmdWithEnv("dist/cells", a_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws apply must succeed")
     let an = readSmallFile(amain_path, hbuf[..])
     assert(str.contains(hbuf[0..an].as_str(), "// t1-edit"), "applied target must contain cell edit")
+    assert(!fs.exists(asub_file), "ws apply must remove deleted obsolete/old.txt")
 }
 
 test "cells_ws_tier2_kvm_kuda_worktree_live" {
@@ -543,37 +713,60 @@ test "cells_ws_tier2_kvm_kuda_worktree_live" {
     }
 
     let pid = os.pid()
+    var state_b: [256]u8
+    var state_env_b: [320]u8
     var base_b: [256]u8
+    var apply_b: [256]u8
     var main_b: [320]u8
     var toml_b: [320]u8
+    var obs_b: [320]u8
+    var obsf_b: [320]u8
+    var aobs_b: [320]u8
+    var aobsf_b: [320]u8
+    var amain_b: [320]u8
     var name_b: [64]u8
+    let state_dir = format(state_b[..], "/tmp/cells_ws_t2_state_{pid}").unwrap_or("")
+    let state_env = format(state_env_b[..], "CELLS_STATE_DIR={state_dir}").unwrap_or("")
+    let ws_env: [1]str = [state_env]
     let base_dir = format(base_b[..], "/tmp/cells_ws_t2_base_{pid}").unwrap_or("")
+    let apply_dir = format(apply_b[..], "/tmp/cells_ws_t2_apply_{pid}").unwrap_or("")
     let main_path = format(main_b[..], "{base_dir}/main.kd").unwrap_or("")
     let toml_path = format(toml_b[..], "{base_dir}/kuda.toml").unwrap_or("")
+    let obs_dir = format(obs_b[..], "{base_dir}/obsolete/nested").unwrap_or("")
+    let obs_file = format(obsf_b[..], "{obs_dir}/old.txt").unwrap_or("")
+    let aobs_dir = format(aobs_b[..], "{apply_dir}/obsolete/nested").unwrap_or("")
+    let aobs_file = format(aobsf_b[..], "{aobs_dir}/old.txt").unwrap_or("")
+    let amain_path = format(amain_b[..], "{apply_dir}/main.kd").unwrap_or("")
     let ws_name = format(name_b[..], "ws-t2-{pid}").unwrap_or("")
 
-    let _ = fs.mkdir_all(base_dir)
+    let _ = fs.mkdir_all(state_dir)
+    let _ = fs.mkdir_all(obs_dir)
+    let _ = fs.mkdir_all(aobs_dir)
+    let vm_main = b"pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"CELL_KUDA_OK\")\n    return 0\n}\n"
     assert(fs.write_file(toml_path, b"[package]\nname = \"vmproj\"\nversion = \"0.1.0\"\nedition = \"2026\"\n").err == 0)
-    assert(fs.write_file(main_path, b"pkg main\n\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"CELL_KUDA_OK\")\n    return 0\n}\n").err == 0)
+    assert(fs.write_file(main_path, vm_main).err == 0)
+    assert(fs.write_file(obs_file, b"gone-in-vm").err == 0)
+    assert(fs.write_file(amain_path, vm_main).err == 0)
+    assert(fs.write_file(aobs_file, b"gone-in-vm").err == 0)
 
     var out: [32768]u8
     var n: usize = 0
     defer {
         let rm1: [3]str = ["ws", "rm", ws_name]
-        let _ = runCmd("dist/cells", rm1[..], out[..], &mut n)
-        var rm_args: [2]str = ["-rf", base_dir]
+        let _ = runCmdWithEnv("dist/cells", rm1[..], ws_env[..], 15000u64, out[..], &mut n)
+        var rm_args: [4]str = ["-rf", base_dir, apply_dir, state_dir]
         let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
     }
 
     let c_args: [4]str = ["ws", "create", ws_name, base_dir]
-    assert(runCmd("dist/cells", c_args[..], out[..], &mut n) == 0, "ws create for tier2 must succeed")
+    assert(runCmdWithEnv("dist/cells", c_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws create for tier2 must succeed")
 
     let r_args: [10]str = [
         "ws", "run", "--tier=2", "--min-tier=2", "--kuda", ws_name, "--",
         "/bin/sh", "-c",
-        "test ! -f /etc/os-release && printf '// vm-edit\\n' >> /workspace/main.kd && kuda build -o /workspace/app /workspace/main.kd 2>&1 && /workspace/app",
+        "test ! -f /etc/os-release && rm -rf /workspace/obsolete && printf '// vm-edit\\n' >> /workspace/main.kd && kuda build -o /workspace/app /workspace/main.kd 2>&1 && /workspace/app",
     ]
-    let r_rc = runCmdLong("dist/cells", r_args[..], out[..], &mut n)
+    let r_rc = runCmdWithEnv("dist/cells", r_args[..], ws_env[..], 60000u64, out[..], &mut n)
     let r_out = out[0..n].as_str()
     if r_rc != 0 {
         eprintln("cells_ws_tier2_kvm_kuda_worktree_live output (rc={}):\n{}", r_rc, r_out)
@@ -584,10 +777,538 @@ test "cells_ws_tier2_kvm_kuda_worktree_live" {
     var hbuf: [4096]u8
     let hn = readSmallFile(main_path, hbuf[..])
     assert(!str.contains(hbuf[0..hn].as_str(), "// vm-edit"), "host base must not be mutated by Tier-2 VM")
+    assert(fs.exists(obs_file), "host base obsolete dir must remain untouched")
 
     let d_args: [3]str = ["ws", "diff", ws_name]
-    assert(runCmd("dist/cells", d_args[..], out[..], &mut n) == 0, "ws diff for tier2 must succeed")
+    assert(runCmdWithEnv("dist/cells", d_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws diff for tier2 must succeed")
     let d_out = out[0..n].as_str()
     assert(str.contains(d_out, "M main.kd"), "tier2 ws diff must show M main.kd")
     assert(str.contains(d_out, "A app"), "tier2 ws diff must show A app")
+    assert(str.contains(d_out, "D obsolete"), "tier2 ws diff must show D obsolete")
+
+    let a_args: [4]str = ["ws", "apply", ws_name, apply_dir]
+    assert(runCmdWithEnv("dist/cells", a_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "tier2 ws apply must delete removed dirs")
+    var aobs_root_b: [320]u8
+    assert(!fs.exists(format(aobs_root_b[..], "{apply_dir}/obsolete").unwrap_or("")), "tier2 ws apply must remove deleted obsolete/ directory tree")
+}
+
+test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-vm-zygote") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+
+    let pid = os.pid()
+    var dir_b: [160]u8
+    var sock_b: [192]u8
+    var log_b: [212]u8
+    let pool_dir = format(dir_b[..], "/tmp/cells_test_pool_dir_{pid}").unwrap_or("")
+    let _ = fs.mkdir_all(pool_dir)
+    let _ = fs.chmod(pool_dir, 0o755)
+    let pool_sock = format(sock_b[..], "{pool_dir}/pool.sock").unwrap_or("")
+    let pool_log = format(log_b[..], "{pool_sock}.log").unwrap_or("")
+
+    var out: [16384]u8
+    var n: usize = 0
+    defer {
+        let down_args: [4]str = ["vm-pool", "down", "--sock", pool_sock]
+        let _ = runCmd("dist/cells", down_args[..], out[..], &mut n)
+        fs.unlink(pool_sock)
+        fs.unlink(pool_log)
+        let _ = fs.rmdir(pool_dir)
+    }
+
+    let up_args: [8]str = ["vm-pool", "up", "--sock", pool_sock, "--slots", "2", "--prewarm", "1"]
+    assert(runCmdLong("dist/cells", up_args[..], out[..], &mut n) == 0, "vm-pool up must succeed")
+    assert(str.contains(out[0..n].as_str(), "ready=1"), "vm-pool up must prewarm 1 VM")
+
+    // Pre-existing 0755 parent dir of --sock must NOT be mutated to 0700!
+    let dir_mode = fs.mode(pool_dir).unwrap_or(0) & 0o777
+    assert(dir_mode == 0o755, "vm-pool up must preserve pre-existing --sock parent dir mode")
+
+    // Measure 5 consecutive warm Tier-2 KVM execs; warm latency must be < 50ms!
+    var min_ms: u64 = 999999u64
+    var sum_ms: u64 = 0u64
+    for i in 0..5 {
+        let t0 = clock.mono_ns()
+        let w_args: [8]str = ["run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--", "/bin/echo", "WARM_HIT_OK"]
+        let rc = runCmd("dist/cells", w_args[..], out[..], &mut n)
+        let dt_ms = (clock.mono_ns() - t0) / 1000000u64
+        assert(rc == 0, "warm Tier-2 KVM exec must exit 0")
+        assert(str.contains(out[0..n].as_str(), "WARM_HIT_OK"), "warm Tier-2 KVM exec must stream stdout")
+        if dt_ms < min_ms { min_ms = dt_ms }
+        sum_ms += dt_ms
+    }
+    let avg_ms = sum_ms / 5u64
+    if !(min_ms < 50u64 && avg_ms < 50u64) {
+        eprintln("warm latency exceeded 50ms: min_ms={} avg_ms={}", min_ms, avg_ms)
+    }
+    assert(min_ms < 50u64 && avg_ms < 50u64, "warm Tier-2 KVM exec latency must be < 50ms")
+
+    // Cross-exec state isolation: Exec 1 tries writing /tmp, writing /, writing /workspace (unmounted),
+    // mknod char device (243:2), mutating UTS hostname, opening vport0p1/p2, and spawning orphan sleep.
+    let iso1_args: [9]str = [
+        "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--",
+        "/bin/sh", "-c",
+        "echo SECRET > /tmp/leak.txt; (echo X > /root_pwn 2>/dev/null && echo ROOT_WR || echo ROOT_RO_OK); (echo X > /workspace/ws_pwn 2>/dev/null && echo WS_WR || echo WS_RO_OK); (/bin/busybox mknod /tmp/steal c 243 2 2>/dev/null && echo MKNOD_OK || echo MKNOD_DENIED); (/bin/busybox hostname pwned-vm 2>/dev/null && echo HOST_MUTATED || echo HOST_DENIED); (cat /dev/vport0p1 >/dev/null 2>&1 && echo VP1_OPEN || echo VP1_DENIED); (cat /dev/vport0p2 >/dev/null 2>&1 && echo VP2_OPEN || echo VP2_DENIED); sleep 30 & echo ISO1_DONE",
+    ]
+    let t_iso = clock.mono_ns()
+    assert(runCmd("dist/cells", iso1_args[..], out[..], &mut n) == 0, "isolation exec 1 must exit 0")
+    let iso_ms = (clock.mono_ns() - t_iso) / 1000000u64
+    let iso1_out = out[0..n].as_str()
+    assert(str.contains(iso1_out, "ROOT_RO_OK"), "guest rootfs must be read-only under Landlock")
+    assert(str.contains(iso1_out, "WS_RO_OK"), "unmounted /workspace must be read-only in no-workspace warm VM")
+    assert(str.contains(iso1_out, "MKNOD_DENIED"), "mknod of char devices must be blocked by Landlock + seccomp + userns")
+    assert(str.contains(iso1_out, "HOST_DENIED"), "sethostname must be blocked by seccomp")
+    assert(str.contains(iso1_out, "VP1_DENIED"), "guest workload must not access /dev/vport0p1")
+    assert(str.contains(iso1_out, "VP2_DENIED"), "guest workload must not access /dev/vport0p2 without --factotum-sock")
+    assert(iso_ms < 2000u64, "orphan background child must not stall warm exec exit")
+
+    // Exec 2 in the SAME warm VM must see clean /tmp, clean /, clean hostname, and zero surviving sleep processes.
+    let iso2_args: [9]str = [
+        "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--",
+        "/bin/sh", "-c",
+        "test ! -e /tmp/leak.txt && echo TMP_CLEAN && test ! -e /root_pwn && echo ROOT_CLEAN && (uname -n | grep -q pwned-vm && echo HOST_LEAK || echo HOST_CLEAN) && (grep -a sleep /proc/[0-9]*/cmdline 2>/dev/null | grep -v grep && echo ORPHAN_LEAK || echo ORPHAN_DEAD)",
+    ]
+    assert(runCmd("dist/cells", iso2_args[..], out[..], &mut n) == 0, "isolation exec 2 must exit 0")
+    let iso2_out = out[0..n].as_str()
+    assert(str.contains(iso2_out, "TMP_CLEAN"), "/tmp must be wiped between consecutive warm execs")
+    assert(str.contains(iso2_out, "ROOT_CLEAN"), "/ must remain clean between consecutive warm execs")
+    assert(str.contains(iso2_out, "HOST_CLEAN"), "hostname must not leak between consecutive warm execs")
+    assert(str.contains(iso2_out, "ORPHAN_DEAD"), "background processes from prior exec must be killed")
+
+    let st_args: [5]str = ["vm-pool", "status", "--sock", pool_sock, "--json"]
+    assert(runCmd("dist/cells", st_args[..], out[..], &mut n) == 0, "vm-pool status must succeed")
+    let st_out = out[0..n].as_str()
+    assert(str.contains(st_out, "\"warm_hits\":7"), "all 7 execs must be warm hits on prewarmed VM")
+    assert(str.contains(st_out, "\"cold_boots\":1"), "only 1 prewarm cold boot expected")
+
+    // Stricter --memory ceiling (192 MiB < 256 MiB default slot) must NOT reuse the 256 MiB slot (exact mem_mb match).
+    let mem_args: [10]str = ["run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--memory", "201326592", "--", "/bin/echo", "MEM192_OK"]
+    assert(runCmdLong("dist/cells", mem_args[..], out[..], &mut n) == 0, "192 MiB warm exec must succeed")
+    assert(str.contains(out[0..n].as_str(), "MEM192_OK"), "192 MiB warm exec must return output")
+    assert(runCmd("dist/cells", st_args[..], out[..], &mut n) == 0, "vm-pool status after 192M exec must succeed")
+    assert(str.contains(out[0..n].as_str(), "\"cold_boots\":2"), "stricter --memory ceiling must boot dedicated slot, not reuse larger RAM slot")
+
+    let dn_args: [4]str = ["vm-pool", "down", "--sock", pool_sock]
+    assert(runCmd("dist/cells", dn_args[..], out[..], &mut n) == 0, "vm-pool down must succeed")
+    assert(!fs.exists(pool_sock), "vm-pool down must remove pool socket")
+}
+
+// Helper: runs dist/cells via start_pipes while concurrently servicing mock
+// host Factotum (persistent multi-request) and Egress (single-shot EOF) Unix sockets.
+func runCellsWithCapServers(
+    args: []str,
+    fact_lfd: i32,
+    egr_lfd: i32,
+    mut out: []mut u8,
+    out_len: &mut usize,
+    fact_hits: &mut usize,
+    egr_hits: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro, /net:rw {
+    *out_len = 0
+    var env_arr: [8]str
+    var ec: usize = 0
+    var home_b: [512]u8
+    var path_b: [1024]u8
+    var vmk_b: [512]u8
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 { env_arr[ec] = format(home_b[..], "HOME={home}").unwrap_or(""); if env_arr[ec].len > 0 { ec += 1 } }
+    let path = os.env("PATH") ?? ""
+    if path.len > 0 { env_arr[ec] = format(path_b[..], "PATH={path}").unwrap_or(""); if env_arr[ec].len > 0 { ec += 1 } }
+    let vmk = os.env("CELLS_VM_KERNEL") ?? ""
+    if vmk.len > 0 { env_arr[ec] = format(vmk_b[..], "CELLS_VM_KERNEL={vmk}").unwrap_or(""); if env_arr[ec].len > 0 { ec += 1 } }
+
+    var in_w: i32 = -1
+    var out_r: i32 = -1
+    let sp = proc.start_pipes("dist/cells", args, env_arr[0..ec], "", &mut in_w, &mut out_r)
+    if sp.err != 0 || sp.val <= 0 { return -1 }
+    if in_w >= 0 { fs.close(in_w) }
+    let pid = sp.val
+
+    var fact_cfd: i32 = -1i32
+    var fact_rx: [512]u8
+    var fact_rx_n: usize = 0
+    defer {
+        if fact_cfd >= 0 { net.close(fact_cfd) }
+    }
+
+    let t0 = clock.mono_ns()
+    var pos: usize = 0
+    var exit_code: i32 = -1
+    var exited = false
+    var chunk: [4096]u8
+
+    while !exited {
+        // Accept/service Factotum persistent Unix socket (responds to line-framed SIGN:<msg>\n).
+        if fact_lfd >= 0 && fact_cfd < 0 {
+            let ac = net.accept_timeout(fact_lfd, 0u32) ?? -1i32
+            if ac >= 0 {
+                fact_cfd = ac
+                fact_rx_n = 0
+            }
+        }
+        if fact_cfd >= 0 {
+            let rr = net.try_read(fact_cfd, fact_rx[fact_rx_n..fact_rx.len])
+            if rr.err == 0 && rr.val > 0 {
+                fact_rx_n += rr.val
+                // Process any complete newline-delimited request.
+                var nl_idx: usize = 0
+                var saw_nl = false
+                for k in 0..fact_rx_n {
+                    if fact_rx[k] == 10u8 { nl_idx = k; saw_nl = true; break }
+                }
+                if saw_nl {
+                    *fact_hits += 1
+                    var resp_b: [512]u8
+                    let line = fact_rx[0..nl_idx].as_str()
+                    let resp = format(resp_b[..], "FACTOTUM_SIG_OK:{line}\n").unwrap_or("FACTOTUM_SIG_OK\n")
+                    let _ = net.write_timeout(fact_cfd, resp.bytes(), 2000u32)
+                    let rem = fact_rx_n - (nl_idx + 1)
+                    for k in 0..rem { fact_rx[k] = fact_rx[nl_idx + 1 + k] }
+                    fact_rx_n = rem
+                }
+            } else if rr.err != 11 {
+                net.close(fact_cfd)
+                fact_cfd = -1i32
+                fact_rx_n = 0
+            }
+        }
+
+        // Accept/service Egress single-shot Unix socket (matches k8d egress.sock: reads JSON line, replies "200\n<body>" with NO trailing newline, and closes cfd!).
+        if egr_lfd >= 0 {
+            let ec_fd = net.accept_timeout(egr_lfd, 0u32) ?? -1i32
+            if ec_fd >= 0 {
+                var ebuf: [1024]u8
+                var en: usize = 0
+                while en < ebuf.len {
+                    let rr = net.read_timeout(ec_fd, ebuf[en..ebuf.len], 500u32)
+                    if rr.err != 0 || rr.val == 0 { break }
+                    en += rr.val
+                    var done_l = false
+                    for k in 0..en { if ebuf[k] == 10u8 { done_l = true; break } }
+                    if done_l { break }
+                }
+                if en > 0 {
+                    *egr_hits += 1
+                    let reply = b"200\n{\"egress\":\"airgap-ok\"}"
+                    let _ = net.write_timeout(ec_fd, reply[..], 2000u32)
+                }
+                net.close(ec_fd)
+            }
+        }
+
+        // Non-blocking poll on child stdout pipe.
+        if out_r >= 0 {
+            var pfds: [1]i32 = [out_r]
+            var pev: [1]u16 = [1u16]
+            var pout: [1]u16 = [0u16]
+            let pr = net.poll(pfds[..], pev[..], pout[..], 5u32)
+            if pr.err == 0 && pr.val > 0 {
+                if (pout[0] & 1u16) != 0u16 {
+                    let rr = fs.read_fd(out_r, chunk[..])
+                    if rr.err == 0 && rr.val > 0 {
+                        var take = rr.val
+                        if pos + take > out.len { take = out.len - pos }
+                        for i in 0..take { out[pos + i] = chunk[i] }
+                        pos += take
+                    } else {
+                        fs.close(out_r)
+                        out_r = -1
+                    }
+                } else if (pout[0] & (8u16 | 16u16 | 32u16)) != 0u16 {
+                    fs.close(out_r)
+                    out_r = -1
+                }
+            }
+        } else {
+            clock.sleep_ms(5)
+        }
+
+        let wr = proc.wait_nb(pid, &mut exit_code)
+        if wr.err != 0 {
+            exit_code = -1
+            exited = true
+        } else if wr.val {
+            exited = true
+        } else if ((clock.mono_ns() - t0) / 1000000u64) >= 30000u64 {
+            let _ = proc.kill(pid, 9)
+            exit_code = 124
+            exited = true
+        }
+    }
+    if out_r >= 0 {
+        while true {
+            let rr = fs.read_fd(out_r, chunk[..])
+            if rr.err != 0 || rr.val == 0 { break }
+            var take = rr.val
+            if pos + take > out.len { take = out.len - pos }
+            for i in 0..take { out[pos + i] = chunk[i] }
+            pos += take
+        }
+        fs.close(out_r)
+    }
+    *out_len = pos
+    return exit_code
+}
+
+test "cells_tier2_airgapped_virtio_serial_cap_bridge_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-vm-zygote") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+
+    let pid = os.pid()
+    var fs_b: [160]u8
+    var es_b: [160]u8
+    var fu_b: [180]u8
+    var eu_b: [180]u8
+    var ps_b: [160]u8
+    var pl_b: [180]u8
+    let fact_sock = format(fs_b[..], "/tmp/cells_test_fact_{pid}.sock").unwrap_or("")
+    let egr_sock = format(es_b[..], "/tmp/cells_test_egr_{pid}.sock").unwrap_or("")
+    let fact_uaddr = format(fu_b[..], "unix:{fact_sock}").unwrap_or("")
+    let egr_uaddr = format(eu_b[..], "unix:{egr_sock}").unwrap_or("")
+    let pool_sock = format(ps_b[..], "/tmp/cells_test_cappool_{pid}.sock").unwrap_or("")
+    let pool_log = format(pl_b[..], "{pool_sock}.log").unwrap_or("")
+
+    fs.unlink(fact_sock)
+    fs.unlink(egr_sock)
+    let fact_lfd = net.listen(fact_uaddr).unwrap_or(-1i32)
+    let egr_lfd = net.listen(egr_uaddr).unwrap_or(-1i32)
+    assert(fact_lfd >= 0 && egr_lfd >= 0, "mock host capability Unix sockets must listen")
+
+    var out: [16384]u8
+    var n: usize = 0
+    defer {
+        let dn_args: [4]str = ["vm-pool", "down", "--sock", pool_sock]
+        let _ = runCmd("dist/cells", dn_args[..], out[..], &mut n)
+        net.close(fact_lfd)
+        net.close(egr_lfd)
+        fs.unlink(fact_sock)
+        fs.unlink(egr_sock)
+        fs.unlink(pool_sock)
+        fs.unlink(pool_log)
+    }
+
+    let guest_script = "grep -q eth0 /proc/net/dev && echo HAS_NIC || echo AIRGAP_ZERO_NIC; echo FDEV=$CELLS_FACTOTUM_DEV EDEV=$CELLS_EGRESS_DEV; exec 3<>\"$CELLS_FACTOTUM_DEV\"; printf 'msg1\\n' >&3; read -r R1 <&3; printf 'msg2\\n' >&3; read -r R2 <&3; exec 3<&-; echo \"R1=$R1 R2=$R2\"; exec 4<>\"$CELLS_EGRESS_DEV\"; printf '{\"method\":\"GET\",\"url\":\"https://api.example.com\"}\\n' >&4; ERESP=$(cat <&4); exec 4<&-; printf 'ERESP=%s\\n' \"$ERESP\""
+
+    // 1. Cold single-shot Tier-2 KVM airgapped virtio-serial capability round-trip.
+    var cold_fact_hits: usize = 0
+    var cold_egr_hits: usize = 0
+    let cold_args: [12]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--factotum-sock", fact_sock,
+        "--egress-sock", egr_sock,
+        "--", "/bin/sh", "-c", guest_script,
+    ]
+    let crc = runCellsWithCapServers(cold_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut cold_fact_hits, &mut cold_egr_hits)
+    let cout = out[0..n].as_str()
+    if crc != 0 {
+        eprintln("cold cap bridge output (rc={}):\n{}", crc, cout)
+    }
+    assert(crc == 0, "cold airgapped virtio-serial capability exec must exit 0")
+    assert(str.contains(cout, "AIRGAP_ZERO_NIC"), "guest must have zero NIC (-nic none)")
+    assert(str.contains(cout, "FDEV=/dev/vport0p2 EDEV=/dev/vport0p3"), "guest must receive capability device env vars")
+    assert(str.contains(cout, "R1=FACTOTUM_SIG_OK:msg1 R2=FACTOTUM_SIG_OK:msg2"), "persistent Factotum port must handle multi-roundtrip")
+    assert(str.contains(cout, "airgap-ok"), "egress port must deliver host response and clean EOF")
+    assert(cold_fact_hits == 2 && cold_egr_hits == 1, "host sockets must observe exact cold requests")
+
+    // 2. Warm KVM pool dynamic capability bridge + zero-leak follow-up exec!
+    let up_args: [8]str = ["vm-pool", "up", "--sock", pool_sock, "--slots", "1", "--prewarm", "1"]
+    assert(runCmdLong("dist/cells", up_args[..], out[..], &mut n) == 0, "warm pool up must succeed")
+
+    var warm_fact_hits: usize = 0
+    var warm_egr_hits: usize = 0
+    let warm_args: [14]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--factotum-sock", fact_sock,
+        "--egress-sock", egr_sock,
+        "--", "/bin/sh", "-c", guest_script,
+    ]
+    let wrc = runCellsWithCapServers(warm_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut warm_fact_hits, &mut warm_egr_hits)
+    let wout = out[0..n].as_str()
+    if wrc != 0 {
+        eprintln("warm cap bridge output (rc={}):\n{}", wrc, wout)
+    }
+    assert(wrc == 0, "warm airgapped virtio-serial capability exec must exit 0")
+    assert(str.contains(wout, "R1=FACTOTUM_SIG_OK:msg1 R2=FACTOTUM_SIG_OK:msg2"), "warm Factotum bridge must succeed")
+    assert(str.contains(wout, "airgap-ok"), "warm egress bridge must succeed")
+    assert(warm_fact_hits == 2 && warm_egr_hits == 1, "host sockets must observe exact warm requests")
+
+    // 3. Follow-up exec on the SAME warm VM WITHOUT capability flags must have ZERO access to prior host sockets!
+    var leak_fact_hits: usize = 0
+    var leak_egr_hits: usize = 0
+    let no_cap_args: [10]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--", "/bin/sh", "-c",
+        "test -z \"$CELLS_FACTOTUM_DEV\" && test -z \"$CELLS_EGRESS_DEV\" && echo ENV_CLEAN && (echo pwn > /dev/vport0p2 2>/dev/null && echo VP2_LEAK || echo VP2_BLOCKED) && (echo pwn > /dev/vport0p3 2>/dev/null && echo VP3_LEAK || echo VP3_BLOCKED)",
+    ]
+    let lrc = runCellsWithCapServers(no_cap_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut leak_fact_hits, &mut leak_egr_hits)
+    let lout = out[0..n].as_str()
+    assert(lrc == 0, "follow-up no-cap warm exec must exit 0")
+    assert(str.contains(lout, "ENV_CLEAN"), "capability env vars must not leak into ungranted exec")
+    assert(str.contains(lout, "VP2_BLOCKED") && str.contains(lout, "VP3_BLOCKED"), "ungranted exec must be denied /dev/vport0p2 and /dev/vport0p3")
+    assert(leak_fact_hits == 0 && leak_egr_hits == 0, "zero host socket traffic allowed when capability flags omitted")
+
+    // 4. Cross-exec unread virtio-console buffer exfiltration defense:
+    //    Exec A writes a secret request to $CELLS_FACTOTUM_DEV and exits WITHOUT reading the response!
+    //    Exec B on the SAME warm VM immediately writes its own request and reads 1 line;
+    //    it MUST receive Exec B's own response, NEVER Exec A's unread response!
+    var exfil_a_hits: usize = 0
+    var exfil_a_ehits: usize = 0
+    let exfil_a_args: [12]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--factotum-sock", fact_sock,
+        "--", "/bin/sh", "-c",
+        "printf 'TENANT_A_SECRET\\n' > \"$CELLS_FACTOTUM_DEV\" && sleep 0.05 && echo EXFIL_A_EXIT",
+    ]
+    let earc = runCellsWithCapServers(exfil_a_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut exfil_a_hits, &mut exfil_a_ehits)
+    assert(earc == 0 && exfil_a_hits == 1, "Exec A must trigger host response into guest virtqueue without reading it")
+
+    var exfil_b_hits: usize = 0
+    var exfil_b_ehits: usize = 0
+    let exfil_b_args: [12]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--factotum-sock", fact_sock,
+        "--", "/bin/sh", "-c",
+        "exec 3<>\"$CELLS_FACTOTUM_DEV\"; printf 'TENANT_B_OWN\\n' >&3; read -r GOT <&3; exec 3<&-; echo \"GOT=$GOT\"",
+    ]
+    let ebrc = runCellsWithCapServers(exfil_b_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut exfil_b_hits, &mut exfil_b_ehits)
+    let ebout = out[0..n].as_str()
+    if ebrc != 0 {
+        eprintln("exfil_b output (rc={}):\n{}", ebrc, ebout)
+    }
+    assert(ebrc == 0, "Exec B after unread Exec A response must succeed")
+    assert(!str.contains(ebout, "TENANT_A_SECRET"), "unread host->guest bytes from Exec A must NEVER leak into Exec B")
+    assert(str.contains(ebout, "GOT=FACTOTUM_SIG_OK:TENANT_B_OWN"), "Exec B must read only its own response")
+
+    // 5. Non-socket path passed to --factotum-sock must fail closed on BOTH Tier-2 and Tier-1!
+    let bad_t2_args: [8]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--factotum-sock", "/etc/passwd",
+        "--", "/bin/true",
+    ]
+    assert(runCmd("dist/cells", bad_t2_args[..], out[..], &mut n) != 0, "non-socket --factotum-sock must fail closed on Tier-2")
+    let bad_t1_args: [7]str = [
+        "run", "--tier=1", "--network=none",
+        "--factotum-sock", "/etc/passwd",
+        "--", "/bin/true",
+    ]
+    assert(runCmd("dist/cells", bad_t1_args[..], out[..], &mut n) != 0, "non-socket --factotum-sock must fail closed on Tier-1")
+}
+
+test "cells_ws_tier2_to_tier1_sync_roundtrip_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-shim") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+
+    let pid = os.pid()
+    var state_b: [256]u8
+    var state_env_b: [320]u8
+    var base_b: [256]u8
+    var apply_b: [256]u8
+    var main_b: [320]u8
+    var keep_b: [320]u8
+    var drop_b: [320]u8
+    var amain_b: [320]u8
+    var akeep_b: [320]u8
+    var adrop_b: [320]u8
+    var anew_b: [320]u8
+    var name_b: [64]u8
+
+    let state_dir = format(state_b[..], "/tmp/cells_ws_sync_state_{pid}").unwrap_or("")
+    let state_env = format(state_env_b[..], "CELLS_STATE_DIR={state_dir}").unwrap_or("")
+    let ws_env: [1]str = [state_env]
+    let base_dir = format(base_b[..], "/tmp/cells_ws_sync_base_{pid}").unwrap_or("")
+    let apply_dir = format(apply_b[..], "/tmp/cells_ws_sync_apply_{pid}").unwrap_or("")
+    let main_p = format(main_b[..], "{base_dir}/main.txt").unwrap_or("")
+    let keep_p = format(keep_b[..], "{base_dir}/keep.txt").unwrap_or("")
+    let drop_p = format(drop_b[..], "{base_dir}/drop.txt").unwrap_or("")
+    let amain_p = format(amain_b[..], "{apply_dir}/main.txt").unwrap_or("")
+    let akeep_p = format(akeep_b[..], "{apply_dir}/keep.txt").unwrap_or("")
+    let adrop_p = format(adrop_b[..], "{apply_dir}/drop.txt").unwrap_or("")
+    let anew_p = format(anew_b[..], "{apply_dir}/vm_added.txt").unwrap_or("")
+    let ws_name = format(name_b[..], "ws-sync-{pid}").unwrap_or("")
+
+    let _ = fs.mkdir_all(state_dir)
+    let _ = fs.mkdir_all(base_dir)
+    let _ = fs.mkdir_all(apply_dir)
+    assert(fs.write_file(main_p, b"base-line\n").err == 0)
+    assert(fs.write_file(keep_p, b"keep-me\n").err == 0)
+    assert(fs.write_file(drop_p, b"drop-me\n").err == 0)
+    assert(fs.write_file(amain_p, b"base-line\n").err == 0)
+    assert(fs.write_file(akeep_p, b"keep-me\n").err == 0)
+    assert(fs.write_file(adrop_p, b"drop-me\n").err == 0)
+
+    var out: [16384]u8
+    var n: usize = 0
+    defer {
+        let rm1: [3]str = ["ws", "rm", ws_name]
+        let _ = runCmdWithEnv("dist/cells", rm1[..], ws_env[..], 15000u64, out[..], &mut n)
+        var rm_args: [4]str = ["-rf", base_dir, apply_dir, state_dir]
+        let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
+    }
+
+    let c_args: [4]str = ["ws", "create", ws_name, base_dir]
+    assert(runCmdWithEnv("dist/cells", c_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws create must succeed")
+
+    // 1. Tier-1 edit.
+    let t1_args: [8]str = ["ws", "run", "--tier=1", ws_name, "--", "/bin/sh", "-c", "printf 't1-line\\n' >> main.txt"]
+    assert(runCmdWithEnv("dist/cells", t1_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "initial Tier-1 run must succeed")
+
+    // 2. Tier-2 KVM edit (verifies t1-line materialized, adds vm_added.txt, deletes drop.txt).
+    let t2_args: [9]str = [
+        "ws", "run", "--tier=2", "--min-tier=2", ws_name, "--",
+        "/bin/sh", "-c",
+        "grep -q t1-line /workspace/main.txt && printf 't2-line\\n' >> /workspace/main.txt && printf 'from-vm\\n' > /workspace/vm_added.txt && rm /workspace/drop.txt",
+    ]
+    assert(runCmdWithEnv("dist/cells", t2_args[..], ws_env[..], 30000u64, out[..], &mut n) == 0, "Tier-2 run must succeed")
+
+    // 3. Running Tier-1 while staged must fail closed until `ws sync`.
+    let blocked_args: [7]str = ["ws", "run", "--tier=1", ws_name, "--", "/bin/true", ""]
+    let blk_rc = runCmdWithEnv("dist/cells", blocked_args[0..6], ws_env[..], 15000u64, out[..], &mut n)
+    assert(blk_rc == 125, "Tier-1 run on staged workspace must fail closed before sync")
+
+    // 4. Sync Tier-2 vmstage -> Tier-1 overlay!
+    let sync_args: [3]str = ["ws", "sync", ws_name]
+    let src = runCmdWithEnv("dist/cells", sync_args[..], ws_env[..], 15000u64, out[..], &mut n)
+    if src != 0 {
+        eprintln("ws sync output (rc={}):\n{}", src, out[0..n].as_str())
+    }
+    assert(src == 0, "ws sync stage -> overlay must succeed")
+    assert(str.contains(out[0..n].as_str(), "stage -> overlay"), "ws sync must report stage -> overlay")
+
+    // 5. Back in Tier-1: verify all Tier-2 edits + file deletion persisted cleanly and stack another Tier-1 edit!
+    let t1_again: [8]str = [
+        "ws", "run", "--tier=1", ws_name, "--",
+        "/bin/sh", "-c",
+        "grep -q t1-line main.txt && grep -q t2-line main.txt && test -f vm_added.txt && test ! -e drop.txt && printf 't1-after-sync\\n' >> main.txt && echo ROUNDTRIP_OK",
+    ]
+    let rc_again = runCmdWithEnv("dist/cells", t1_again[..], ws_env[..], 15000u64, out[..], &mut n)
+    if rc_again != 0 {
+        eprintln("t1 after sync output (rc={}):\n{}", rc_again, out[0..n].as_str())
+    }
+    assert(rc_again == 0 && str.contains(out[0..n].as_str(), "ROUNDTRIP_OK"), "Tier-1 run after ws sync must see Tier-2 edits & whiteout deletion")
+
+    // 6. Diff and apply to apply_dir; host base_dir must remain untouched.
+    let diff_args: [3]str = ["ws", "diff", ws_name]
+    assert(runCmdWithEnv("dist/cells", diff_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws diff after sync must succeed")
+    let dout = out[0..n].as_str()
+    assert(str.contains(dout, "M main.txt") && str.contains(dout, "A vm_added.txt") && str.contains(dout, "D drop.txt"), "ws diff must preserve all synced changes")
+    assert(!str.contains(dout, "D keep.txt"), "untouched keep.txt must not be marked deleted")
+
+    let app_args: [4]str = ["ws", "apply", ws_name, apply_dir]
+    assert(runCmdWithEnv("dist/cells", app_args[..], ws_env[..], 15000u64, out[..], &mut n) == 0, "ws apply after sync must succeed")
+    var hbuf: [4096]u8
+    let amn = readSmallFile(amain_p, hbuf[..])
+    let am_s = hbuf[0..amn].as_str()
+    assert(str.contains(am_s, "t1-line") && str.contains(am_s, "t2-line") && str.contains(am_s, "t1-after-sync"), "applied target must have full Tier-1->Tier-2->Tier-1 history")
+    assert(fs.exists(anew_p) && fs.exists(akeep_p) && !fs.exists(adrop_p), "applied target must reflect added & deleted files")
+    assert(fs.exists(drop_p), "host base drop.txt must remain completely untouched")
 }
