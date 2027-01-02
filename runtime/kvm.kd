@@ -391,6 +391,12 @@ func BuildQEMUArgs(cfg: &VMConfig, mut out: []mut u8) -> !usize {
     p = kvmAppendLine(out, p, "-enable-kvm")?
     p = kvmAppendLine(out, p, "-cpu")?
     p = kvmAppendLine(out, p, "host")?
+    p = kvmAppendLine(out, p, "-M")?
+    if os.arm64() {
+        p = kvmAppendLine(out, p, "virt,gic-version=max")?
+    } else {
+        p = kvmAppendLine(out, p, "q35")?
+    }
     p = kvmAppendLine(out, p, "-nographic")?
     p = kvmAppendLine(out, p, "-no-reboot")?
     p = kvmAppendLine(out, p, "-smp")?

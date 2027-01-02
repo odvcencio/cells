@@ -121,6 +121,7 @@ struct RunSpec {
     egress_sock: str,
     warm_vm: bool,
     vm_pool_sock: str,
+    snapshot_name: str,
     mount_workspace: bool,
     bin: str,
     args: []str,

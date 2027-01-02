@@ -4,6 +4,8 @@
 // refusing unverified Tier-2 (dedicated-vm) requests.
 pkg runtime
 
+import cells.wire
+
 // RunSpecValidate checks structural invariants on spec before launching.
 func RunSpecValidate(spec: &RunSpec) -> !void {
     guard spec.bin.len > 0 else {
@@ -14,6 +16,14 @@ func RunSpecValidate(spec: &RunSpec) -> !void {
     }
     guard ValidNetMode(spec.net_mode) else {
         fail ERR_INVAL
+    }
+    if spec.snapshot_name.len > 0 {
+        guard wire.ValidSnapshotName(spec.snapshot_name) else {
+            fail ERR_INVAL
+        }
+        guard EffectiveTier(spec.tier, spec.min_tier) >= TIER_DEDICATED_VM else {
+            fail ERR_INVAL
+        }
     }
 }
 

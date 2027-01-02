@@ -9,6 +9,8 @@ import cells.wire
 
 const (
     VMZ_MAX_SLOTS: usize = 4
+    VMZ_TOTAL_SLOTS: usize = 5
+    VMZ_TEMP_SNAP_SLOT: usize = 4
     VMZ_REQ_HDR_LEN: usize = 144
     VMZ_REQ_MAX: usize = 2192
     VMZ_NET_NONE: i32 = 0
@@ -20,6 +22,7 @@ const (
 
     VMZ_EOF_REOPEN_NS: u64 = 15000000u64
 
+    ERR_NOENT: i32 = 2
     ERR_IO: i32 = 5
     ERR_AGAIN: i32 = 11
     ERR_EAGAIN: i32 = 11
@@ -34,6 +37,7 @@ struct VmSlot {
     cap_fd: i32,
     egr_fd: i32,
     seq: u32,
+    dirty_execs: u64,
     last_used_ns: u64,
     net_mode: i32,
     mem_mb: u32,
@@ -51,13 +55,35 @@ struct VmSlot {
     cap_sock_len: usize,
     egr_sock: [160]u8,
     egr_sock_len: usize,
+    qmp_sock: [160]u8,
+    qmp_sock_len: usize,
     con_log: [160]u8,
     con_log_len: usize,
 }
 
+struct QmpConn {
+    fd: i32,
+    rx_pos: usize,
+    rx_len: usize,
+}
+
+struct SnapMeta {
+    version: u32,
+    mem_mb: u32,
+    net_mode: i32,
+    kernel_size: u64,
+    arch_buf: [16]u8,
+    arch_len: usize,
+    initrd_sha: [64]u8,
+    initrd_sha_len: usize,
+    kernel_buf: [512]u8,
+    kernel_len: usize,
+}
+
 // Static .bss buffers guarantee strictly zero heap allocations across the daemon.
-var g_slots: [4]VmSlot
+var g_slots: [5]VmSlot
 var g_max_slots: usize = 2
+var g_def_mem_mb: u32 = 256u32
 var g_exec_count: u64 = 0u64
 var g_warm_hits: u64 = 0u64
 var g_cold_boots: u64 = 0u64
@@ -72,27 +98,43 @@ var g_qemu_buf: [512]u8
 var g_qemu_len: usize = 0
 var g_initrd_buf: [512]u8
 var g_initrd_len: usize = 0
+var g_snap_dir_buf: [512]u8
+var g_snap_dir_len: usize = 0
+var g_initrd_sha_buf: [64]u8
+var g_initrd_sha_len: usize = 0
 var g_base_run_dir: [160]u8
 var g_base_run_len: usize = 0
+var g_empty_dir: [192]u8
+var g_empty_dir_len: usize = 0
 var g_def_tc_buf: [512]u8
 var g_def_tc_len: usize = 0
 var g_def_mod_buf: [512]u8
 var g_def_mod_len: usize = 0
 
 var g_pool_req: wire.CrpcPoolExecReq
-var g_pool_buf: [3748]u8
+var g_pool_buf: [3750]u8
 var g_req_buf: [2192]u8
 var g_hdr_buf: [16]u8
 var g_exit_buf: [24]u8
 var g_status_buf: [48]u8
+var g_snap_req_buf: [72]u8
+var g_snap_resp_buf: [16]u8
+var g_snap_name_buf: [64]u8
 var g_chunk_buf: [16384]u8
 var g_bridge_buf: [8192]u8
 var g_evict_buf: [512]u8
+var g_qmp_rx: [4096]u8
+var g_qmp_line: [4096]u8
+var g_qmp_cmd: [1024]u8
+var g_meta_buf: [2048]u8
+var g_snap_meta: SnapMeta
 
 var g_chardev_rpc: [256]u8
 var g_chardev_cap: [256]u8
 var g_chardev_egr: [256]u8
+var g_chardev_qmp: [256]u8
 var g_chardev_con: [256]u8
+var g_incoming_arg: [600]u8
 var g_vfs_ws: [640]u8
 var g_vfs_tc: [640]u8
 var g_vfs_mod: [640]u8
@@ -100,6 +142,7 @@ var g_mem_arg: [16]u8
 var g_uaddr_a: [176]u8
 var g_uaddr_b: [176]u8
 var g_uaddr_c: [176]u8
+var g_uaddr_qmp: [176]u8
 var g_uaddr_fact: [176]u8
 var g_uaddr_egr: [176]u8
 
@@ -128,6 +171,57 @@ func vmzHasPrefix(s: []u8, prefix: []u8) -> bool {
     if s.len < prefix.len { return false }
     for i in 0..prefix.len {
         if s[i] != prefix[i] { return false }
+    }
+    return true
+}
+
+func vmzContains(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    let limit = hay.len - needle.len + 1
+    for i in 0..limit {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    return false
+}
+
+func vmzHostArch() -> str {
+    if os.arm64() { return "arm64" }
+    return "amd64"
+}
+
+func vmzFileSize(path: str) -> u64 uses /fs:ro {
+    let op = fs.open_ro(path)
+    if op.err != 0 || op.val < 0 { return 0u64 }
+    let sz = fs.fsize(op.val) ?? 0u64
+    fs.close(op.val)
+    return sz
+}
+
+func vmzIsRegularFile(path: str) -> bool uses /fs:ro {
+    if !fs.exists(path) { return false }
+    var lbuf: [16]u8
+    if fs.readlink(path, lbuf[..]).err == 0 { return false }
+    let mr = fs.mode(path)
+    if mr.err != 0 { return false }
+    return (mr.val & 0o170000) == 0o100000
+}
+
+func vmzQmpSafePath(s: str) -> bool {
+    let bs = s.bytes()
+    if bs.len == 0 { return false }
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 34u8 || b == 92u8 || b == 44u8 {
+            return false
+        }
     }
     return true
 }
@@ -292,6 +386,7 @@ func vmzInitSlot(idx: usize) {
     g_slots[idx].cap_fd = -1i32
     g_slots[idx].egr_fd = -1i32
     g_slots[idx].seq = 0u32
+    g_slots[idx].dirty_execs = 0u64
     g_slots[idx].last_used_ns = 0u64
     g_slots[idx].net_mode = VMZ_NET_NONE
     g_slots[idx].mem_mb = 0u32
@@ -302,6 +397,7 @@ func vmzInitSlot(idx: usize) {
     g_slots[idx].rpc_sock_len = 0
     g_slots[idx].cap_sock_len = 0
     g_slots[idx].egr_sock_len = 0
+    g_slots[idx].qmp_sock_len = 0
     g_slots[idx].con_log_len = 0
 }
 
@@ -329,6 +425,9 @@ func vmzDestroySlot(idx: usize) uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
     if g_slots[idx].egr_sock_len > 0 {
         fs.unlink(str.from_bytes(g_slots[idx].egr_sock[0..g_slots[idx].egr_sock_len]))
     }
+    if g_slots[idx].qmp_sock_len > 0 {
+        fs.unlink(str.from_bytes(g_slots[idx].qmp_sock[0..g_slots[idx].qmp_sock_len]))
+    }
     if g_slots[idx].con_log_len > 0 {
         fs.unlink(str.from_bytes(g_slots[idx].con_log[0..g_slots[idx].con_log_len]))
     }
@@ -339,17 +438,241 @@ func vmzDestroySlot(idx: usize) uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
 }
 
 func vmzDestroyAllSlots() uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
-    for i in 0..VMZ_MAX_SLOTS {
+    for i in 0..VMZ_TOTAL_SLOTS {
         if g_slots[i].active || g_slots[i].qpid > 0 || g_slots[i].run_dir_len > 0 {
             vmzDestroySlot(i)
         }
     }
 }
 
+// ── Zero-alloc QMP client & VM snapshot metadata helpers ─────────────────────
+
+func vmzQmpReadLine(qc: &mut QmpConn, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    var out_n: usize = 0
+    let deadline_ns = clock.mono_ns() + (timeout_ms as u64) * 1000000u64
+    while true {
+        while qc.rx_pos < qc.rx_len {
+            let b = g_qmp_rx[qc.rx_pos]
+            qc.rx_pos += 1
+            if b == 10u8 {
+                return out_n
+            }
+            if b != 13u8 && out_n < g_qmp_line.len {
+                g_qmp_line[out_n] = b
+                out_n += 1
+            }
+        }
+        let now = clock.mono_ns()
+        if now >= deadline_ns { fail ERR_ETIMEDOUT }
+        let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
+        let wait_ms = if rem_ms > 2000u64 { 2000u32 } else { rem_ms as u32 }
+        let rr = net.read_timeout(qc.fd, g_qmp_rx[..], wait_ms)
+        if rr.err == ERR_EAGAIN || rr.err == ERR_ETIMEDOUT { continue }
+        if rr.err != 0 { fail rr.err }
+        if rr.val == 0 { fail ERR_IO }
+        qc.rx_pos = 0
+        qc.rx_len = rr.val
+    }
+    fail ERR_IO
+}
+
+func vmzQmpExec(qc: &mut QmpConn, cmd: []u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    vmzWriteExact(qc.fd, cmd)?
+    let nl: [1]u8 = [10u8]
+    vmzWriteExact(qc.fd, nl[..])?
+    for _ in 0..64 {
+        let ln = vmzQmpReadLine(qc, timeout_ms)?
+        let line = g_qmp_line[0..ln]
+        if vmzContains(line, b"\"error\"") {
+            fail ERR_IO
+        }
+        if vmzContains(line, b"\"return\"") {
+            return ln
+        }
+    }
+    fail ERR_ETIMEDOUT
+}
+
+func vmzQmpHandshake(qc: &mut QmpConn) -> !void uses /net:rw, /clock:ro {
+    let gn = vmzQmpReadLine(qc, 15000u32)?
+    guard vmzContains(g_qmp_line[0..gn], b"\"QMP\"") else {
+        fail ERR_IO
+    }
+    let _ = vmzQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 15000u32)?
+}
+
+func vmzQmpSaveSnapshot(qmp_sock: str, qpid: i32, snap_tmp_path: str) -> !void uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
+    guard vmzQmpSafePath(snap_tmp_path) else {
+        fail ERR_INVAL
+    }
+    let fd = vmzDialQemu(qmp_sock, qpid, 100, g_uaddr_qmp[..])?
+    defer net.close(fd)
+    var qc = QmpConn.{ fd: fd, rx_pos: 0, rx_len: 0 }
+    vmzQmpHandshake(&mut qc)?
+
+    // Raise migration bandwidth ceiling to 10 GiB/s so memory-to-file snapshot finishes in ~100ms.
+    let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"migrate-set-parameters\",\"arguments\":{\"max-bandwidth\":10737418240}}", 5000u32)?
+    let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"stop\"}", 5000u32)?
+
+    var cp = vmzCopyStr(g_qmp_cmd[..], "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"file:")
+    cp += vmzCopyStr(g_qmp_cmd[cp..g_qmp_cmd.len], snap_tmp_path)
+    cp += vmzCopyStr(g_qmp_cmd[cp..g_qmp_cmd.len], "\"}}")
+    let mr = vmzQmpExec(&mut qc, g_qmp_cmd[0..cp], 15000u32)
+    if mr.err != 0 {
+        let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
+        fail mr.err
+    }
+
+    let t0 = clock.mono_ns()
+    var completed = false
+    while true {
+        let qm = vmzQmpExec(&mut qc, b"{\"execute\":\"query-migrate\"}", 5000u32)
+        if qm.err != 0 {
+            let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
+            fail qm.err
+        }
+        let line = g_qmp_line[0..qm.val]
+        if vmzContains(line, b"\"completed\"") {
+            completed = true
+            break
+        }
+        if vmzContains(line, b"\"failed\"") || vmzContains(line, b"\"cancelled\"") {
+            let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
+            fail ERR_IO
+        }
+        var ec: i32 = 0
+        let wr = proc.wait_nb(qpid, &mut ec)
+        if wr.err != 0 || wr.val {
+            fail ERR_IO
+        }
+        let now = clock.mono_ns()
+        if now > t0 && (now - t0) >= 20000000000u64 {
+            let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
+            fail ERR_ETIMEDOUT
+        }
+        clock.sleep_ms(2)
+    }
+    let _ = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)?
+    guard completed else { fail ERR_IO }
+}
+
+func vmzSnapFilePaths(name: str, mut snap_dst: []mut u8, mut meta_dst: []mut u8) -> (usize, usize) {
+    let sdir = str.from_bytes(g_snap_dir_buf[0..g_snap_dir_len])
+    var sp = vmzJoin(sdir, name, snap_dst)
+    sp += vmzCopyStr(snap_dst[sp..snap_dst.len], ".snap")
+    var mp = vmzJoin(sdir, name, meta_dst)
+    mp += vmzCopyStr(meta_dst[mp..meta_dst.len], ".meta")
+    return (sp, mp)
+}
+
+func vmzParseSnapMeta(path: str, meta: &mut SnapMeta) -> !void uses /fs:ro {
+    guard vmzIsRegularFile(path) else { fail ERR_NOENT }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let rn = fs.pread(fd, 0u64, g_meta_buf[..])?
+    guard rn > 0 else { fail ERR_INVAL }
+
+    meta.version = 0u32
+    meta.mem_mb = 0u32
+    meta.net_mode = -1
+    meta.kernel_size = 0u64
+    meta.arch_len = 0
+    meta.initrd_sha_len = 0
+    meta.kernel_len = 0
+
+    var pos: usize = 0
+    while pos < rn {
+        var end = pos
+        while end < rn && g_meta_buf[end] != 10u8 && g_meta_buf[end] != 13u8 {
+            end += 1
+        }
+        if end > pos {
+            let line = g_meta_buf[pos..end]
+            if vmzHasPrefix(line, b"version=") {
+                meta.version = (vmzParseU64(line[8..line.len].as_str()) ?? 0u64) as u32
+            } else if vmzHasPrefix(line, b"mem_mb=") {
+                meta.mem_mb = (vmzParseU64(line[7..line.len].as_str()) ?? 0u64) as u32
+            } else if vmzHasPrefix(line, b"net_mode=") {
+                meta.net_mode = (vmzParseU64(line[9..line.len].as_str()) ?? 99u64) as i32
+            } else if vmzHasPrefix(line, b"kernel_size=") {
+                meta.kernel_size = vmzParseU64(line[12..line.len].as_str()) ?? 0u64
+            } else if vmzHasPrefix(line, b"arch=") {
+                meta.arch_len = vmzCopy(meta.arch_buf[..], line[5..line.len])
+            } else if vmzHasPrefix(line, b"initrd_sha256=") {
+                meta.initrd_sha_len = vmzCopy(meta.initrd_sha[..], line[14..line.len])
+            } else if vmzHasPrefix(line, b"kernel=") {
+                meta.kernel_len = vmzCopy(meta.kernel_buf[..], line[7..line.len])
+            }
+        }
+        pos = end + 1
+    }
+
+    guard meta.version == 1u32 && meta.mem_mb >= 128u32 && meta.mem_mb <= 2048u32 && meta.net_mode == 0 else {
+        fail ERR_INVAL
+    }
+    guard vmzEq(meta.arch_buf[0..meta.arch_len], vmzHostArch().bytes()) else {
+        fail ERR_INVAL
+    }
+    if g_initrd_sha_len > 0 {
+        guard vmzEq(meta.initrd_sha[0..meta.initrd_sha_len], g_initrd_sha_buf[0..g_initrd_sha_len]) else {
+            fail ERR_INVAL
+        }
+    }
+    guard vmzEq(meta.kernel_buf[0..meta.kernel_len], g_kernel_buf[0..g_kernel_len]) else {
+        fail ERR_INVAL
+    }
+    let cur_ksz = vmzFileSize(str.from_bytes(g_kernel_buf[0..g_kernel_len]))
+    guard cur_ksz > 0u64 && meta.kernel_size == cur_ksz else {
+        fail ERR_INVAL
+    }
+}
+
+func vmzWriteSnapMeta(meta_path: str, mem_mb: u32) -> !void uses /fs:rw, /clock:ro {
+    let arch = vmzHostArch()
+    let kernel_path = str.from_bytes(g_kernel_buf[0..g_kernel_len])
+    let ksz = vmzFileSize(kernel_path)
+    var num_b: [24]u8
+
+    var p = vmzCopyStr(g_meta_buf[..], "version=1\narch=")
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], arch)
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], "\nmem_mb=")
+    let mn = vmzPutU64Dec(num_b[..], mem_mb as u64)
+    p += vmzCopy(g_meta_buf[p..g_meta_buf.len], num_b[0..mn])
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], "\nnet_mode=0\ninitrd_sha256=")
+    p += vmzCopy(g_meta_buf[p..g_meta_buf.len], g_initrd_sha_buf[0..g_initrd_sha_len])
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], "\nkernel_size=")
+    let kn = vmzPutU64Dec(num_b[..], ksz)
+    p += vmzCopy(g_meta_buf[p..g_meta_buf.len], num_b[0..kn])
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], "\nkernel=")
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], kernel_path)
+    p += vmzCopyStr(g_meta_buf[p..g_meta_buf.len], "\n")
+
+    var tmp_b: [640]u8
+    var pid_b: [24]u8
+    var ns_b: [24]u8
+    let pn = vmzPutU64Dec(pid_b[..], os.pid() as u64)
+    let nn = vmzPutU64Dec(ns_b[..], clock.mono_ns())
+    var tp = vmzCopyStr(tmp_b[..], meta_path)
+    tp += vmzCopyStr(tmp_b[tp..tmp_b.len], ".tmp.")
+    tp += vmzCopy(tmp_b[tp..tmp_b.len], pid_b[0..pn])
+    tp += vmzCopyStr(tmp_b[tp..tmp_b.len], ".")
+    tp += vmzCopy(tmp_b[tp..tmp_b.len], ns_b[0..nn])
+    let tmp_path = str.from_bytes(tmp_b[0..tp])
+
+    fs.write_file(tmp_path, g_meta_buf[0..p])?
+    let _ = fs.chmod(tmp_path, 0o600)
+    let rr = fs.rename(tmp_path, meta_path)
+    if rr.err != 0 {
+        fs.unlink(tmp_path)
+        fail rr.err
+    }
+}
+
 func vmzDialQemu(sock_path: str, qpid: i32, max_tries: usize, mut ubuf: []mut u8) -> !i32 uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
     let uaddr = vmzMakeUnixAddr(sock_path, ubuf)
     var tries: usize = 0
-    while tries < max_tries {
+    let limit = max_tries * 5
+    while tries < limit {
         if fs.exists(sock_path) {
             let dr = net.dial_timeout(uaddr, 500u32)
             if dr.err == 0 && dr.val >= 0 {
@@ -361,19 +684,20 @@ func vmzDialQemu(sock_path: str, qpid: i32, max_tries: usize, mut ubuf: []mut u8
         if wr.err == 0 && wr.val {
             fail ERR_IO
         }
-        clock.sleep_ms(10)
+        clock.sleep_ms(2)
         tries += 1
     }
     fail ERR_ETIMEDOUT
 }
 
-func vmzBootSlot(
+func vmzBootSlotCore(
     idx: usize,
     net_mode: i32,
     mem_mb: u32,
     ws_dir: str,
     tc_dir: str,
     mod_dir: str,
+    incoming_snap: str,
 ) -> !void uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
     vmzDestroySlot(idx)
     g_boot_seq += 1u64
@@ -397,11 +721,13 @@ func vmzBootSlot(
     g_slots[idx].rpc_sock_len = vmzJoin(run_dir, "rpc.sock", g_slots[idx].rpc_sock[..])
     g_slots[idx].cap_sock_len = vmzJoin(run_dir, "cap.sock", g_slots[idx].cap_sock[..])
     g_slots[idx].egr_sock_len = vmzJoin(run_dir, "egr.sock", g_slots[idx].egr_sock[..])
+    g_slots[idx].qmp_sock_len = vmzJoin(run_dir, "qmp.sock", g_slots[idx].qmp_sock[..])
     g_slots[idx].con_log_len = vmzJoin(run_dir, "con.log", g_slots[idx].con_log[..])
 
     let rpc_sock = str.from_bytes(g_slots[idx].rpc_sock[0..g_slots[idx].rpc_sock_len])
     let cap_sock = str.from_bytes(g_slots[idx].cap_sock[0..g_slots[idx].cap_sock_len])
     let egr_sock = str.from_bytes(g_slots[idx].egr_sock[0..g_slots[idx].egr_sock_len])
+    let qmp_sock = str.from_bytes(g_slots[idx].qmp_sock[0..g_slots[idx].qmp_sock_len])
     let con_log = str.from_bytes(g_slots[idx].con_log[0..g_slots[idx].con_log_len])
 
     var eff_mem = mem_mb
@@ -422,12 +748,44 @@ func vmzBootSlot(
     p3 += vmzCopyStr(g_chardev_egr[p3..g_chardev_egr.len], egr_sock)
     p3 += vmzCopyStr(g_chardev_egr[p3..g_chardev_egr.len], ",server=on,wait=off")
 
+    var pq = vmzCopyStr(g_chardev_qmp[..], "unix:")
+    pq += vmzCopyStr(g_chardev_qmp[pq..g_chardev_qmp.len], qmp_sock)
+    pq += vmzCopyStr(g_chardev_qmp[pq..g_chardev_qmp.len], ",server=on,wait=off")
+
     var p4 = vmzCopyStr(g_chardev_con[..], "file,id=con0,path=")
     p4 += vmzCopyStr(g_chardev_con[p4..g_chardev_con.len], con_log)
 
     let kernel_path = str.from_bytes(g_kernel_buf[0..g_kernel_len])
     let qemu_bin = str.from_bytes(g_qemu_buf[0..g_qemu_len])
     let initrd_path = str.from_bytes(g_initrd_buf[0..g_initrd_len])
+    let empty_dir = str.from_bytes(g_empty_dir[0..g_empty_dir_len])
+
+    let machine_arg = if os.arm64() { "virt,gic-version=max" } else { "q35" }
+    let append_arg = if os.arm64() {
+        "console=ttyAMA0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"
+    } else {
+        "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"
+    }
+
+    let eff_ws = if ws_dir.len > 0 { ws_dir } else { empty_dir }
+    let eff_tc = if tc_dir.len > 0 { tc_dir } else { empty_dir }
+    let eff_mod = if mod_dir.len > 0 { mod_dir } else { empty_dir }
+    if !vmzValidPathNoComma(eff_ws) || !vmzValidPathNoComma(eff_tc) || !vmzValidPathNoComma(eff_mod) {
+        vmzDestroySlot(idx)
+        fail ERR_INVAL
+    }
+
+    var wp = vmzCopyStr(g_vfs_ws[..], "local,path=")
+    wp += vmzCopyStr(g_vfs_ws[wp..g_vfs_ws.len], eff_ws)
+    wp += vmzCopyStr(g_vfs_ws[wp..g_vfs_ws.len], ",mount_tag=workspace,security_model=none,id=ws0")
+
+    var tp = vmzCopyStr(g_vfs_tc[..], "local,path=")
+    tp += vmzCopyStr(g_vfs_tc[tp..g_vfs_tc.len], eff_tc)
+    tp += vmzCopyStr(g_vfs_tc[tp..g_vfs_tc.len], ",mount_tag=toolchain,security_model=none,readonly=on,id=tc0")
+
+    var mp = vmzCopyStr(g_vfs_mod[..], "local,path=")
+    mp += vmzCopyStr(g_vfs_mod[mp..g_vfs_mod.len], eff_mod)
+    mp += vmzCopyStr(g_vfs_mod[mp..g_vfs_mod.len], ",mount_tag=kudamod,security_model=none,readonly=on,id=km0")
 
     var qargs: [64]str
     var ac: usize = 0
@@ -435,7 +793,7 @@ func vmzBootSlot(
     qargs[ac] = "-cpu"; ac += 1
     qargs[ac] = "host"; ac += 1
     qargs[ac] = "-M"; ac += 1
-    qargs[ac] = "q35"; ac += 1
+    qargs[ac] = machine_arg; ac += 1
     qargs[ac] = "-m"; ac += 1
     qargs[ac] = mem_arg; ac += 1
     qargs[ac] = "-smp"; ac += 1
@@ -445,12 +803,14 @@ func vmzBootSlot(
     qargs[ac] = "-monitor"; ac += 1
     qargs[ac] = "none"; ac += 1
     qargs[ac] = "-no-reboot"; ac += 1
+    qargs[ac] = "-qmp"; ac += 1
+    qargs[ac] = str.from_bytes(g_chardev_qmp[0..pq]); ac += 1
     qargs[ac] = "-kernel"; ac += 1
     qargs[ac] = kernel_path; ac += 1
     qargs[ac] = "-initrd"; ac += 1
     qargs[ac] = initrd_path; ac += 1
     qargs[ac] = "-append"; ac += 1
-    qargs[ac] = "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"; ac += 1
+    qargs[ac] = append_arg; ac += 1
     qargs[ac] = "-chardev"; ac += 1
     qargs[ac] = str.from_bytes(g_chardev_con[0..p4]); ac += 1
     qargs[ac] = "-serial"; ac += 1
@@ -469,34 +829,22 @@ func vmzBootSlot(
     qargs[ac] = "virtserialport,bus=virtio-serial0.0,nr=2,chardev=capfact0,name=org.cells.cap.0"; ac += 1
     qargs[ac] = "-device"; ac += 1
     qargs[ac] = "virtserialport,bus=virtio-serial0.0,nr=3,chardev=capegress0,name=org.cells.egress.0"; ac += 1
+    qargs[ac] = "-virtfs"; ac += 1
+    qargs[ac] = str.from_bytes(g_vfs_ws[0..wp]); ac += 1
+    qargs[ac] = "-virtfs"; ac += 1
+    qargs[ac] = str.from_bytes(g_vfs_tc[0..tp]); ac += 1
+    qargs[ac] = "-virtfs"; ac += 1
+    qargs[ac] = str.from_bytes(g_vfs_mod[0..mp]); ac += 1
 
-    if ws_dir.len > 0 {
-        if !vmzValidPathNoComma(ws_dir) { vmzDestroySlot(idx); fail ERR_INVAL }
-        var wp = vmzCopyStr(g_vfs_ws[..], "local,path=")
-        wp += vmzCopyStr(g_vfs_ws[wp..g_vfs_ws.len], ws_dir)
-        wp += vmzCopyStr(g_vfs_ws[wp..g_vfs_ws.len], ",mount_tag=workspace,security_model=none,id=ws0")
-        qargs[ac] = "-virtfs"; ac += 1
-        qargs[ac] = str.from_bytes(g_vfs_ws[0..wp]); ac += 1
-    }
-    if tc_dir.len > 0 {
-        if !vmzValidPathNoComma(tc_dir) { vmzDestroySlot(idx); fail ERR_INVAL }
-        var tp = vmzCopyStr(g_vfs_tc[..], "local,path=")
-        tp += vmzCopyStr(g_vfs_tc[tp..g_vfs_tc.len], tc_dir)
-        tp += vmzCopyStr(g_vfs_tc[tp..g_vfs_tc.len], ",mount_tag=toolchain,security_model=none,readonly=on,id=tc0")
-        qargs[ac] = "-virtfs"; ac += 1
-        qargs[ac] = str.from_bytes(g_vfs_tc[0..tp]); ac += 1
-    }
-    if mod_dir.len > 0 {
-        if !vmzValidPathNoComma(mod_dir) { vmzDestroySlot(idx); fail ERR_INVAL }
-        var mp = vmzCopyStr(g_vfs_mod[..], "local,path=")
-        mp += vmzCopyStr(g_vfs_mod[mp..g_vfs_mod.len], mod_dir)
-        mp += vmzCopyStr(g_vfs_mod[mp..g_vfs_mod.len], ",mount_tag=kudamod,security_model=none,readonly=on,id=km0")
-        qargs[ac] = "-virtfs"; ac += 1
-        qargs[ac] = str.from_bytes(g_vfs_mod[0..mp]); ac += 1
-    }
     if net_mode == VMZ_NET_NONE {
         qargs[ac] = "-nic"; ac += 1
         qargs[ac] = "none"; ac += 1
+    }
+    if incoming_snap.len > 0 {
+        var ip = vmzCopyStr(g_incoming_arg[..], "file:")
+        ip += vmzCopyStr(g_incoming_arg[ip..g_incoming_arg.len], incoming_snap)
+        qargs[ac] = "-incoming"; ac += 1
+        qargs[ac] = str.from_bytes(g_incoming_arg[0..ip]); ac += 1
     }
 
     var empty_env: [0]str
@@ -507,36 +855,119 @@ func vmzBootSlot(
     }
     g_slots[idx].qpid = qpr.val
 
-    let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 500, g_uaddr_a[..])
-    if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
-    g_slots[idx].rpc_fd = rfd.val
+    if incoming_snap.len > 0 {
+        let qfd = vmzDialQemu(qmp_sock, g_slots[idx].qpid, 500, g_uaddr_qmp[..])
+        if qfd.err != 0 { vmzDestroySlot(idx); fail qfd.err }
+        defer net.close(qfd.val)
+        var qc = QmpConn.{ fd: qfd.val, rx_pos: 0, rx_len: 0 }
+        let hs = vmzQmpHandshake(&mut qc)
+        if hs.err != 0 { vmzDestroySlot(idx); fail hs.err }
 
-    let cfd = vmzDialQemu(cap_sock, g_slots[idx].qpid, 200, g_uaddr_b[..])
-    if cfd.err != 0 { vmzDestroySlot(idx); fail cfd.err }
-    g_slots[idx].cap_fd = cfd.val
+        let t0 = clock.mono_ns()
+        while true {
+            let sr = vmzQmpExec(&mut qc, b"{\"execute\":\"query-status\"}", 15000u32)
+            if sr.err != 0 { vmzDestroySlot(idx); fail sr.err }
+            if !vmzContains(g_qmp_line[0..sr.val], b"\"inmigrate\"") {
+                break
+            }
+            var ec: i32 = 0
+            let wr = proc.wait_nb(g_slots[idx].qpid, &mut ec)
+            if wr.err != 0 || wr.val { vmzDestroySlot(idx); fail ERR_IO }
+            let now = clock.mono_ns()
+            if now > t0 && (now - t0) >= 15000000000u64 { vmzDestroySlot(idx); fail ERR_ETIMEDOUT }
+            clock.sleep_ms(2)
+        }
 
-    let efd = vmzDialQemu(egr_sock, g_slots[idx].qpid, 200, g_uaddr_c[..])
-    if efd.err != 0 { vmzDestroySlot(idx); fail efd.err }
-    g_slots[idx].egr_fd = efd.val
+        let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 200, g_uaddr_a[..])
+        if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
+        g_slots[idx].rpc_fd = rfd.val
 
-    // Wait for PID-1 cells-guest-init CRPC_HELLO_READY handshake.
-    let hr = vmzReadExact(g_slots[idx].rpc_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)
-    if hr.err != 0 { vmzDestroySlot(idx); fail hr.err }
-    let dh = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
-    if dh.err != 0 || dh.val.frame_type != wire.CRPC_HELLO_READY {
-        vmzDestroySlot(idx)
-        fail ERR_IO
+        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 200, g_uaddr_b[..])
+        if cfd2.err != 0 { vmzDestroySlot(idx); fail cfd2.err }
+        g_slots[idx].cap_fd = cfd2.val
+
+        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 200, g_uaddr_c[..])
+        if efd2.err != 0 { vmzDestroySlot(idx); fail efd2.err }
+        g_slots[idx].egr_fd = efd2.val
+
+        let cr = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
+        if cr.err != 0 { vmzDestroySlot(idx); fail cr.err }
+    } else {
+        let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 500, g_uaddr_a[..])
+        if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
+        g_slots[idx].rpc_fd = rfd.val
+
+        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 200, g_uaddr_b[..])
+        if cfd2.err != 0 { vmzDestroySlot(idx); fail cfd2.err }
+        g_slots[idx].cap_fd = cfd2.val
+
+        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 200, g_uaddr_c[..])
+        if efd2.err != 0 { vmzDestroySlot(idx); fail efd2.err }
+        g_slots[idx].egr_fd = efd2.val
+
+        // Wait for PID-1 cells-guest-init CRPC_HELLO_READY handshake.
+        let hr = vmzReadExact(g_slots[idx].rpc_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)
+        if hr.err != 0 { vmzDestroySlot(idx); fail hr.err }
+        let dh = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+        if dh.err != 0 || dh.val.frame_type != wire.CRPC_HELLO_READY {
+            vmzDestroySlot(idx)
+            fail ERR_IO
+        }
     }
 
     g_slots[idx].active = true
     g_slots[idx].seq = 1u32
+    g_slots[idx].dirty_execs = 0u64
     g_slots[idx].last_used_ns = clock.mono_ns()
     g_slots[idx].net_mode = net_mode
     g_slots[idx].mem_mb = eff_mem
     g_slots[idx].ws_len = vmzCopyStr(g_slots[idx].ws_dir[..], ws_dir)
     g_slots[idx].tc_len = vmzCopyStr(g_slots[idx].tc_dir[..], tc_dir)
     g_slots[idx].mod_len = vmzCopyStr(g_slots[idx].mod_dir[..], mod_dir)
-    g_cold_boots += 1u64
+    if idx < g_max_slots {
+        g_cold_boots += 1u64
+    }
+}
+
+func vmzBootSlot(
+    idx: usize,
+    net_mode: i32,
+    mem_mb: u32,
+    ws_dir: str,
+    tc_dir: str,
+    mod_dir: str,
+) -> !void uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
+    vmzBootSlotCore(idx, net_mode, mem_mb, ws_dir, tc_dir, mod_dir, "")?
+}
+
+func vmzBootSlotFromSnapshot(
+    idx: usize,
+    snap_name: str,
+    net_mode: i32,
+    mem_mb: u32,
+    ws_dir: str,
+    tc_dir: str,
+    mod_dir: str,
+) -> !void uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
+    guard wire.ValidSnapshotName(snap_name) && g_snap_dir_len > 0 else {
+        fail ERR_INVAL
+    }
+    var sp_b: [600]u8
+    var mp_b: [600]u8
+    let (sp_n, mp_n) = vmzSnapFilePaths(snap_name, sp_b[..], mp_b[..])
+    let snap_path = str.from_bytes(sp_b[0..sp_n])
+    let meta_path = str.from_bytes(mp_b[0..mp_n])
+    guard vmzIsRegularFile(snap_path) && vmzQmpSafePath(snap_path) else {
+        fail ERR_NOENT
+    }
+    vmzParseSnapMeta(meta_path, &mut g_snap_meta)?
+    guard g_snap_meta.net_mode == net_mode else {
+        fail ERR_INVAL
+    }
+    if mem_mb > 0u32 && mem_mb != g_snap_meta.mem_mb {
+        fail ERR_INVAL
+    }
+    vmzBootSlotCore(idx, net_mode, g_snap_meta.mem_mb, ws_dir, tc_dir, mod_dir, snap_path)?
 }
 
 func vmzSlotAlive(idx: usize) -> bool uses /proc:exec {
@@ -557,8 +988,24 @@ func vmzSelectSlot(
     ws_dir: str,
     tc_dir: str,
     mod_dir: str,
+    snap_name: str,
 ) -> !usize uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
-    // 1. Check for an existing warm slot matching (net_mode, ws_dir, tc_dir, mod_dir) with enough RAM.
+    var want_mem = mem_mb
+    if snap_name.len > 0 {
+        guard wire.ValidSnapshotName(snap_name) && g_snap_dir_len > 0 else {
+            fail ERR_INVAL
+        }
+        var sp_b: [600]u8
+        var mp_b: [600]u8
+        let (sp_n, mp_n) = vmzSnapFilePaths(snap_name, sp_b[..], mp_b[..])
+        guard vmzIsRegularFile(str.from_bytes(sp_b[0..sp_n])) else { fail ERR_NOENT }
+        vmzParseSnapMeta(str.from_bytes(mp_b[0..mp_n]), &mut g_snap_meta)?
+        guard g_snap_meta.net_mode == net_mode else { fail ERR_INVAL }
+        if want_mem > 0u32 && want_mem != g_snap_meta.mem_mb { fail ERR_INVAL }
+        want_mem = g_snap_meta.mem_mb
+    }
+
+    // 1. Check for an existing warm slot matching (net_mode, mem_mb, ws_dir, tc_dir, mod_dir).
     for i in 0..g_max_slots {
         if !g_slots[i].active { continue }
         if !vmzSlotAlive(i) {
@@ -566,7 +1013,7 @@ func vmzSelectSlot(
             continue
         }
         if g_slots[i].net_mode == net_mode &&
-            g_slots[i].mem_mb == mem_mb &&
+            g_slots[i].mem_mb == want_mem &&
             vmzEq(g_slots[i].ws_dir[0..g_slots[i].ws_len], ws_dir.bytes()) &&
             vmzEq(g_slots[i].tc_dir[0..g_slots[i].tc_len], tc_dir.bytes()) &&
             vmzEq(g_slots[i].mod_dir[0..g_slots[i].mod_len], mod_dir.bytes()) {
@@ -596,7 +1043,11 @@ func vmzSelectSlot(
         g_evictions += 1u64
     }
 
-    vmzBootSlot(chosen, net_mode, mem_mb, ws_dir, tc_dir, mod_dir)?
+    if snap_name.len > 0 {
+        vmzBootSlotFromSnapshot(chosen, snap_name, net_mode, want_mem, ws_dir, tc_dir, mod_dir)?
+    } else {
+        vmzBootSlot(chosen, net_mode, want_mem, ws_dir, tc_dir, mod_dir)?
+    }
     return chosen
 }
 
@@ -825,19 +1276,26 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
     let mod_dir = wire.PoolReqStr(&g_pool_req, g_pool_req.mod_dir_off)
     let fact_sock = wire.PoolReqStr(&g_pool_req, g_pool_req.factotum_sock_off)
     let egr_sock = wire.PoolReqStr(&g_pool_req, g_pool_req.egress_sock_off)
+    let snap_name = wire.PoolReqStr(&g_pool_req, g_pool_req.snapshot_off)
 
     if !vmzValidCapSock(fact_sock) || !vmzValidCapSock(egr_sock) || !vmzValidHostDir(ws_dir) || !vmzValidHostDir(tc_dir) || !vmzValidHostDir(mod_dir) {
         vmzSendErrorExit(cfd, req_seq, 125)
         return
     }
+    if snap_name.len > 0 && !wire.ValidSnapshotName(snap_name) {
+        vmzSendErrorExit(cfd, req_seq, 125)
+        return
+    }
 
-    let sr = vmzSelectSlot(g_pool_req.net_mode, g_pool_req.mem_mb, ws_dir, tc_dir, mod_dir)
+    let sr = vmzSelectSlot(g_pool_req.net_mode, g_pool_req.mem_mb, ws_dir, tc_dir, mod_dir, snap_name)
     if sr.err != 0 {
         vmzSendErrorExit(cfd, req_seq, 125)
         return
     }
     let idx = sr.val
     g_exec_count += 1u64
+    // Mark slot tainted BEFORE running any untrusted workload so it can NEVER be snapshotted.
+    g_slots[idx].dirty_execs += 1u64
 
     // Ensure capability port fds are connected and completely drained from any prior exec.
     vmzEnsurePortConnected(idx, true)
@@ -850,6 +1308,11 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
     if fact_sock.len > 0 { gflags = gflags | wire.CRPC_FLAG_CAP_FACTOTUM }
     if egr_sock.len > 0 { gflags = gflags | wire.CRPC_FLAG_CAP_EGRESS }
     if g_pool_req.net_mode != VMZ_NET_NONE { gflags = gflags | wire.CRPC_FLAG_NET_HOST }
+    if ws_dir.len > 0 && (g_pool_req.flags & wire.POOL_FLAG_MOUNT_WS) != 0u32 {
+        gflags = gflags | wire.CRPC_FLAG_MOUNT_WS
+    }
+    if tc_dir.len > 0 { gflags = gflags | wire.CRPC_FLAG_MOUNT_TC }
+    if mod_dir.len > 0 { gflags = gflags | wire.CRPC_FLAG_MOUNT_KM }
     let gseq = g_slots[idx].seq
     g_slots[idx].seq += 1u32
 
@@ -1161,6 +1624,179 @@ func vmzHandleEvict(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, /ne
     let _ = vmzSendFrame(cfd, wire.CRPC_POOL_EVICT, 0u16, req_seq, empty[..])
 }
 
+func vmzSendSnapResp(cfd: i32, req_seq: u32, err_code: i32, mem_mb: u32, size_bytes: u64) uses /net:rw, /clock:ro {
+    let resp = wire.CrpcPoolSnapResp.{
+        err_code: err_code,
+        mem_mb: mem_mb,
+        size_bytes: size_bytes,
+    }
+    let er = wire.EncodePoolSnapResp(&resp, g_snap_resp_buf[..])
+    if er.err == 0 {
+        let flags = if err_code == 0 { 0u16 } else { wire.CRPC_EXIT_FLAG_DIRTY }
+        let _ = vmzSendFrame(cfd, wire.CRPC_POOL_SNAPSHOT, flags, req_seq, g_snap_resp_buf[0..wire.CRPC_POOL_SNAP_RESP_SIZE])
+    }
+}
+
+// vmzHandleSnapshot saves a clean QEMU memory snapshot of a 100% virgin microVM
+// (dirty_execs == 0, zero prior user code/secrets, zero active 9p mounts).
+// If all active warm slots have already executed user code (dirty_execs > 0),
+// a fresh virgin VM is booted in the dedicated staging slot, snapshotted, and destroyed.
+func vmzHandleSnapshot(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
+    if payload_len < wire.CRPC_POOL_SNAP_REQ_HDR || payload_len > wire.CRPC_POOL_SNAP_REQ_MAX || g_snap_dir_len == 0 {
+        vmzSendSnapResp(cfd, req_seq, ERR_INVAL, 0u32, 0u64)
+        return
+    }
+    let pr = vmzReadExact(cfd, g_snap_req_buf[0..payload_len], 5000u32)
+    if pr.err != 0 { return }
+
+    var req_mem_mb: u32 = 0u32
+    let nlen_r = wire.DecodePoolSnapReq(g_snap_req_buf[0..payload_len], &mut req_mem_mb, g_snap_name_buf[..])
+    if nlen_r.err != 0 {
+        vmzSendSnapResp(cfd, req_seq, ERR_INVAL, 0u32, 0u64)
+        return
+    }
+    let snap_name = str.from_bytes(g_snap_name_buf[0..nlen_r.val])
+    var target_mem = req_mem_mb
+    if target_mem == 0u32 { target_mem = g_def_mem_mb }
+    if target_mem < 128u32 || target_mem > 2048u32 {
+        vmzSendSnapResp(cfd, req_seq, ERR_INVAL, 0u32, 0u64)
+        return
+    }
+
+    let snap_dir = str.from_bytes(g_snap_dir_buf[0..g_snap_dir_len])
+    if !fs.exists(snap_dir) {
+        let mk = fs.mkdir_all(snap_dir)
+        if mk.err != 0 {
+            vmzSendSnapResp(cfd, req_seq, mk.err, 0u32, 0u64)
+            return
+        }
+        let _ = fs.chmod(snap_dir, 0o700)
+    }
+
+    // 1. Reuse an existing VIRGIN prewarmed slot ONLY if dirty_execs == 0 (never ran untrusted code).
+    var snap_idx: usize = VMZ_TEMP_SNAP_SLOT
+    var destroy_after = true
+    for i in 0..g_max_slots {
+        if g_slots[i].active && vmzSlotAlive(i) &&
+            g_slots[i].dirty_execs == 0u64 &&
+            g_slots[i].net_mode == VMZ_NET_NONE &&
+            g_slots[i].mem_mb == target_mem &&
+            g_slots[i].ws_len == 0 &&
+            g_slots[i].tc_len == 0 &&
+            g_slots[i].mod_len == 0 {
+            snap_idx = i
+            destroy_after = false
+            break
+        }
+    }
+    if destroy_after {
+        // Boot a strictly virgin VM in the dedicated temporary snapshot slot so no tainted
+        // memory or secrets can enter the snapshot and live warm slots are never evicted.
+        let br = vmzBootSlot(VMZ_TEMP_SNAP_SLOT, VMZ_NET_NONE, target_mem, "", "", "")
+        if br.err != 0 {
+            vmzSendSnapResp(cfd, req_seq, br.err, 0u32, 0u64)
+            return
+        }
+        snap_idx = VMZ_TEMP_SNAP_SLOT
+    }
+    defer {
+        if destroy_after {
+            vmzDestroySlot(VMZ_TEMP_SNAP_SLOT)
+        }
+    }
+
+    var sp_b: [600]u8
+    var mp_b: [600]u8
+    let (sp_n, mp_n) = vmzSnapFilePaths(snap_name, sp_b[..], mp_b[..])
+    let snap_path = str.from_bytes(sp_b[0..sp_n])
+    let meta_path = str.from_bytes(mp_b[0..mp_n])
+
+    var tmp_b: [640]u8
+    var pid_b: [24]u8
+    var ns_b: [24]u8
+    let pn = vmzPutU64Dec(pid_b[..], os.pid() as u64)
+    let nn = vmzPutU64Dec(ns_b[..], clock.mono_ns())
+    var tp = vmzCopyStr(tmp_b[..], snap_path)
+    tp += vmzCopyStr(tmp_b[tp..tmp_b.len], ".tmp.")
+    tp += vmzCopy(tmp_b[tp..tmp_b.len], pid_b[0..pn])
+    tp += vmzCopyStr(tmp_b[tp..tmp_b.len], ".")
+    tp += vmzCopy(tmp_b[tp..tmp_b.len], ns_b[0..nn])
+    let snap_tmp = str.from_bytes(tmp_b[0..tp])
+
+    // Pre-create tmp file with 0600 so snapshot RAM bytes are never world-readable.
+    let cfd_tmp = fs.open_new(snap_tmp)
+    if cfd_tmp.err != 0 || cfd_tmp.val < 0 {
+        vmzSendSnapResp(cfd, req_seq, ERR_IO, 0u32, 0u64)
+        return
+    }
+    fs.close(cfd_tmp.val)
+    let _ = fs.chmod(snap_tmp, 0o600)
+
+    let qmp_sock = str.from_bytes(g_slots[snap_idx].qmp_sock[0..g_slots[snap_idx].qmp_sock_len])
+    let sr = vmzQmpSaveSnapshot(qmp_sock, g_slots[snap_idx].qpid, snap_tmp)
+    if sr.err != 0 {
+        fs.unlink(snap_tmp)
+        vmzDestroySlot(snap_idx)
+        vmzSendSnapResp(cfd, req_seq, sr.err, 0u32, 0u64)
+        return
+    }
+    let _ = fs.chmod(snap_tmp, 0o600)
+    let sz = vmzFileSize(snap_tmp)
+    if sz == 0u64 {
+        fs.unlink(snap_tmp)
+        vmzSendSnapResp(cfd, req_seq, ERR_IO, 0u32, 0u64)
+        return
+    }
+    let rn = fs.rename(snap_tmp, snap_path)
+    if rn.err != 0 {
+        fs.unlink(snap_tmp)
+        vmzSendSnapResp(cfd, req_seq, rn.err, 0u32, 0u64)
+        return
+    }
+    let wm = vmzWriteSnapMeta(meta_path, target_mem)
+    if wm.err != 0 {
+        fs.unlink(snap_path)
+        vmzSendSnapResp(cfd, req_seq, wm.err, 0u32, 0u64)
+        return
+    }
+    g_slots[snap_idx].last_used_ns = clock.mono_ns()
+    vmzSendSnapResp(cfd, req_seq, 0, target_mem, sz)
+}
+
+func vmzDetectDefaultSnapDir() uses /env:ro {
+    let ev = os.env("CELLS_VM_SNAPSHOT_DIR") ?? ""
+    if ev.len > 0 {
+        g_snap_dir_len = vmzCopyStr(g_snap_dir_buf[..], ev)
+        return
+    }
+    let xdg = os.env("XDG_CACHE_HOME") ?? ""
+    if xdg.len > 0 {
+        g_snap_dir_len = vmzJoin(xdg, "cells/vm/snapshots", g_snap_dir_buf[..])
+        return
+    }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        g_snap_dir_len = vmzJoin(home, ".cache/cells/vm/snapshots", g_snap_dir_buf[..])
+        return
+    }
+    g_snap_dir_len = vmzCopyStr(g_snap_dir_buf[..], "/tmp/cells-vm-snapshots")
+}
+
+func vmzLoadInitrdStampFallback() uses /fs:ro {
+    if g_initrd_sha_len > 0 || g_initrd_len == 0 { return }
+    var d_b: [512]u8
+    var st_b: [560]u8
+    let dn = vmzDirname(str.from_bytes(g_initrd_buf[0..g_initrd_len]), d_b[..])
+    let sn = vmzJoin(str.from_bytes(d_b[0..dn]), "initramfs-v3.stamp", st_b[..])
+    let st_path = str.from_bytes(st_b[0..sn])
+    if !fs.exists(st_path) { return }
+    let fd = fs.open_ro(st_path)
+    if fd.err != 0 || fd.val < 0 { return }
+    let rn = fs.pread(fd.val, 0u64, g_initrd_sha_buf[..]) ?? 0usize
+    fs.close(fd.val)
+    if rn == 64 { g_initrd_sha_len = 64 }
+}
+
 func vmzDetectDefaultKuda() uses /fs:ro, /env:ro {
     let ev = os.env("KUDA_BIN") ?? ""
     if ev.len > 0 && fs.exists(ev) {
@@ -1201,7 +1837,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
 
-    for i in 0..VMZ_MAX_SLOTS {
+    for i in 0..VMZ_TOTAL_SLOTS {
         vmzInitSlot(i)
     }
 
@@ -1225,6 +1861,12 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         } else if arg == "--initrd" && i + 1 < os.argc() {
             i += 1
             g_initrd_len = vmzCopyStr(g_initrd_buf[..], os.argv(i))
+        } else if arg == "--snap-dir" && i + 1 < os.argc() {
+            i += 1
+            g_snap_dir_len = vmzCopyStr(g_snap_dir_buf[..], os.argv(i))
+        } else if arg == "--initrd-sha256" && i + 1 < os.argc() {
+            i += 1
+            g_initrd_sha_len = vmzCopyStr(g_initrd_sha_buf[..], os.argv(i))
         } else if arg == "--slots" && i + 1 < os.argc() {
             i += 1
             let v = vmzParseU64(os.argv(i))
@@ -1264,6 +1906,11 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         vmzDetectDefaultKuda()
         if def_mem_mb < 2048u32 { def_mem_mb = 2048u32 }
     }
+    g_def_mem_mb = def_mem_mb
+    if g_snap_dir_len == 0 {
+        vmzDetectDefaultSnapDir()
+    }
+    vmzLoadInitrdStampFallback()
 
     if g_sock_len == 0 || g_kernel_len == 0 || g_qemu_len == 0 || g_initrd_len == 0 {
         eprintln("cells-vm-zygote: --sock, --kernel, --qemu, and --initrd are required")
@@ -1298,8 +1945,19 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 1
     }
     let _ = fs.chmod(base_run, 0o700)
+    g_empty_dir_len = vmzJoin(base_run, "empty", g_empty_dir[..])
+    let empty_dir = str.from_bytes(g_empty_dir[0..g_empty_dir_len])
+    let emk = fs.mkdir_all(empty_dir)
+    if emk.err != 0 {
+        let _ = fs.rmdir(base_run)
+        eprintln("cells-vm-zygote: failed creating {} (errno {})", empty_dir, emk.err)
+        return 1
+    }
+    let _ = fs.chmod(empty_dir, 0o500)
     defer {
         vmzDestroyAllSlots()
+        let _ = fs.chmod(empty_dir, 0o700)
+        let _ = fs.rmdir(empty_dir)
         let _ = fs.rmdir(base_run)
         fs.unlink(sock_path)
     }
@@ -1361,6 +2019,9 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             net.close(cfd)
         } else if hdr.frame_type == wire.CRPC_POOL_EVICT {
             vmzHandleEvict(cfd, hdr.seq, hdr.payload_len as usize)
+            net.close(cfd)
+        } else if hdr.frame_type == wire.CRPC_POOL_SNAPSHOT {
+            vmzHandleSnapshot(cfd, hdr.seq, hdr.payload_len as usize)
             net.close(cfd)
         } else if hdr.frame_type == wire.CRPC_POOL_SHUTDOWN {
             var empty: [0]u8

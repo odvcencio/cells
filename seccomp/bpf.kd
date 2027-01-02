@@ -351,11 +351,16 @@ func BuildFilter(net_mode: i32, post_pivot: bool, block_io_uring: bool, mut out:
     return BuildFilterX86_64(net_mode, post_pivot, block_io_uring, out)
 }
 
-// Install builds the filter into a stack [128]u64 buffer and installs it into
-// the calling kernel task via proc.cell_seccomp (zero heap allocations).
+// Install builds the host-architecture filter into a stack [128]u64 buffer
+// and installs it into the calling kernel task via proc.cell_seccomp (zero heap allocations).
 func Install(net_mode: i32, post_pivot: bool, block_io_uring: bool) -> !void uses /proc:exec {
     var insns: [128]u64
-    let n = BuildFilter(net_mode, post_pivot, block_io_uring, insns[..])?
+    var n: usize = 0
+    if os.arm64() {
+        n = BuildFilterArm64(net_mode, post_pivot, block_io_uring, insns[..])?
+    } else {
+        n = BuildFilterX86_64(net_mode, post_pivot, block_io_uring, insns[..])?
+    }
     proc.cell_seccomp(insns[0..n])?
 }
 
@@ -419,9 +424,86 @@ func BuildGuestFilterX86_64(net_mode: i32, mut out: []mut u64) -> !usize {
     return resolveFilter(&b, out)
 }
 
-// InstallGuest installs the zero-alloc Tier-2 guest seccomp-BPF filter.
+// BuildGuestFilterArm64 compiles the hardened cBPF seccomp filter installed
+// inside Tier-2 KVM guests on Linux arm64/aarch64 (asm-generic/unistd.h numbers;
+// AArch64 has no legacy mknod/iopl/ioperm syscalls).
+func BuildGuestFilterArm64(net_mode: i32, mut out: []mut u64) -> !usize {
+    guard validNetMode(net_mode) else {
+        fail ERR_INVAL
+    }
+    var b: BpfBuilder
+    b.len = 0
+
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_ARCH)?
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, LBL_NEXT, LBL_KILL_ARCH)?
+
+    emitStmt(&mut b, BPF_LD | BPF_W | BPF_ABS, SECCOMP_OFF_NR)?
+    emitJmp(&mut b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, LBL_DENY_EPERM, LBL_NEXT)?
+
+    emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, 198, LBL_CHECK_SOCK, LBL_NEXT)?
+
+    let guest_deny: [53]u32 = [
+        // 19 always-denied attack-surface syscalls
+        104, 294, 280, 282, 241, 117, 270, 271, 105, 273, 106,
+        265, 217, 218, 219, 89, 224, 225, 142,
+        // 13 mount/namespace seal syscalls
+        40, 39, 41, 51, 97, 268, 428, 429, 430, 431, 432, 433, 442,
+        // 8 guest-specific device/UTS/clock/klog lockdown syscalls:
+        33,  // mknodat
+        161, // sethostname
+        162, // setdomainname
+        116, // syslog
+        170, // settimeofday
+        112, // clock_settime
+        171, // adjtimex
+        266, // clock_adjtime
+        // 13 SysV IPC & POSIX mqueue syscalls (prevent cross-exec kernel IPC persistence):
+        194, // shmget
+        196, // shmat
+        195, // shmctl
+        190, // semget
+        193, // semop
+        191, // semctl
+        192, // semtimedop
+        186, // msgget
+        189, // msgsnd
+        188, // msgrcv
+        187, // msgctl
+        180, // mq_open
+        181, // mq_unlink
+    ]
+    for i in 0..53 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, guest_deny[i], LBL_DENY_EPERM, LBL_NEXT)?
+    }
+
+    let uring_deny: [3]u32 = [425, 426, 427]
+    for i in 0..3 {
+        emitJmp(&mut b, BPF_JMP | BPF_JEQ | BPF_K, uring_deny[i], LBL_DENY_ENOSYS, LBL_NEXT)?
+    }
+
+    emitSocketAndTerminals(&mut b, net_mode)?
+    return resolveFilter(&b, out)
+}
+
+// BuildGuestFilterForArch dispatches to the guest seccomp builder matching arch.
+func BuildGuestFilterForArch(arch: str, net_mode: i32, mut out: []mut u64) -> !usize {
+    if arch == "amd64" || arch == "x86_64" {
+        return BuildGuestFilterX86_64(net_mode, out)
+    }
+    if arch == "arm64" || arch == "aarch64" {
+        return BuildGuestFilterArm64(net_mode, out)
+    }
+    fail ERR_INVAL
+}
+
+// InstallGuest installs the zero-alloc host-arch Tier-2 guest seccomp-BPF filter.
 func InstallGuest(net_mode: i32) -> !void uses /proc:exec {
     var insns: [128]u64
-    let n = BuildGuestFilterX86_64(net_mode, insns[..])?
+    var n: usize = 0
+    if os.arm64() {
+        n = BuildGuestFilterArm64(net_mode, insns[..])?
+    } else {
+        n = BuildGuestFilterX86_64(net_mode, insns[..])?
+    }
     proc.cell_seccomp(insns[0..n])?
 }

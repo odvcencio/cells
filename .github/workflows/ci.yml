@@ -31,11 +31,12 @@ jobs:
       - name: Enable unprivileged user namespaces on Ubuntu 24.04 runner
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Build, audit --facts, and test cells
+      - name: Build, audit --facts (amd64 + arm64), and test cells
         env:
           KUDA_BIN: /tmp/kuda-ci
         run: |
           set -euo pipefail
           /tmp/kuda-ci run build.kd -- build
           /tmp/kuda-ci run build.kd -- facts
+          /tmp/kuda-ci run build.kd -- arm64
           /tmp/kuda-ci run build.kd -- test

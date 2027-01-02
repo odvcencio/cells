@@ -1,15 +1,15 @@
-# Cells (`github.com/odvcencio/cells` `v0.9.0`)
+# Cells (`github.com/odvcencio/cells` `v0.10.0`)
 
 **Cells** is a 100% pure-Kuda, zero-allocation micro-runtime and sealed artifact toolchain for autonomous code editing and hardware-isolated sandboxed verification.
 
-Version `0.9.0` builds cleanly on pure Kuda (`0.25.0`, `edition = "2026"`) and adds a zero-alloc persistent warm KVM microVM pool (`cells-vm-zygote`, dropping Tier-2 KVM exec from ~923 ms cold boot to ~15–20 ms warm reuse), airgapped `virtio-serial` capability bridges (`--factotum-sock` -> `org.cells.cap.0` / `/dev/vport0p2`, `--egress-sock` -> `org.cells.egress.0` / `/dev/vport0p3` with `-nic none`), bidirectional Tier-1 <-> Tier-2 `cells ws sync`, and deepest-first deleted-directory pruning in `ApplyPatch`.
+Version `0.10.0` builds cleanly on pure Kuda (`0.25.0`, `edition = "2026"`) across both `linux/amd64` and `linux/arm64` (with all 5 dataplane binaries strictly `allocs=0` on both architectures) and adds **QEMU QMP VM memory-snapshots & fast restore** (`cells vm-pool snapshot|snapshots|snapshot-rm`, `cells run --tier=2 --snapshot <name>`, `cells ws run --tier=2 --snapshot <name>`, restoring virgin hardware microVMs in ~314 ms vs ~1000 ms cold boot with zero secret carryover, alongside ~16–18 ms warm pool reuse), plus **full multi-arch `linux/arm64` KVM support** (`qemu-system-aarch64`, `-M virt,gic-version=max`, `console=ttyAMA0`, ARM64 guest cBPF seccomp).
 
 ## Honest Support Matrix (`cells doctor` / `cells backends`)
 
 | Platform | Backend | Max Tier | Trust Boundary | Status & Isolation Primitives |
 |---|---|---|---|---|
 | **Linux** (`amd64`/`arm64`) | `linux-ns` | `1` (`Hardened`) | `shared-kernel` | **Real**: namespaces, overlayfs (escaped lowerdir/upperdir/workdir), Landlock ABI confinement, installed cBPF seccomp (`52` insns `NET_NONE`/`NET_GATEWAY`, `54` insns `NET_HOST`), `multi_tenant_safe = false` |
-| **Linux Tier-2 VM** (`amd64`) | `linux-kvm` | `2` (`DedicatedVM`) | `hardware-vm` | **Live when verified**: requires `/dev/kvm` RW, QEMU, readable guest kernel, `cells-guest-init`, and static `busybox`; supports cold single-shot and warm `cells-vm-zygote` pool (~15–20 ms), guest Landlock, and airgapped `virtio-serial` capability bridges. `/dev/kvm` alone never promotes `max_tier` or `multi_tenant_safe` |
+| **Linux Tier-2 VM** (`amd64`/`arm64`) | `linux-kvm` | `2` (`DedicatedVM`) | `hardware-vm` | **Live when verified**: requires `/dev/kvm` RW, QEMU (`qemu-system-x86_64` `-M q35` or `qemu-system-aarch64` `-M virt,gic-version=max`), readable guest kernel, `cells-guest-init`, and static `busybox`; supports cold single-shot (~925–1025 ms), virgin QMP memory-snapshot fast restore (~314 ms), warm `cells-vm-zygote` pool (~16–18 ms), guest Landlock + cBPF seccomp (`x86_64`/`aarch64`), and airgapped `virtio-serial` capability bridges. `/dev/kvm` alone never promotes `max_tier` or `multi_tenant_safe` |
 | **macOS** (`darwin/arm64`/`amd64`) | `darwin-sandbox` | `0` (`Workspace`) | `workspace` | **Tier-0**: APFS/CoW workspace + Seatbelt (`sandbox-exec`); `darwin-vz` Tier-2 honestly marked experimental |
 | **Windows** (`amd64`/`arm64`) | `windows-job` | `0` (`Workspace`) | `workspace` | **Tier-0**: CoW workspace + Job Objects; Tier-2 dedicated VM unavailable |
 
@@ -43,6 +43,7 @@ Fixed `4096`-byte page-0 header (`152` populated bytes, little-endian) with 4 Ki
 ```text
 kuda run build.kd -- build
 kuda run build.kd -- facts
+kuda run build.kd -- arm64
 kuda test tests/test_format.kd
 kuda run tests/test_seccomp.kd
 kuda test tests/test_workspace.kd
@@ -62,10 +63,15 @@ dist/cells run --tier=0 -- /bin/echo hi
 dist/cells run --tier=1 -- /bin/echo hi
 dist/cells run --tier=2 --min-tier=2 --network=none --factotum-sock /run/k8d/factotum.sock --egress-sock /run/k8d/egress.sock -- /bin/sh -c 'echo $CELLS_FACTOTUM_DEV $CELLS_EGRESS_DEV'
 dist/cells vm-pool up --slots 2 --prewarm 1
+dist/cells vm-pool snapshot base-clean
+dist/cells vm-pool snapshots --json
+dist/cells run --tier=2 --snapshot base-clean -- /bin/echo fast-snapshot-kvm
 dist/cells run --tier=2 --warm -- /bin/echo fast-warm-kvm
 dist/cells vm-pool status --json
+dist/cells vm-pool snapshot-rm base-clean
 dist/cells vm-pool down
 dist/cells ws create dev ./my-repo
+dist/cells ws run --tier=2 --snapshot base-clean dev -- /bin/ls /workspace
 dist/cells ws run --tier=2 --warm --kuda dev -- kuda test main.kd
 dist/cells ws sync dev
 dist/cells ws diff dev

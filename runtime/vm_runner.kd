@@ -11,6 +11,7 @@ import (
     cells.wire
     cells.workspace
     std.crypto
+    std.fs as sfs
     std.hex
 )
 
@@ -28,9 +29,11 @@ const (
 var g_vm_hdr_buf: [16]u8
 var g_vm_req_buf: [2192]u8
 var g_vm_pool_req: wire.CrpcPoolExecReq
-var g_vm_pool_buf: [3748]u8
+var g_vm_pool_buf: [3750]u8
 var g_vm_exit_buf: [24]u8
 var g_vm_status_buf: [48]u8
+var g_vm_snap_req_buf: [72]u8
+var g_vm_snap_resp_buf: [16]u8
 var g_vm_chunk_buf: [16384]u8
 var g_vm_bridge_buf: [8192]u8
 var g_vm_cpio_hdr: [128]u8
@@ -43,19 +46,24 @@ var g_vm_qemu: [512]u8
 var g_vm_init_bin: [512]u8
 var g_vm_bb_bin: [512]u8
 var g_vm_run_dir: [160]u8
+var g_vm_empty_dir: [192]u8
 var g_vm_sock_path: [160]u8
 var g_vm_cap_path: [160]u8
 var g_vm_egr_path: [160]u8
+var g_vm_qmp_path: [160]u8
 var g_vm_con_path: [160]u8
 var g_vm_uaddr: [176]u8
 var g_vm_cap_uaddr: [176]u8
 var g_vm_egr_uaddr: [176]u8
+var g_vm_qmp_uaddr: [176]u8
 var g_vm_fact_uaddr: [176]u8
 var g_vm_ehost_uaddr: [176]u8
 var g_vm_chardev: [256]u8
 var g_vm_capdev: [256]u8
 var g_vm_egrdev: [256]u8
+var g_vm_qmpdev: [256]u8
 var g_vm_condev: [256]u8
+var g_vm_incoming: [600]u8
 var g_vm_vport: [160]u8
 var g_vm_cap_vport: [160]u8
 var g_vm_egr_vport: [160]u8
@@ -69,7 +77,26 @@ var g_vm_vfs_ws: [640]u8
 var g_vm_vfs_tc: [640]u8
 var g_vm_vfs_mod: [640]u8
 var g_vm_cwd: [512]u8
+var g_vm_qmp_rx: [4096]u8
+var g_vm_qmp_line: [4096]u8
+var g_vm_meta_buf: [2048]u8
 var g_vm_ino_seq: u32 = 1u32
+
+struct VmSnapshotInfo {
+    name: [64]u8,
+    name_len: usize,
+    arch: [16]u8,
+    arch_len: usize,
+    mem_mb: u32,
+    net_mode: i32,
+    size_bytes: u64,
+}
+
+struct vmQmpConn {
+    fd: i32,
+    rx_pos: usize,
+    rx_len: usize,
+}
 
 func vmCopy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -338,9 +365,34 @@ func vmFindFirstReadable(paths: []str, mut dst: []mut u8) -> usize uses /fs:ro {
     return 0
 }
 
+// VmQemuMachineForArch returns the QEMU -M machine spec for Linux KVM.
+func VmQemuMachineForArch(is_arm64: bool) -> str {
+    if is_arm64 {
+        return "virt,gic-version=max"
+    }
+    return "q35"
+}
+
+// VmKernelAppendForArch returns the Linux kernel cmdline for Tier-2 KVM guests.
+func VmKernelAppendForArch(is_arm64: bool) -> str {
+    if is_arm64 {
+        return "console=ttyAMA0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"
+    }
+    return "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"
+}
+
+// VmQemuBinaryNameForArch returns the expected QEMU binary name for arch.
+func VmQemuBinaryNameForArch(is_arm64: bool) -> str {
+    if is_arm64 {
+        return "qemu-system-aarch64"
+    }
+    return "qemu-system-x86_64"
+}
+
 // DetectTier2Live checks all 5 prerequisites required for honest hardware-VM
-// execution: KVM RW, QEMU binary, readable guest kernel, cells-guest-init, and
-// static busybox. Returns (ready, kernel_len, qemu_len, init_len, bb_len, reason).
+// execution on Linux (amd64 or arm64): KVM RW, QEMU binary, readable guest
+// kernel, cells-guest-init, and static busybox.
+// Returns (ready, kernel_len, qemu_len, init_len, bb_len, reason).
 func DetectTier2Live(
     mut kernel_out: []mut u8,
     mut qemu_out: []mut u8,
@@ -350,8 +402,8 @@ func DetectTier2Live(
     if (os.env("CELLS_DISABLE_KVM") ?? "") == "1" {
         return (false, 0, 0, 0, 0, "tier-2 linux-kvm disabled by CELLS_DISABLE_KVM=1")
     }
-    if os.darwin() || os.windows() || os.arm64() {
-        return (false, 0, 0, 0, 0, "tier-2 linux-kvm requires Linux x86_64 host")
+    if os.darwin() || os.windows() {
+        return (false, 0, 0, 0, 0, "tier-2 linux-kvm requires Linux (amd64 or arm64) host")
     }
     let kfd = fs.open_rw("/dev/kvm")
     if kfd.err != 0 || kfd.val < 0 {
@@ -359,10 +411,20 @@ func DetectTier2Live(
     }
     fs.close(kfd.val)
 
-    let qemu_cands: [2]str = ["/usr/bin/qemu-system-x86_64", "/usr/local/bin/qemu-system-x86_64"]
-    let qn = vmFindFirstReadable(qemu_cands[..], qemu_out)
-    if qn == 0 {
-        return (false, 0, 0, 0, 0, "tier-2 linux-kvm unavailable: qemu-system-x86_64 not found")
+    let is_arm = os.arm64()
+    var qn: usize = 0
+    if is_arm {
+        let qemu_cands_arm: [2]str = ["/usr/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64"]
+        qn = vmFindFirstReadable(qemu_cands_arm[..], qemu_out)
+        if qn == 0 {
+            return (false, 0, 0, 0, 0, "tier-2 linux-kvm unavailable: qemu-system-aarch64 not found")
+        }
+    } else {
+        let qemu_cands_x86: [2]str = ["/usr/bin/qemu-system-x86_64", "/usr/local/bin/qemu-system-x86_64"]
+        qn = vmFindFirstReadable(qemu_cands_x86[..], qemu_out)
+        if qn == 0 {
+            return (false, 0, 0, 0, 0, "tier-2 linux-kvm unavailable: qemu-system-x86_64 not found")
+        }
     }
 
     let env_k = os.env("CELLS_VM_KERNEL") ?? ""
@@ -372,12 +434,22 @@ func DetectTier2Live(
         kn = vmFindFirstReadable(kc[..], kernel_out)
     }
     if kn == 0 {
-        let k_cands: [3]str = [
-            "/usr/share/cells/vmlinux",
-            "/mnt/c/Program Files/WSL/tools/kernel",
-            "/boot/vmlinuz",
-        ]
-        kn = vmFindFirstReadable(k_cands[..], kernel_out)
+        if is_arm {
+            let k_cands_arm: [4]str = [
+                "/usr/share/cells/vmlinux-arm64",
+                "/usr/share/cells/Image",
+                "/boot/Image",
+                "/boot/vmlinuz",
+            ]
+            kn = vmFindFirstReadable(k_cands_arm[..], kernel_out)
+        } else {
+            let k_cands_x86: [3]str = [
+                "/usr/share/cells/vmlinux",
+                "/mnt/c/Program Files/WSL/tools/kernel",
+                "/boot/vmlinuz",
+            ]
+            kn = vmFindFirstReadable(k_cands_x86[..], kernel_out)
+        }
     }
     if kn == 0 {
         return (false, 0, 0, 0, 0, "tier-2 linux-kvm unavailable: no readable guest kernel found (set CELLS_VM_KERNEL)")
@@ -459,6 +531,265 @@ func DefaultVmPoolSock(mut dst: []mut u8) -> usize uses /env:ro {
     let cdir = vmCacheDir(cdir_b[..])
     let sp = vmJoin(cdir, "vm-pool.sock", dst)
     return sp.len
+}
+
+func DefaultVmSnapshotDir(mut dst: []mut u8) -> usize uses /env:ro {
+    let ev = os.env("CELLS_VM_SNAPSHOT_DIR") ?? ""
+    if ev.len > 0 {
+        return vmCopyStr(dst, ev)
+    }
+    var cdir_b: [512]u8
+    let cdir = vmCacheDir(cdir_b[..])
+    let sp = vmJoin(cdir, "snapshots", dst)
+    return sp.len
+}
+
+func vmReadInitrdStamp(initrd_path: str, mut hex_out: []mut u8) -> usize uses /fs:ro {
+    var d_b: [512]u8
+    var st_b: [560]u8
+    let dir = vmDirname(initrd_path, d_b[..])
+    let st_path = vmJoin(dir, "initramfs-v3.stamp", st_b[..])
+    let fd = fs.open_ro(st_path)
+    if fd.err != 0 || fd.val < 0 { return 0 }
+    let rn = fs.pread(fd.val, 0u64, hex_out) ?? 0usize
+    fs.close(fd.val)
+    return rn
+}
+
+func vmBytesContains(hay: []u8, needle: []u8) -> bool {
+    if needle.len == 0 { return true }
+    if hay.len < needle.len { return false }
+    let limit = hay.len - needle.len + 1
+    for i in 0..limit {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { matched = false; break }
+        }
+        if matched { return true }
+    }
+    return false
+}
+
+func vmBytesEq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func vmParseU64(text: str) -> ?u64 {
+    let bs = text.bytes()
+    if bs.len == 0 { return none }
+    var val: u64 = 0u64
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return none }
+        let d = (b - 48u8) as u64
+        if val > (18446744073709551615u64 - d) / 10u64 { return none }
+        val = val * 10u64 + d
+    }
+    return some(val)
+}
+
+func vmIsRegularFile(path: str) -> bool uses /fs:ro {
+    if !fs.exists(path) { return false }
+    var lbuf: [16]u8
+    if fs.readlink(path, lbuf[..]).err == 0 { return false }
+    let mr = fs.mode(path)
+    if mr.err != 0 { return false }
+    return (mr.val & workspace.MODE_TYPE_MASK) == workspace.MODE_REG
+}
+
+func vmQmpReadLine(qc: &mut vmQmpConn, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    var out_n: usize = 0
+    let deadline_ns = clock.mono_ns() + (timeout_ms as u64) * 1000000u64
+    while true {
+        while qc.rx_pos < qc.rx_len {
+            let b = g_vm_qmp_rx[qc.rx_pos]
+            qc.rx_pos += 1
+            if b == 10u8 { return out_n }
+            if b != 13u8 && out_n < g_vm_qmp_line.len {
+                g_vm_qmp_line[out_n] = b
+                out_n += 1
+            }
+        }
+        let now = clock.mono_ns()
+        if now >= deadline_ns { fail ERR_ETIMEDOUT }
+        let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
+        let wait_ms = if rem_ms > 2000u64 { 2000u32 } else { rem_ms as u32 }
+        let rr = net.read_timeout(qc.fd, g_vm_qmp_rx[..], wait_ms)
+        if rr.err == ERR_EAGAIN || rr.err == ERR_ETIMEDOUT { continue }
+        if rr.err != 0 { fail rr.err }
+        if rr.val == 0 { fail ERR_IO }
+        qc.rx_pos = 0
+        qc.rx_len = rr.val
+    }
+    fail ERR_IO
+}
+
+func vmQmpExec(qc: &mut vmQmpConn, cmd: []u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    vmSockWriteExact(qc.fd, cmd)?
+    let nl: [1]u8 = [10u8]
+    vmSockWriteExact(qc.fd, nl[..])?
+    for _ in 0..64 {
+        let ln = vmQmpReadLine(qc, timeout_ms)?
+        let line = g_vm_qmp_line[0..ln]
+        if vmBytesContains(line, b"\"error\"") { fail ERR_IO }
+        if vmBytesContains(line, b"\"return\"") { return ln }
+    }
+    fail ERR_ETIMEDOUT
+}
+
+func vmQmpHandshake(qc: &mut vmQmpConn) -> !void uses /net:rw, /clock:ro {
+    let gn = vmQmpReadLine(qc, 15000u32)?
+    guard vmBytesContains(g_vm_qmp_line[0..gn], b"\"QMP\"") else { fail ERR_IO }
+    let _ = vmQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 15000u32)?
+}
+
+func vmSnapPaths(name: str, mut snap_out: []mut u8, mut meta_out: []mut u8) -> (usize, usize) uses /env:ro {
+    var sd_b: [512]u8
+    let sd_n = DefaultVmSnapshotDir(sd_b[..])
+    let sdir = str.from_bytes(sd_b[0..sd_n])
+    var sp_s = vmJoin(sdir, name, snap_out)
+    var sp = sp_s.len
+    sp += vmCopyStr(snap_out[sp..snap_out.len], ".snap")
+    var mp_s = vmJoin(sdir, name, meta_out)
+    var mp = mp_s.len
+    mp += vmCopyStr(meta_out[mp..meta_out.len], ".meta")
+    return (sp, mp)
+}
+
+func vmLoadAndVerifySnapshot(
+    name: str,
+    kernel_path: str,
+    initrd_sha: []u8,
+    mut snap_path_out: []mut u8,
+) -> !(usize, u32, i32) uses /fs:ro, /env:ro {
+    guard wire.ValidSnapshotName(name) else { fail ERR_INVAL }
+    var mp_b: [600]u8
+    let (sp_n, mp_n) = vmSnapPaths(name, snap_path_out, mp_b[..])
+    let snap_path = str.from_bytes(snap_path_out[0..sp_n])
+    let meta_path = str.from_bytes(mp_b[0..mp_n])
+    guard vmIsRegularFile(snap_path) && vmIsRegularFile(meta_path) else {
+        fail ERR_NOENT
+    }
+    guard vmValidVirtfsPath(snap_path) else { fail ERR_INVAL }
+
+    let fd = fs.open_ro(meta_path)?
+    defer fs.close(fd)
+    let rn = fs.pread(fd, 0u64, g_vm_meta_buf[..])?
+    guard rn > 0 else { fail ERR_INVAL }
+
+    var ver: u32 = 0u32
+    var mem_mb: u32 = 0u32
+    var net_mode: i32 = -1
+    var ksz: u64 = 0u64
+    var arch_ok = false
+    var sha_ok = false
+    var k_ok = false
+    let host_arch = if os.arm64() { b"arm64" } else { b"amd64" }
+
+    var pos: usize = 0
+    while pos < rn {
+        var end = pos
+        while end < rn && g_vm_meta_buf[end] != 10u8 && g_vm_meta_buf[end] != 13u8 {
+            end += 1
+        }
+        if end > pos {
+            let line = g_vm_meta_buf[pos..end]
+            if vmEnvMatchesPrefix(line, b"version=") {
+                ver = (vmParseU64(line[8..line.len].as_str()) ?? 0u64) as u32
+            } else if vmEnvMatchesPrefix(line, b"mem_mb=") {
+                mem_mb = (vmParseU64(line[7..line.len].as_str()) ?? 0u64) as u32
+            } else if vmEnvMatchesPrefix(line, b"net_mode=") {
+                net_mode = (vmParseU64(line[9..line.len].as_str()) ?? 99u64) as i32
+            } else if vmEnvMatchesPrefix(line, b"kernel_size=") {
+                ksz = vmParseU64(line[12..line.len].as_str()) ?? 0u64
+            } else if vmEnvMatchesPrefix(line, b"arch=") {
+                arch_ok = vmBytesEq(line[5..line.len], host_arch)
+            } else if vmEnvMatchesPrefix(line, b"initrd_sha256=") {
+                sha_ok = initrd_sha.len == 0 || vmBytesEq(line[14..line.len], initrd_sha)
+            } else if vmEnvMatchesPrefix(line, b"kernel=") {
+                k_ok = vmBytesEq(line[7..line.len], kernel_path.bytes())
+            }
+        }
+        pos = end + 1
+    }
+    let cur_ksz = vmFileSize(kernel_path)
+    guard ver == 1u32 && mem_mb >= 128u32 && mem_mb <= 2048u32 && net_mode == 0 && arch_ok && sha_ok && k_ok && cur_ksz > 0u64 && ksz == cur_ksz else {
+        fail ERR_INVAL
+    }
+    return (sp_n, mem_mb, net_mode)
+}
+
+func VmRemoveSnapshot(name: str) -> !void uses /fs:rw, /env:ro {
+    guard wire.ValidSnapshotName(name) else { fail ERR_INVAL }
+    var sp_b: [600]u8
+    var mp_b: [600]u8
+    let (sp_n, mp_n) = vmSnapPaths(name, sp_b[..], mp_b[..])
+    let sp = str.from_bytes(sp_b[0..sp_n])
+    let mp = str.from_bytes(mp_b[0..mp_n])
+    let existed = fs.exists(sp) || fs.exists(mp)
+    guard existed else { fail ERR_NOENT }
+    fs.unlink(sp)
+    fs.unlink(mp)
+}
+
+func VmListSnapshots(mut out: []mut VmSnapshotInfo) -> !usize uses /fs:ro, /env:ro {
+    var sd_b: [512]u8
+    let sd_n = DefaultVmSnapshotDir(sd_b[..])
+    let sdir = str.from_bytes(sd_b[0..sd_n])
+    if !fs.exists(sdir) { return 0 }
+    var list_b: [16384]u8
+    let lr = fs.list(sdir, list_b[..])?
+    var it: sfs.DirIter
+    sfs.DirStart(&mut it, list_b[0..lr])
+    var count: usize = 0
+    while count < out.len {
+        let nxt = sfs.DirNext(&mut it)
+        guard nxt != none else { break }
+        let entry = nxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+        let nm = entry.name.as_str()
+        if !str.ends_with(nm, ".meta") || nm.len <= 5 { continue }
+        let base = str.slice(nm, 0, nm.len - 5)
+        if !wire.ValidSnapshotName(base) { continue }
+        var sp_b: [600]u8
+        var mp_b: [600]u8
+        let (sp_n, mp_n) = vmSnapPaths(base, sp_b[..], mp_b[..])
+        let sp = str.from_bytes(sp_b[0..sp_n])
+        let mp = str.from_bytes(mp_b[0..mp_n])
+        if !vmIsRegularFile(sp) || !vmIsRegularFile(mp) { continue }
+
+        let fd = fs.open_ro(mp)
+        if fd.err != 0 || fd.val < 0 { continue }
+        let rn = fs.pread(fd.val, 0u64, g_vm_meta_buf[..]) ?? 0usize
+        fs.close(fd.val)
+        if rn == 0 { continue }
+
+        var info = VmSnapshotInfo.{  }
+        info.name_len = vmCopyStr(info.name[..], base)
+        info.size_bytes = vmFileSize(sp)
+        var pos: usize = 0
+        while pos < rn {
+            var end = pos
+            while end < rn && g_vm_meta_buf[end] != 10u8 && g_vm_meta_buf[end] != 13u8 { end += 1 }
+            if end > pos {
+                let line = g_vm_meta_buf[pos..end]
+                if vmEnvMatchesPrefix(line, b"mem_mb=") {
+                    info.mem_mb = (vmParseU64(line[7..line.len].as_str()) ?? 0u64) as u32
+                } else if vmEnvMatchesPrefix(line, b"net_mode=") {
+                    info.net_mode = (vmParseU64(line[9..line.len].as_str()) ?? 0u64) as i32
+                } else if vmEnvMatchesPrefix(line, b"arch=") {
+                    info.arch_len = vmCopy(info.arch[..], line[5..line.len])
+                }
+            }
+            pos = end + 1
+        }
+        out[count] = info
+        count += 1
+    }
+    return count
 }
 
 func vmHashFileInto(st: &mut crypto.Sha256State, path: str) -> !void uses /fs:ro {
@@ -722,7 +1053,8 @@ func vmMakeUnixAddr(sock_path: str, mut dst: []mut u8) -> str {
 
 func vmDialQemuSock(uaddr: str, sock_path: str, qpid: i32, max_tries: usize) -> !i32 uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
     var tries: usize = 0
-    while tries < max_tries {
+    let limit = max_tries * 5
+    while tries < limit {
         if fs.exists(sock_path) {
             let dr = net.dial_timeout(uaddr, 500u32)
             if dr.err == 0 && dr.val >= 0 {
@@ -734,7 +1066,7 @@ func vmDialQemuSock(uaddr: str, sock_path: str, qpid: i32, max_tries: usize) -> 
         if wr.err == 0 && wr.val {
             fail ERR_IO
         }
-        clock.sleep_ms(10)
+        clock.sleep_ms(2)
         tries += 1
     }
     fail ERR_ETIMEDOUT
@@ -844,13 +1176,29 @@ func ExecKVMCell(
     let abs_fact = vmValidateHostCapSock(spec.factotum_sock, g_vm_fact_abs[..])?
     let abs_egr = vmValidateHostCapSock(spec.egress_sock, g_vm_egr_abs[..])?
 
+    var use_snap = spec.snapshot_name.len > 0
+    var snap_path_b: [600]u8
+    var snap_path = ""
+    var mem_mb = vmEffectiveMemMb(spec)
+    if use_snap {
+        var sha_b: [64]u8
+        let sha_n = vmReadInitrdStamp(initrd_path, sha_b[..])
+        let (sp_n, snap_mem, snap_net) = vmLoadAndVerifySnapshot(spec.snapshot_name, kernel_path, sha_b[0..sha_n], snap_path_b[..])?
+        guard snap_net == spec.net_mode else { fail ERR_INVAL }
+        if spec.limits.memory_bytes > 0 {
+            guard mem_mb == (snap_mem as u64) else { fail ERR_INVAL }
+        } else {
+            mem_mb = snap_mem as u64
+        }
+        snap_path = str.from_bytes(snap_path_b[0..sp_n])
+    }
+
     let t0 = clock.mono_ns()
     var nb: [24]u8
     var pid_b: [24]u8
     let nn = vmPutU64Dec(nb[..], t0)
     let pn = vmPutU64Dec(pid_b[..], os.pid() as u64)
 
-    let mem_mb = vmEffectiveMemMb(spec)
     let mem_n = vmPutU64Dec(g_vm_mem_arg[..], mem_mb)
     let mem_arg = str.from_bytes(g_vm_mem_arg[0..mem_n])
 
@@ -863,9 +1211,16 @@ func ExecKVMCell(
     fs.mkdir_all(run_dir)?
     let _ = fs.chmod(run_dir, 0o700)
 
+    let empty_dir = vmJoin(run_dir, "empty", g_vm_empty_dir[..])
+    if use_snap {
+        fs.mkdir_all(empty_dir)?
+        let _ = fs.chmod(empty_dir, 0o500)
+    }
+
     let sock_path = vmJoin(run_dir, "rpc.sock", g_vm_sock_path[..])
     let cap_path = vmJoin(run_dir, "cap.sock", g_vm_cap_path[..])
     let egr_path = vmJoin(run_dir, "egress.sock", g_vm_egr_path[..])
+    let qmp_path = vmJoin(run_dir, "qmp.sock", g_vm_qmp_path[..])
     let con_path = vmJoin(run_dir, "con.log", g_vm_con_path[..])
 
     var chp = vmCopyStr(g_vm_chardev[..], "socket,id=cellrpc0,path=")
@@ -881,13 +1236,14 @@ func ExecKVMCell(
     vpp += vmCopyStr(g_vm_vport[vpp..g_vm_vport.len], VIRTIO_SERIAL_PORT_NAME)
     let vport_arg = str.from_bytes(g_vm_vport[0..vpp])
 
+    let is_arm = os.arm64()
     var qargs: [64]str
     var ac: usize = 0
     qargs[ac] = "-enable-kvm"; ac += 1
     qargs[ac] = "-cpu"; ac += 1
     qargs[ac] = "host"; ac += 1
     qargs[ac] = "-M"; ac += 1
-    qargs[ac] = "q35"; ac += 1
+    qargs[ac] = VmQemuMachineForArch(is_arm); ac += 1
     qargs[ac] = "-m"; ac += 1
     qargs[ac] = mem_arg; ac += 1
     qargs[ac] = "-smp"; ac += 1
@@ -897,12 +1253,19 @@ func ExecKVMCell(
     qargs[ac] = "-monitor"; ac += 1
     qargs[ac] = "none"; ac += 1
     qargs[ac] = "-no-reboot"; ac += 1
+    if use_snap {
+        var qp = vmCopyStr(g_vm_qmpdev[..], "unix:")
+        qp += vmCopyStr(g_vm_qmpdev[qp..g_vm_qmpdev.len], qmp_path)
+        qp += vmCopyStr(g_vm_qmpdev[qp..g_vm_qmpdev.len], ",server=on,wait=off")
+        qargs[ac] = "-qmp"; ac += 1
+        qargs[ac] = str.from_bytes(g_vm_qmpdev[0..qp]); ac += 1
+    }
     qargs[ac] = "-kernel"; ac += 1
     qargs[ac] = kernel_path; ac += 1
     qargs[ac] = "-initrd"; ac += 1
     qargs[ac] = initrd_path; ac += 1
     qargs[ac] = "-append"; ac += 1
-    qargs[ac] = "console=ttyS0 quiet loglevel=0 devtmpfs.mount=1 rdinit=/init panic=-1"; ac += 1
+    qargs[ac] = VmKernelAppendForArch(is_arm); ac += 1
     qargs[ac] = "-chardev"; ac += 1
     qargs[ac] = condev_arg; ac += 1
     qargs[ac] = "-serial"; ac += 1
@@ -914,7 +1277,7 @@ func ExecKVMCell(
     qargs[ac] = "-device"; ac += 1
     qargs[ac] = vport_arg; ac += 1
 
-    if abs_fact.len > 0 {
+    if use_snap || abs_fact.len > 0 {
         var fp = vmCopyStr(g_vm_capdev[..], "socket,id=capfact0,path=")
         fp += vmCopyStr(g_vm_capdev[fp..g_vm_capdev.len], cap_path)
         fp += vmCopyStr(g_vm_capdev[fp..g_vm_capdev.len], ",server=on,wait=off")
@@ -925,7 +1288,7 @@ func ExecKVMCell(
         qargs[ac] = "-device"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_cap_vport[0..fvp]); ac += 1
     }
-    if abs_egr.len > 0 {
+    if use_snap || abs_egr.len > 0 {
         var ep = vmCopyStr(g_vm_egrdev[..], "socket,id=capegress0,path=")
         ep += vmCopyStr(g_vm_egrdev[ep..g_vm_egrdev.len], egr_path)
         ep += vmCopyStr(g_vm_egrdev[ep..g_vm_egrdev.len], ",server=on,wait=off")
@@ -936,23 +1299,26 @@ func ExecKVMCell(
         qargs[ac] = "-device"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_egr_vport[0..evp]); ac += 1
     }
-    if abs_ws.len > 0 {
+    let eff_ws = if abs_ws.len > 0 { abs_ws } else if use_snap { empty_dir } else { "" }
+    let eff_tc = if abs_tc.len > 0 { abs_tc } else if use_snap { empty_dir } else { "" }
+    let eff_mod = if abs_mod.len > 0 { abs_mod } else if use_snap { empty_dir } else { "" }
+    if eff_ws.len > 0 {
         var wp = vmCopyStr(g_vm_vfs_ws[..], "local,path=")
-        wp += vmCopyStr(g_vm_vfs_ws[wp..g_vm_vfs_ws.len], abs_ws)
+        wp += vmCopyStr(g_vm_vfs_ws[wp..g_vm_vfs_ws.len], eff_ws)
         wp += vmCopyStr(g_vm_vfs_ws[wp..g_vm_vfs_ws.len], ",mount_tag=workspace,security_model=none,id=ws0")
         qargs[ac] = "-virtfs"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_vfs_ws[0..wp]); ac += 1
     }
-    if abs_tc.len > 0 {
+    if eff_tc.len > 0 {
         var tp = vmCopyStr(g_vm_vfs_tc[..], "local,path=")
-        tp += vmCopyStr(g_vm_vfs_tc[tp..g_vm_vfs_tc.len], abs_tc)
+        tp += vmCopyStr(g_vm_vfs_tc[tp..g_vm_vfs_tc.len], eff_tc)
         tp += vmCopyStr(g_vm_vfs_tc[tp..g_vm_vfs_tc.len], ",mount_tag=toolchain,security_model=none,readonly=on,id=tc0")
         qargs[ac] = "-virtfs"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_vfs_tc[0..tp]); ac += 1
     }
-    if abs_mod.len > 0 {
+    if eff_mod.len > 0 {
         var mp = vmCopyStr(g_vm_vfs_mod[..], "local,path=")
-        mp += vmCopyStr(g_vm_vfs_mod[mp..g_vm_vfs_mod.len], abs_mod)
+        mp += vmCopyStr(g_vm_vfs_mod[mp..g_vm_vfs_mod.len], eff_mod)
         mp += vmCopyStr(g_vm_vfs_mod[mp..g_vm_vfs_mod.len], ",mount_tag=kudamod,security_model=none,readonly=on,id=km0")
         qargs[ac] = "-virtfs"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_vfs_mod[0..mp]); ac += 1
@@ -961,10 +1327,17 @@ func ExecKVMCell(
         qargs[ac] = "-nic"; ac += 1
         qargs[ac] = "none"; ac += 1
     }
+    if use_snap {
+        var ip = vmCopyStr(g_vm_incoming[..], "file:")
+        ip += vmCopyStr(g_vm_incoming[ip..g_vm_incoming.len], snap_path)
+        qargs[ac] = "-incoming"; ac += 1
+        qargs[ac] = str.from_bytes(g_vm_incoming[0..ip]); ac += 1
+    }
 
     var empty_env: [0]str
     let qpr = proc.start(qemu_bin, qargs[0..ac], empty_env[..], "/tmp", "/dev/null", con_path, con_path)
     if qpr.err != 0 || qpr.val <= 0 {
+        if use_snap { let _ = fs.chmod(empty_dir, 0o700) }
         let _ = workspace.RemoveTree(run_dir)
         fail ERR_IO
     }
@@ -972,12 +1345,42 @@ func ExecKVMCell(
     defer {
         let _ = proc.kill(qpid, 9)
         var ec: i32 = 0
-        for _ in 0..50 {
+        for _ in 0..250 {
             let wr = proc.wait_nb(qpid, &mut ec)
             if wr.err != 0 || wr.val { break }
-            clock.sleep_ms(5)
+            clock.sleep_ms(1)
         }
+        if use_snap { let _ = fs.chmod(empty_dir, 0o700) }
         let _ = workspace.RemoveTree(run_dir)
+    }
+
+    var qmp_fd: i32 = -1i32
+    var qmp_conn = vmQmpConn.{ fd: -1i32, rx_pos: 0, rx_len: 0 }
+    defer {
+        if qmp_fd >= 0 { net.close(qmp_fd) }
+    }
+    if use_snap {
+        let qmp_uaddr = vmMakeUnixAddr(qmp_path, g_vm_qmp_uaddr[..])
+        qmp_fd = vmDialQemuSock(qmp_uaddr, qmp_path, qpid, 500)?
+        qmp_conn.fd = qmp_fd
+        vmQmpHandshake(&mut qmp_conn)?
+        let ts0 = clock.mono_ns()
+        while true {
+            let qst = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"query-status\"}", 15000u32)?
+            if !vmBytesContains(g_vm_qmp_line[0..qst], b"\"inmigrate\"") {
+                break
+            }
+            var ec2: i32 = 0
+            let wr2 = proc.wait_nb(qpid, &mut ec2)
+            if wr2.err != 0 || wr2.val {
+                fail ERR_IO
+            }
+            let now_s = clock.mono_ns()
+            if now_s > ts0 && (now_s - ts0) >= 15000000000u64 {
+                fail ERR_ETIMEDOUT
+            }
+            clock.sleep_ms(2)
+        }
     }
 
     let uaddr = vmMakeUnixAddr(sock_path, g_vm_uaddr[..])
@@ -1011,19 +1414,29 @@ func ExecKVMCell(
         if egr_qfd >= 0 { net.close(egr_qfd) }
     }
 
-    // 1. Wait for CRPC_HELLO_READY pushed by cells-guest-init PID 1.
-    vmSockReadExact(sfd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)?
-    let hello = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
-    if hello.frame_type != wire.CRPC_HELLO_READY {
-        fail ERR_IO
+    // 1. On snapshot restore, resume VM via QMP cont (guest is already at ready loop);
+    //    on cold boot, wait for CRPC_HELLO_READY pushed by cells-guest-init PID 1.
+    if use_snap {
+        let _ = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"cont\"}", 5000u32)?
+        net.close(qmp_fd)
+        qmp_fd = -1i32
+    } else {
+        vmSockReadExact(sfd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)?
+        let hello = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+        if hello.frame_type != wire.CRPC_HELLO_READY {
+            fail ERR_IO
+        }
     }
 
-    // 2. Send CRPC_EXEC_REQ with exact capability & network flags.
+    // 2. Send CRPC_EXEC_REQ with exact capability, lazy-9p mount & network flags.
     let req_len = vmEncodeExecReq(spec, g_vm_req_buf[..])
     var req_flags: u16 = 0u16
     if abs_fact.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_FACTOTUM }
     if abs_egr.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_EGRESS }
     if spec.net_mode != NET_NONE { req_flags = req_flags | wire.CRPC_FLAG_NET_HOST }
+    if abs_ws.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_WS }
+    if abs_tc.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_TC }
+    if abs_mod.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_KM }
     let rhdr = wire.CrpcFrameHdr.{
         magic: wire.CRPC_MAGIC,
         version: wire.CRPC_VERSION,
@@ -1255,6 +1668,23 @@ func VmPoolEvict(sock_path: str, ws_dir: str) -> !void uses /net:rw, /clock:ro {
     guard rhdr.frame_type == wire.CRPC_POOL_EVICT else { fail ERR_IO }
 }
 
+func VmPoolSnapshot(sock_path: str, name: str, mem_mb: u32) -> !wire.CrpcPoolSnapResp uses /net:rw, /clock:ro {
+    let rlen = wire.EncodePoolSnapReq(mem_mb, name, g_vm_snap_req_buf[..])?
+    let fd = vmPoolSendControl(sock_path, wire.CRPC_POOL_SNAPSHOT, g_vm_snap_req_buf[0..rlen], 5000u32)?
+    defer net.close(fd)
+    vmSockReadExact(fd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 25000u32)?
+    let rhdr = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    guard rhdr.frame_type == wire.CRPC_POOL_SNAPSHOT && (rhdr.payload_len as usize) == wire.CRPC_POOL_SNAP_RESP_SIZE else {
+        fail ERR_IO
+    }
+    vmSockReadExact(fd, g_vm_snap_resp_buf[0..wire.CRPC_POOL_SNAP_RESP_SIZE], 5000u32)?
+    let resp = wire.DecodePoolSnapResp(g_vm_snap_resp_buf[0..wire.CRPC_POOL_SNAP_RESP_SIZE])?
+    if resp.err_code != 0 {
+        fail resp.err_code
+    }
+    return resp
+}
+
 func VmPoolShutdown(sock_path: str) -> !void uses /fs:rw, /net:rw, /clock:ro {
     var empty: [0]u8
     let fd = vmPoolSendControl(sock_path, wire.CRPC_POOL_SHUTDOWN, empty[..], 2000u32)?
@@ -1302,6 +1732,11 @@ func VmPoolEnsureStarted(
     var initrd_b: [640]u8
     let initrd_n = EnsureGuestInitramfs(init_bin, bb_bin, initrd_b[..])?
     let initrd_path = str.from_bytes(initrd_b[0..initrd_n])
+    var sha_b: [64]u8
+    let sha_n = vmReadInitrdStamp(initrd_path, sha_b[..])
+    var snap_dir_b: [512]u8
+    let snap_dir_n = DefaultVmSnapshotDir(snap_dir_b[..])
+    let snap_dir = str.from_bytes(snap_dir_b[0..snap_dir_n])
 
     var sdir_b: [512]u8
     let sdir = vmDirname(sock_path, sdir_b[..])
@@ -1325,7 +1760,7 @@ func VmPoolEnsureStarted(
     let mem_s = str.from_bytes(mem_b[0..vmPutU64Dec(mem_b[..], mem_mb as u64)])
     let idle_s = str.from_bytes(idle_b[0..vmPutU64Dec(idle_b[..], idle_ms)])
 
-    var args: [24]str
+    var args: [28]str
     var ac: usize = 0
     args[ac] = "--sock"; ac += 1
     args[ac] = sock_path; ac += 1
@@ -1335,6 +1770,14 @@ func VmPoolEnsureStarted(
     args[ac] = qemu_bin; ac += 1
     args[ac] = "--initrd"; ac += 1
     args[ac] = initrd_path; ac += 1
+    if snap_dir.len > 0 {
+        args[ac] = "--snap-dir"; ac += 1
+        args[ac] = snap_dir; ac += 1
+    }
+    if sha_n == 64 {
+        args[ac] = "--initrd-sha256"; ac += 1
+        args[ac] = str.from_bytes(sha_b[0..sha_n]); ac += 1
+    }
     if slots > 0u32 {
         args[ac] = "--slots"; ac += 1
         args[ac] = slots_s; ac += 1
@@ -1353,11 +1796,12 @@ func VmPoolEnsureStarted(
         args[ac] = "--kuda"; ac += 1
     }
 
-    var env_arr: [4]str
+    var env_arr: [5]str
     var ec: usize = 0
     var home_e: [512]u8
     var xdg_e: [512]u8
     var kbin_e: [512]u8
+    var sdir_e: [512]u8
     let home = os.env("HOME") ?? ""
     if home.len > 0 {
         var hp = vmCopyStr(home_e[..], "HOME=")
@@ -1375,6 +1819,12 @@ func VmPoolEnsureStarted(
         var kp = vmCopyStr(kbin_e[..], "KUDA_BIN=")
         kp += vmCopyStr(kbin_e[kp..kbin_e.len], kbin)
         env_arr[ec] = str.from_bytes(kbin_e[0..kp]); ec += 1
+    }
+    let snap_env = os.env("CELLS_VM_SNAPSHOT_DIR") ?? ""
+    if snap_env.len > 0 {
+        var sp = vmCopyStr(sdir_e[..], "CELLS_VM_SNAPSHOT_DIR=")
+        sp += vmCopyStr(sdir_e[sp..sdir_e.len], snap_env)
+        env_arr[ec] = str.from_bytes(sdir_e[0..sp]); ec += 1
     }
 
     let sp = proc.start(vmz_bin, args[0..ac], env_arr[0..ec], "/tmp", "/dev/null", log_path, log_path)
@@ -1437,7 +1887,11 @@ func ExecKVMWarm(
     var timeout_ms = spec.limits.timeout_ms
     if timeout_ms <= 0 { timeout_ms = DEFAULT_TIMEOUT_MS }
     g_vm_pool_req.timeout_ms = timeout_ms
-    g_vm_pool_req.mem_mb = vmEffectiveMemMb(spec) as u32
+    if spec.snapshot_name.len > 0 && spec.limits.memory_bytes <= 0 {
+        g_vm_pool_req.mem_mb = 0u32
+    } else {
+        g_vm_pool_req.mem_mb = vmEffectiveMemMb(spec) as u32
+    }
     g_vm_pool_req.net_mode = spec.net_mode
     var pflags: u32 = 0u32
     if abs_fact.len > 0 { pflags = pflags | wire.POOL_FLAG_CAP_FACTOTUM }
@@ -1464,6 +1918,11 @@ func ExecKVMWarm(
     if abs_egr.len > 0 {
         g_vm_pool_req.egress_sock_off = wire.PoolReqIntern(&mut g_vm_pool_req, abs_egr)
         guard g_vm_pool_req.egress_sock_off != 0u16 else { fail ERR_EOVERFLOW }
+    }
+    if spec.snapshot_name.len > 0 {
+        guard wire.ValidSnapshotName(spec.snapshot_name) else { fail ERR_INVAL }
+        g_vm_pool_req.snapshot_off = wire.PoolReqIntern(&mut g_vm_pool_req, spec.snapshot_name)
+        guard g_vm_pool_req.snapshot_off != 0u16 else { fail ERR_EOVERFLOW }
     }
 
     let bin_eff = if abs_tc.len > 0 && spec.bin == "kuda" { "/toolchain/kuda" } else { spec.bin }
@@ -1497,7 +1956,8 @@ func ExecKVMWarm(
     // Fast path: dial warm pool directly (saving a status round-trip); auto-start only on miss.
     var fdr = vmPoolSendControl(sock_path, wire.CRPC_POOL_EXEC, g_vm_pool_buf[0..plen], 5000u32)
     if fdr.err != 0 {
-        let _ = VmPoolEnsureStarted(sock_path, 2u32, 1u32, abs_tc.len > 0, 0u32, 0u64)?
+        let init_prewarm = if spec.snapshot_name.len > 0 { 0u32 } else { 1u32 }
+        let _ = VmPoolEnsureStarted(sock_path, 2u32, init_prewarm, abs_tc.len > 0, 0u32, 0u64)?
         fdr = vmPoolSendControl(sock_path, wire.CRPC_POOL_EXEC, g_vm_pool_buf[0..plen], 5000u32)
     }
     let fd = fdr?

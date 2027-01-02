@@ -73,21 +73,29 @@ const (
     CRPC_POOL_EVICT: u8 = 8
     CRPC_POOL_SHUTDOWN: u8 = 9
     CRPC_DRAIN_CAPS: u8 = 10
+    CRPC_POOL_SNAPSHOT: u8 = 11
 
     // CELLRPC1 per-exec header flags (CrpcFrameHdr.flags).
     CRPC_FLAG_CAP_FACTOTUM: u16 = 1u16
     CRPC_FLAG_CAP_EGRESS: u16 = 2u16
     CRPC_FLAG_RESET_STATE: u16 = 4u16
     CRPC_FLAG_NET_HOST: u16 = 8u16
+    CRPC_FLAG_MOUNT_WS: u16 = 16u16
+    CRPC_FLAG_MOUNT_TC: u16 = 32u16
+    CRPC_FLAG_MOUNT_KM: u16 = 64u16
 
     // CRPC_EXEC_EXIT header flags (CrpcFrameHdr.flags).
     CRPC_EXIT_FLAG_DIRTY: u16 = 1u16
 
-    // Warm VM pool exec request layout (fixed zero-alloc wire payload).
-    CRPC_POOL_REQ_HDR_LEN: usize = 164
+    // Warm VM pool exec & snapshot request layouts (fixed zero-alloc wire payloads).
+    CRPC_POOL_REQ_HDR_LEN: usize = 166
     CRPC_POOL_STRTAB_CAP: usize = 3584
-    CRPC_POOL_REQ_MAX: usize = 3748
+    CRPC_POOL_REQ_MAX: usize = 3750
     CRPC_POOL_STATUS_SIZE: usize = 48
+    CRPC_POOL_SNAP_REQ_HDR: usize = 8
+    CRPC_POOL_SNAP_NAME_MAX: usize = 64
+    CRPC_POOL_SNAP_REQ_MAX: usize = 72
+    CRPC_POOL_SNAP_RESP_SIZE: usize = 16
 
     // CrpcPoolExecReq.flags bits.
     POOL_FLAG_CAP_FACTOTUM: u32 = 1u32
@@ -187,10 +195,18 @@ struct CrpcPoolExecReq {
     mod_dir_off: u16,
     factotum_sock_off: u16,
     egress_sock_off: u16,
+    snapshot_off: u16,
     strtab_len: u16,
     argv_off: [32]u16,
     envp_off: [32]u16,
     strtab: [3584]u8,
+}
+
+// Fixed 16-byte LE warm VM pool snapshot response (CRPC_POOL_SNAPSHOT reply).
+struct CrpcPoolSnapResp {
+    err_code: i32,
+    mem_mb: u32,
+    size_bytes: u64,
 }
 
 // Fixed 48-byte LE warm VM pool status snapshot (CRPC_POOL_STATUS reply).
@@ -578,7 +594,7 @@ func DecodeCrpcHdr(data: []u8) -> !CrpcFrameHdr {
         fail ERR_INVAL
     }
     let frame_type = data[5]
-    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_DRAIN_CAPS else {
+    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_POOL_SNAPSHOT else {
         fail ERR_INVAL
     }
     return CrpcFrameHdr.{
@@ -627,6 +643,7 @@ func PoolReqInit(req: &mut CrpcPoolExecReq) {
     req.mod_dir_off = 0u16
     req.factotum_sock_off = 0u16
     req.egress_sock_off = 0u16
+    req.snapshot_off = 0u16
     req.strtab_len = 1u16
     for i in 0..CRPC_MAX_ARGS {
         req.argv_off[i] = 0u16
@@ -701,12 +718,13 @@ func EncodePoolReq(req: &CrpcPoolExecReq, mut out: []mut u8) -> !usize {
     putU16(out, 28, req.mod_dir_off)
     putU16(out, 30, req.factotum_sock_off)
     putU16(out, 32, req.egress_sock_off)
-    putU16(out, 34, req.strtab_len)
+    putU16(out, 34, req.snapshot_off)
+    putU16(out, 36, req.strtab_len)
     for i in 0..CRPC_MAX_ARGS {
-        putU16(out, 36 + i * 2, req.argv_off[i])
+        putU16(out, 38 + i * 2, req.argv_off[i])
     }
     for i in 0..CRPC_MAX_ENVS {
-        putU16(out, 100 + i * 2, req.envp_off[i])
+        putU16(out, 102 + i * 2, req.envp_off[i])
     }
     for i in 0..slen {
         out[CRPC_POOL_REQ_HDR_LEN + i] = req.strtab[i]
@@ -725,7 +743,8 @@ func DecodePoolReq(data: []u8, req: &mut CrpcPoolExecReq) -> !void {
     let mod_off = getU16(data, 28)
     let fact_off = getU16(data, 30)
     let egr_off = getU16(data, 32)
-    let strtab_len = getU16(data, 34)
+    let snap_off = getU16(data, 34)
+    let strtab_len = getU16(data, 36)
     let slen = strtab_len as usize
     guard (argc as usize) <= CRPC_MAX_ARGS && (envc as usize) <= CRPC_MAX_ENVS else {
         fail ERR_INVAL
@@ -739,7 +758,7 @@ func DecodePoolReq(data: []u8, req: &mut CrpcPoolExecReq) -> !void {
     guard data[CRPC_POOL_REQ_HDR_LEN] == 0u8 && data[CRPC_POOL_REQ_HDR_LEN + slen - 1] == 0u8 else {
         fail ERR_INVAL
     }
-    guard validStrOff(ws_off, slen) && validStrOff(tc_off, slen) && validStrOff(mod_off, slen) && validStrOff(fact_off, slen) && validStrOff(egr_off, slen) else {
+    guard validStrOff(ws_off, slen) && validStrOff(tc_off, slen) && validStrOff(mod_off, slen) && validStrOff(fact_off, slen) && validStrOff(egr_off, slen) && validStrOff(snap_off, slen) else {
         fail ERR_INVAL
     }
     req.timeout_ms = getU64(data, 0) as i64
@@ -753,16 +772,17 @@ func DecodePoolReq(data: []u8, req: &mut CrpcPoolExecReq) -> !void {
     req.mod_dir_off = mod_off
     req.factotum_sock_off = fact_off
     req.egress_sock_off = egr_off
+    req.snapshot_off = snap_off
     req.strtab_len = strtab_len
     for i in 0..CRPC_MAX_ARGS {
-        let off = getU16(data, 36 + i * 2)
+        let off = getU16(data, 38 + i * 2)
         if i < (argc as usize) {
             guard validStrOff(off, slen) else { fail ERR_INVAL }
         }
         req.argv_off[i] = off
     }
     for i in 0..CRPC_MAX_ENVS {
-        let off = getU16(data, 100 + i * 2)
+        let off = getU16(data, 102 + i * 2)
         if i < (envc as usize) {
             guard validStrOff(off, slen) else { fail ERR_INVAL }
         }
@@ -803,6 +823,93 @@ func DecodePoolStatus(data: []u8) -> !CrpcPoolStatus {
         warm_hits: getU64(data, 24),
         cold_boots: getU64(data, 32),
         evictions: getU64(data, 40),
+    }
+}
+
+// ValidSnapshotName strictly validates a VM snapshot name to prevent path
+// traversal, hidden files, shell/QMP injection, or comma/quote issues.
+func ValidSnapshotName(name: str) -> bool {
+    let nb = name.bytes()
+    if nb.len == 0 || nb.len > CRPC_POOL_SNAP_NAME_MAX {
+        return false
+    }
+    let b0 = nb[0]
+    let first_ok = (b0 >= 97u8 && b0 <= 122u8) ||
+        (b0 >= 65u8 && b0 <= 90u8) ||
+        (b0 >= 48u8 && b0 <= 57u8)
+    if !first_ok {
+        return false
+    }
+    for i in 1..nb.len {
+        let b = nb[i]
+        let ok = (b >= 97u8 && b <= 122u8) ||
+            (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+func EncodePoolSnapReq(mem_mb: u32, name: str, mut out: []mut u8) -> !usize {
+    guard ValidSnapshotName(name) else {
+        fail ERR_INVAL
+    }
+    let nb = name.bytes()
+    let total = CRPC_POOL_SNAP_REQ_HDR + nb.len
+    guard out.len >= total else {
+        fail ERR_NOSPC
+    }
+    putU32(out, 0, mem_mb)
+    putU16(out, 4, nb.len as u16)
+    putU16(out, 6, 0u16)
+    for i in 0..nb.len {
+        out[CRPC_POOL_SNAP_REQ_HDR + i] = nb[i]
+    }
+    return total
+}
+
+func DecodePoolSnapReq(data: []u8, mem_mb: &mut u32, mut name_out: []mut u8) -> !usize {
+    guard data.len >= CRPC_POOL_SNAP_REQ_HDR && data.len <= CRPC_POOL_SNAP_REQ_MAX else {
+        fail ERR_INVAL
+    }
+    let m = getU32(data, 0)
+    let nlen = getU16(data, 4) as usize
+    guard nlen >= 1 && nlen <= CRPC_POOL_SNAP_NAME_MAX && CRPC_POOL_SNAP_REQ_HDR + nlen == data.len else {
+        fail ERR_INVAL
+    }
+    guard name_out.len >= nlen else {
+        fail ERR_NOSPC
+    }
+    for i in 0..nlen {
+        name_out[i] = data[CRPC_POOL_SNAP_REQ_HDR + i]
+    }
+    guard ValidSnapshotName(name_out[0..nlen].as_str()) else {
+        fail ERR_INVAL
+    }
+    *mem_mb = m
+    return nlen
+}
+
+func EncodePoolSnapResp(resp: &CrpcPoolSnapResp, mut out: []mut u8) -> !void {
+    guard out.len >= CRPC_POOL_SNAP_RESP_SIZE else {
+        fail ERR_NOSPC
+    }
+    putU32(out, 0, resp.err_code as u32)
+    putU32(out, 4, resp.mem_mb)
+    putU64(out, 8, resp.size_bytes)
+}
+
+func DecodePoolSnapResp(data: []u8) -> !CrpcPoolSnapResp {
+    guard data.len >= CRPC_POOL_SNAP_RESP_SIZE else {
+        fail ERR_MSGSIZE
+    }
+    return CrpcPoolSnapResp.{
+        err_code: getU32(data, 0) as i32,
+        mem_mb: getU32(data, 4),
+        size_bytes: getU64(data, 8),
     }
 }
 
