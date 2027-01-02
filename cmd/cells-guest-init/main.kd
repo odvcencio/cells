@@ -66,6 +66,7 @@ var g_io_in_fd: i32 = 0i32
 var g_io_out_fd: i32 = 1i32
 var g_is_pid1: bool = false
 var g_ws_mounted: bool = false
+var g_tc_mounted: bool = false
 var g_kuda_cache_mounted: bool = false
 var g_poll_fds: [1]i32
 var g_poll_ev: [1]u16
@@ -354,6 +355,44 @@ func prepareTmpKudaDirs() uses /fs:rw {
     }
 }
 
+// ensureGuestMounts lazily mounts host 9p exports only when requested by the
+// host CRPC_EXEC_REQ flags. Keeping virgin microVMs free of active 9p mounts
+// eliminates QEMU VirtFS migration blockers so any virgin VM can be cleanly
+// memory-snapshotted and restored onto any target workspace/toolchain path.
+func ensureGuestMounts(req_flags: u16) -> bool uses /fs:rw, /proc:exec {
+    if !g_is_pid1 {
+        return true
+    }
+    var m_out: [256]u8
+    var m_len: usize = 0
+    if (req_flags & wire.CRPC_FLAG_MOUNT_WS) != 0u16 && !g_ws_mounted {
+        let m_ws: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", "workspace", "/workspace"]
+        let r_ws = proc.run("/bin/busybox", m_ws[..], b"", m_out[..], &mut m_len, 2000)
+        if r_ws.err != 0 || r_ws.val != 0 {
+            return false
+        }
+        g_ws_mounted = true
+    }
+    if (req_flags & wire.CRPC_FLAG_MOUNT_TC) != 0u16 && !g_tc_mounted {
+        let m_tc: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "toolchain", "/toolchain"]
+        let r_tc = proc.run("/bin/busybox", m_tc[..], b"", m_out[..], &mut m_len, 2000)
+        if r_tc.err != 0 || r_tc.val != 0 {
+            return false
+        }
+        g_tc_mounted = true
+    }
+    if (req_flags & wire.CRPC_FLAG_MOUNT_KM) != 0u16 && !g_kuda_cache_mounted {
+        let m_km: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "kudamod", "/kuda-cache"]
+        let r_km = proc.run("/bin/busybox", m_km[..], b"", m_out[..], &mut m_len, 2000)
+        if r_km.err != 0 || r_km.val != 0 {
+            return false
+        }
+        g_kuda_cache_mounted = true
+        prepareTmpKudaDirs()
+    }
+    return true
+}
+
 // drainPortNonBlock discards any unread host->guest bytes currently queued in
 // a virtio-serial capability port ring buffer without blocking.
 func drainPortNonBlock(path: str) uses /fs:rw, /net:rw {
@@ -522,6 +561,12 @@ func serveExecReq(seq: u32, req_flags: u16) -> !void uses /fs:rw, /clock:ro, /pr
         return
     }
 
+    // Lazily mount requested 9p exports (workspace/toolchain/kudamod) before confinement.
+    if !ensureGuestMounts(req_flags) {
+        sendExitFrameFlags(seq, wire.CRPC_EXIT_FLAG_DIRTY, 125, 0, 0u64)?
+        return
+    }
+
     // Defense-in-depth: purge any residual bytes on capability ports before spawning child.
     if g_is_pid1 {
         drainPortNonBlock("/dev/vport0p2")
@@ -679,20 +724,6 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             let m_tmp: [7]str = ["mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp"]
             let _ = proc.run("/bin/busybox", m_proc[..], b"", m_out[..], &mut m_len, 2000)
             let r_tmp = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
-
-            // Best-effort virtio-9p mounts for host workspace and Kuda toolchain/module cache.
-            let m_ws: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", "workspace", "/workspace"]
-            let m_tc: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "toolchain", "/toolchain"]
-            let m_km: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,ro", "kudamod", "/kuda-cache"]
-            let r_ws = proc.run("/bin/busybox", m_ws[..], b"", m_out[..], &mut m_len, 2000)
-            let _ = proc.run("/bin/busybox", m_tc[..], b"", m_out[..], &mut m_len, 2000)
-            let r_km = proc.run("/bin/busybox", m_km[..], b"", m_out[..], &mut m_len, 2000)
-            if r_ws.err == 0 && r_ws.val == 0 {
-                g_ws_mounted = true
-            }
-            if r_km.err == 0 && r_km.val == 0 {
-                g_kuda_cache_mounted = true
-            }
             if r_tmp.err == 0 && r_tmp.val == 0 {
                 prepareTmpKudaDirs()
             }

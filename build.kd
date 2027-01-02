@@ -1,5 +1,5 @@
-// build.kd — pure-Kuda build, facts-audit, and test driver for cells v0.9.0.
-// Usage: kuda run build.kd -- [build|test|facts]
+// build.kd — pure-Kuda build, facts-audit, ARM64 cross-build, and test driver for cells v0.10.0.
+// Usage: kuda run build.kd -- [build|test|facts|arm64]
 pkg cells_build
 
 import std.fs as stdfs
@@ -136,6 +136,55 @@ func cmdBuild(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /i
     cmdFacts(kuda_bin)?
 }
 
+func buildTargetPlatform(kuda_bin: str, platform: str, src: str, out_bin: str, with_facts: bool) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    println("build [{platform}] {out_bin} <- {src}")
+    var rc: i32 = 0
+    if with_facts {
+        let args: [6]str = ["build", platform, "--facts", "-o", out_bin, src]
+        rc = runKuda(kuda_bin, args[..])?
+    } else {
+        let args: [5]str = ["build", platform, "-o", out_bin, src]
+        rc = runKuda(kuda_bin, args[..])?
+    }
+    if rc != 0 {
+        eprintln("build [{platform}] FAILED for {out_bin} (exit {rc})")
+        fail ERR_FAIL
+    }
+}
+
+func cmdArm64(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    stdfs.EnsureDir("dist/arm64")?
+    let plat = "--platform=linux/arm64"
+    buildTargetPlatform(kuda_bin, plat, "cmd/cells", "dist/arm64/cells", false)?
+    let srcs: [5]str = [
+        "cmd/cells-shim",
+        "cmd/cells-zygote",
+        "cmd/cells-guest-init",
+        "cmd/cells-cellmount",
+        "cmd/cells-vm-zygote",
+    ]
+    let bins: [5]str = [
+        "dist/arm64/cells-shim",
+        "dist/arm64/cells-zygote",
+        "dist/arm64/cells-guest-init",
+        "dist/arm64/cells-cellmount",
+        "dist/arm64/cells-vm-zygote",
+    ]
+    let facts_files: [5]str = [
+        "dist/arm64/cells-shim.facts.json",
+        "dist/arm64/cells-zygote.facts.json",
+        "dist/arm64/cells-guest-init.facts.json",
+        "dist/arm64/cells-cellmount.facts.json",
+        "dist/arm64/cells-vm-zygote.facts.json",
+    ]
+    for i in 0..5 {
+        buildTargetPlatform(kuda_bin, plat, srcs[i], bins[i], true)?
+        if fs.exists(facts_files[i]) {
+            auditFactsFile(facts_files[i], bins[i])?
+        }
+    }
+}
+
 func cmdTest(kuda_bin: str) -> !void uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let suites: [5]str = [
         "tests/test_format.kd",
@@ -178,10 +227,14 @@ func main() -> !i32 uses /fs:rw, /env:ro, /proc:exec, /io/stdout:wo, /io/stderr:
         cmdFacts(kuda_bin)?
         return 0
     }
+    if mode == "arm64" {
+        cmdArm64(kuda_bin)?
+        return 0
+    }
     if mode == "test" {
         cmdTest(kuda_bin)?
         return 0
     }
-    eprintln("usage: kuda run build.kd -- [build|test|facts]")
+    eprintln("usage: kuda run build.kd -- [build|test|facts|arm64]")
     return ERR_INVAL
 }

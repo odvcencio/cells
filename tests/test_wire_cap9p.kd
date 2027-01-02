@@ -148,25 +148,26 @@ test "wire_cellrpc1_all_frame_types_and_exit" {
     let edec = wire.DecodeCrpcExit(ebuf[..])
     assert(edec.err == 0 && edec.val.exit_code == 7 && edec.val.peak_memory_bytes == 2097152u64)
 
-    // Warm VM pool control frames, CrpcPoolExecReq, and CrpcPoolStatus round-trip.
-    let ptypes: [4]u8 = [
+    // Warm VM pool control frames, CrpcPoolExecReq, CrpcPoolSnapReq/Resp, and CrpcPoolStatus round-trip.
+    let ptypes: [5]u8 = [
         wire.CRPC_POOL_EXEC,
         wire.CRPC_POOL_STATUS,
         wire.CRPC_POOL_EVICT,
         wire.CRPC_POOL_SHUTDOWN,
+        wire.CRPC_POOL_SNAPSHOT,
     ]
-    for i in 0..4 {
+    for i in 0..5 {
         let phdr = wire.CrpcFrameHdr.{
             magic: wire.CRPC_MAGIC,
             version: wire.CRPC_VERSION,
             frame_type: ptypes[i],
-            flags: wire.CRPC_FLAG_CAP_FACTOTUM | wire.CRPC_FLAG_CAP_EGRESS | wire.CRPC_FLAG_RESET_STATE,
+            flags: wire.CRPC_FLAG_CAP_FACTOTUM | wire.CRPC_FLAG_CAP_EGRESS | wire.CRPC_FLAG_RESET_STATE | wire.CRPC_FLAG_MOUNT_WS,
             payload_len: 48u32,
             seq: (10 + i) as u32,
         }
         assert(wire.EncodeCrpcHdr(&phdr, hbuf[..]).err == 0)
         let pdec = wire.DecodeCrpcHdr(hbuf[..])
-        assert(pdec.err == 0 && pdec.val.frame_type == ptypes[i] && pdec.val.flags == 7u16)
+        assert(pdec.err == 0 && pdec.val.frame_type == ptypes[i] && pdec.val.flags == 23u16)
     }
 
     var preq: wire.CrpcPoolExecReq
@@ -178,12 +179,13 @@ test "wire_cellrpc1_all_frame_types_and_exit" {
     preq.ws_dir_off = wire.PoolReqIntern(&mut preq, "/tmp/ws")
     preq.factotum_sock_off = wire.PoolReqIntern(&mut preq, "/tmp/f.sock")
     preq.egress_sock_off = wire.PoolReqIntern(&mut preq, "/tmp/e.sock")
+    preq.snapshot_off = wire.PoolReqIntern(&mut preq, "base-v0.10")
     preq.argc = 2u16
     preq.argv_off[0] = wire.PoolReqIntern(&mut preq, "/bin/echo")
     preq.argv_off[1] = wire.PoolReqIntern(&mut preq, "warm")
     preq.envc = 1u16
     preq.envp_off[0] = wire.PoolReqIntern(&mut preq, "K=V")
-    var pbuf: [3748]u8
+    var pbuf: [3750]u8
     let plen = wire.EncodePoolReq(&preq, pbuf[..])
     assert(plen.err == 0 && plen.val > wire.CRPC_POOL_REQ_HDR_LEN)
     var pdec_req: wire.CrpcPoolExecReq
@@ -192,8 +194,33 @@ test "wire_cellrpc1_all_frame_types_and_exit" {
     assert(wire.PoolReqStr(&pdec_req, pdec_req.ws_dir_off) == "/tmp/ws")
     assert(wire.PoolReqStr(&pdec_req, pdec_req.factotum_sock_off) == "/tmp/f.sock")
     assert(wire.PoolReqStr(&pdec_req, pdec_req.egress_sock_off) == "/tmp/e.sock")
+    assert(wire.PoolReqStr(&pdec_req, pdec_req.snapshot_off) == "base-v0.10")
     assert(wire.PoolReqStr(&pdec_req, pdec_req.argv_off[1]) == "warm")
     assert(wire.PoolReqStr(&pdec_req, pdec_req.envp_off[0]) == "K=V")
+
+    // Snapshot name validation & CRPC_POOL_SNAPSHOT request/response round-trip.
+    assert(wire.ValidSnapshotName("base-v0.10_ok"), "valid snapshot name must pass")
+    assert(!wire.ValidSnapshotName(""), "empty snapshot name must fail")
+    assert(!wire.ValidSnapshotName("../evil"), "traversal snapshot name must fail")
+    assert(!wire.ValidSnapshotName(".hidden"), "leading dot snapshot name must fail")
+    assert(!wire.ValidSnapshotName("-flag"), "leading dash snapshot name must fail")
+    assert(!wire.ValidSnapshotName("a/b"), "slash in snapshot name must fail")
+    assert(!wire.ValidSnapshotName("a,b"), "comma in snapshot name must fail")
+
+    var sn_req: [72]u8
+    let sn_len = wire.EncodePoolSnapReq(256u32, "clean_snap.1", sn_req[..])
+    assert(sn_len.err == 0 && sn_len.val == wire.CRPC_POOL_SNAP_REQ_HDR + 12)
+    var dec_mem: u32 = 0u32
+    var dec_name: [64]u8
+    let dec_nlen = wire.DecodePoolSnapReq(sn_req[0..sn_len.val], &mut dec_mem, dec_name[..])
+    assert(dec_nlen.err == 0 && dec_mem == 256u32 && dec_name[0..dec_nlen.val].as_str() == "clean_snap.1")
+    assert(wire.EncodePoolSnapReq(256u32, "../pwn", sn_req[..]).err == wire.ERR_INVAL, "invalid snapshot name must fail encode")
+
+    let sn_rsp = wire.CrpcPoolSnapResp.{ err_code: 0, mem_mb: 256u32, size_bytes: 59000000u64 }
+    var sn_rbuf: [16]u8
+    assert(wire.EncodePoolSnapResp(&sn_rsp, sn_rbuf[..]).err == 0)
+    let sn_rdec = wire.DecodePoolSnapResp(sn_rbuf[..])
+    assert(sn_rdec.err == 0 && sn_rdec.val.err_code == 0 && sn_rdec.val.mem_mb == 256u32 && sn_rdec.val.size_bytes == 59000000u64)
 
     let pst = wire.CrpcPoolStatus.{
         pid: 4242u32,

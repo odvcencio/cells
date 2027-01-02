@@ -210,6 +210,76 @@ func test_seccomp_arm64_valid_forward_jumps() {
     println("PASS seccomp_arm64_valid_forward_jumps")
 }
 
+func test_seccomp_guest_filters_x86_64_and_arm64() {
+    let eperm = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_EPERM
+    let enosys = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_ENOSYS
+
+    // 1. x86_64 guest filter
+    var xbuf: [128]u64
+    let xn = seccomp.BuildGuestFilterForArch("amd64", seccomp.NET_NONE, xbuf[..]).unwrap_or(0)
+    assert(xn > 60 && xn <= seccomp.BPF_MAX_INSNS, "x86_64 guest filter size valid")
+    let xprog = xbuf[0..xn]
+    verifyAllJumpsForward(xprog)
+    assert(unpackK(xprog[1]) == seccomp.AUDIT_ARCH_X86_64, "x86_64 guest checks AUDIT_ARCH_X86_64")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 133, 0, 0) == eperm, "x86_64 guest denies mknod")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 259, 0, 0) == eperm, "x86_64 guest denies mknodat")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 170, 0, 0) == eperm, "x86_64 guest denies sethostname")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 29, 0, 0) == eperm, "x86_64 guest denies shmget")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 425, 0, 0) == enosys, "x86_64 guest denies io_uring_setup with ENOSYS")
+    assert(evalSeccompBPF(xprog, seccomp.AUDIT_ARCH_X86_64, 39, 0, 0) == seccomp.SECCOMP_RET_ALLOW, "x86_64 guest allows getpid")
+
+    // 2. arm64/aarch64 guest filter (NET_NONE & NET_HOST)
+    var abuf: [128]u64
+    let an = seccomp.BuildGuestFilterForArch("arm64", seccomp.NET_NONE, abuf[..]).unwrap_or(0)
+    assert(an > 60 && an <= seccomp.BPF_MAX_INSNS, "ARM64 guest filter size valid")
+    let aprog = abuf[0..an]
+    verifyAllJumpsForward(aprog)
+    assert(unpackK(aprog[0]) == seccomp.SECCOMP_OFF_ARCH, "ARM64 guest loads arch")
+    assert(unpackK(aprog[1]) == seccomp.AUDIT_ARCH_AARCH64, "ARM64 guest checks AUDIT_ARCH_AARCH64")
+    assert(unpackK(aprog[an - 1]) == seccomp.SECCOMP_RET_KILL_PROCESS, "ARM64 guest last insn is KILL_PROCESS")
+
+    let aarch = seccomp.AUDIT_ARCH_AARCH64
+    // Wrong arch kills process.
+    assert(evalSeccompBPF(aprog, seccomp.AUDIT_ARCH_X86_64, 172, 0, 0) == seccomp.SECCOMP_RET_KILL_PROCESS, "ARM64 guest kills wrong arch")
+    // getpid (172 on aarch64) allowed.
+    assert(evalSeccompBPF(aprog, aarch, 172, 0, 0) == seccomp.SECCOMP_RET_ALLOW, "ARM64 guest allows getpid (172)")
+    // Device node, UTS, klog, clock, SysV IPC, POSIX mqueue, mount, unshare, ptrace, bpf, keyctl, reboot denied.
+    assert(evalSeccompBPF(aprog, aarch, 33, 0, 0) == eperm, "ARM64 guest denies mknodat (33)")
+    assert(evalSeccompBPF(aprog, aarch, 161, 0, 0) == eperm, "ARM64 guest denies sethostname (161)")
+    assert(evalSeccompBPF(aprog, aarch, 162, 0, 0) == eperm, "ARM64 guest denies setdomainname (162)")
+    assert(evalSeccompBPF(aprog, aarch, 116, 0, 0) == eperm, "ARM64 guest denies syslog (116)")
+    assert(evalSeccompBPF(aprog, aarch, 170, 0, 0) == eperm, "ARM64 guest denies settimeofday (170)")
+    assert(evalSeccompBPF(aprog, aarch, 112, 0, 0) == eperm, "ARM64 guest denies clock_settime (112)")
+    assert(evalSeccompBPF(aprog, aarch, 194, 0, 0) == eperm, "ARM64 guest denies shmget (194)")
+    assert(evalSeccompBPF(aprog, aarch, 190, 0, 0) == eperm, "ARM64 guest denies semget (190)")
+    assert(evalSeccompBPF(aprog, aarch, 192, 0, 0) == eperm, "ARM64 guest denies semtimedop (192)")
+    assert(evalSeccompBPF(aprog, aarch, 186, 0, 0) == eperm, "ARM64 guest denies msgget (186)")
+    assert(evalSeccompBPF(aprog, aarch, 180, 0, 0) == eperm, "ARM64 guest denies mq_open (180)")
+    assert(evalSeccompBPF(aprog, aarch, 117, 0, 0) == eperm, "ARM64 guest denies ptrace (117)")
+    assert(evalSeccompBPF(aprog, aarch, 280, 0, 0) == eperm, "ARM64 guest denies bpf (280)")
+    assert(evalSeccompBPF(aprog, aarch, 219, 0, 0) == eperm, "ARM64 guest denies keyctl (219)")
+    assert(evalSeccompBPF(aprog, aarch, 142, 0, 0) == eperm, "ARM64 guest denies reboot (142)")
+    assert(evalSeccompBPF(aprog, aarch, 40, 0, 0) == eperm, "ARM64 guest denies mount (40)")
+    assert(evalSeccompBPF(aprog, aarch, 97, 0, 0) == eperm, "ARM64 guest denies unshare (97)")
+    assert(evalSeccompBPF(aprog, aarch, 425, 0, 0) == enosys, "ARM64 guest denies io_uring_setup with ENOSYS")
+    // Socket (198) filtering on ARM64 NET_NONE vs NET_HOST.
+    assert(evalSeccompBPF(aprog, aarch, 198, seccomp.LINUX_AF_UNIX, 1) == seccomp.SECCOMP_RET_ALLOW, "ARM64 guest allows AF_UNIX")
+    assert(evalSeccompBPF(aprog, aarch, 198, 2, 1) == eperm, "ARM64 guest denies AF_INET on NET_NONE")
+    assert(evalSeccompBPF(aprog, aarch, 198, seccomp.LINUX_AF_UNIX, seccomp.LINUX_SOCK_RAW) == eperm, "ARM64 guest denies SOCK_RAW")
+
+    var ahbuf: [128]u64
+    let ahn = seccomp.BuildGuestFilterArm64(seccomp.NET_HOST, ahbuf[..]).unwrap_or(0)
+    assert(ahn == an + 2, "ARM64 guest NET_HOST has +2 socket checks")
+    let ahprog = ahbuf[0..ahn]
+    verifyAllJumpsForward(ahprog)
+    assert(evalSeccompBPF(ahprog, aarch, 198, 2, 1) == seccomp.SECCOMP_RET_ALLOW, "ARM64 guest NET_HOST allows AF_INET")
+    assert(evalSeccompBPF(ahprog, aarch, 198, seccomp.LINUX_AF_PACKET, 1) == eperm, "ARM64 guest NET_HOST denies AF_PACKET")
+
+    let bad_arch = seccomp.BuildGuestFilterForArch("riscv64", seccomp.NET_NONE, abuf[..])
+    assert(bad_arch.err == seccomp.ERR_INVAL, "unsupported arch must fail closed")
+    println("PASS seccomp_guest_filters_x86_64_and_arm64")
+}
+
 func test_seccomp_live_kernel_net_none() {
     let pid = proc.fork().unwrap_or(-1)
     assert(pid >= 0, "proc.fork must succeed")
@@ -270,7 +340,8 @@ func main() uses /io/stdout:wo, /proc:exec, /proc/fork:ctl, /net:rw, /clock:ro {
     test_seccomp_x86_64_exact_lengths_and_structure()
     test_seccomp_x86_64_semantics_eval()
     test_seccomp_arm64_valid_forward_jumps()
+    test_seccomp_guest_filters_x86_64_and_arm64()
     test_seccomp_live_kernel_net_none()
     test_seccomp_live_kernel_block_getpid()
-    println("SUMMARY test_seccomp total=5 passed=5 failed=0")
+    println("SUMMARY test_seccomp total=6 passed=6 failed=0")
 }

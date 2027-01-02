@@ -5,6 +5,7 @@ pkg main
 import (
     cells.format
     cells.runtime
+    cells.wire
     cells.workspace
     std.fs as sfs
 )
@@ -311,7 +312,7 @@ func cmdWsUsage() uses /io/stdout:wo {
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--ro <path>] [--rw <path>] [--env <K=V>] [--kuda]
               [--factotum-sock <path>] [--egress-sock <path>]
-              [--warm] [--vm-pool-sock <path>]
+              [--warm] [--vm-pool-sock <path>] [--snapshot <name>]
               [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
               [--no-seccomp] <name> -- <cmd> [args...]
           diff <name>
@@ -551,6 +552,7 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
     var egress_sock = ""
     var warm_vm = false
     var vm_pool_sock = ""
+    var snapshot_name = ""
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -642,6 +644,20 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
             guard i < argc else { eprintln("cells ws run: --vm-pool-sock requires a path"); return 2 }
             vm_pool_sock = os.argv(i)
             warm_vm = true
+        } else if str.starts_with(arg, "--snapshot=") {
+            snapshot_name = str.slice(arg, 11, arg.len)
+            guard wire.ValidSnapshotName(snapshot_name) else {
+                eprintln("cells ws run: invalid --snapshot name '{}'", snapshot_name)
+                return 2
+            }
+        } else if arg == "--snapshot" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --snapshot requires a name"); return 2 }
+            snapshot_name = os.argv(i)
+            guard wire.ValidSnapshotName(snapshot_name) else {
+                eprintln("cells ws run: invalid --snapshot name '{}'", snapshot_name)
+                return 2
+            }
         } else if arg == "--memory" {
             i += 1
             guard i < argc else { eprintln("cells ws run: --memory requires a value"); return 2 }
@@ -736,6 +752,10 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
     }
 
     let eff_tier = runtime.EffectiveTier(tier, min_tier)
+    if snapshot_name.len > 0 && eff_tier < runtime.TIER_DEDICATED_VM {
+        eprintln("cells ws run: --snapshot requires --tier=2")
+        return 2
+    }
     var kbin_dir = ""
     var kmod_dir = ""
     if use_kuda {
@@ -784,6 +804,7 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         egress_sock: egress_sock,
         warm_vm: warm_vm,
         vm_pool_sock: vm_pool_sock,
+        snapshot_name: snapshot_name,
         mount_workspace: true,
         bin: bin,
         args: cmd_args[0..cmd_argc],

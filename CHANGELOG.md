@@ -2,6 +2,20 @@
 
 All notable changes to Cells are documented in this file.
 
+## [0.10.0] - 2027-01-01
+
+### Added
+
+- **QEMU QMP VM Memory-Snapshots & Fast Restore (`cells-vm-zygote`, `runtime/vm_runner.kd`, `allocs=0`)**:
+  - `cells vm-pool snapshot <name> [--sock <path>] [--mem-mb N] [--json]` saves a QEMU memory snapshot via zero-shell QMP (`stop` -> `migrate` to `file:<tmp>` at 10 GiB/s -> atomic `rename` -> `cont`) into a private `0700` directory (`CELLS_VM_SNAPSHOT_DIR` or `$XDG_CACHE_HOME/cells/vm/snapshots`) with `0600` `.snap`/`.meta` files.
+  - **Zero-secret-carryover guarantee**: `cells-vm-zygote` tracks `dirty_execs` per slot and strictly refuses to snapshot any slot that has ever executed untrusted user code; if all active slots are tainted, a fresh virgin microVM is booted in a dedicated staging slot, snapshotted, and immediately destroyed (verified 0 secret bytes on disk).
+  - `cells vm-pool snapshots [--json]` and `cells vm-pool snapshot-rm <name>` for snapshot lifecycle management.
+  - `cells run --tier=2 --snapshot <name>` and `cells ws run --tier=2 --snapshot <name>` restore virgin microVMs via `-incoming file:<snap>` with fail-closed `initrd_sha256` / `kernel` / `kernel_size` / `arch` / `mem_mb` / `net_mode` + non-symlink `S_IFREG` verification and lazy guest 9p workspace mounting (`CRPC_FLAG_MOUNT_WS|TC|KM`), restoring in ~314 ms vs ~1000 ms cold boot (and ~16–18 ms warm pool reuse).
+- **Multi-Arch `linux/arm64` KVM Support**:
+  - Enabled `linux/arm64` in `DetectTier2Live`, `ExecKVMCell`, `BuildQEMUArgs`, and `cells-vm-zygote` (`qemu-system-aarch64`, `-M virt,gic-version=max -enable-kvm -cpu host`, ARM64 kernel paths `/usr/share/cells/vmlinux-arm64`, `/usr/share/cells/Image`, `/boot/Image`, `/boot/vmlinuz`, and `console=ttyAMA0`).
+  - Added `seccomp.BuildGuestFilterArm64`, `seccomp.BuildGuestFilterForArch`, and host-arch dispatch in `seccomp.Install` / `seccomp.InstallGuest` (blocking `mknodat`, `sethostname`, `setdomainname`, `syslog`, clock/adjtimex, SysV IPC, POSIX mqueue, `ptrace`, `bpf`, `keyctl`, `reboot`, `mount`/`unshare`, `io_uring`, and non-`AF_UNIX`/raw sockets on `aarch64`).
+  - Added `kuda run build.kd -- arm64` cross-build + zero-alloc `--facts` audit verifying all 5/5 dataplane binaries compile statically with `allocs=0` on both `linux/amd64` and `linux/arm64` (wired into CI).
+
 ## [0.9.0] - 2027-01-01
 
 ### Added

@@ -1,9 +1,10 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.9.0 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.10.0 (pure-Kuda).
 pkg main
 
 import (
     cells.format
     cells.runtime
+    cells.wire
     cells.workspace
 )
 
@@ -65,11 +66,11 @@ func printUsage() uses /io/stdout:wo {
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--workspace <dir>] [--rootfs <dir>] [--ro <path>] [--rw <path>]
               [--env <K=V>] [--kuda] [--factotum-sock <path>] [--egress-sock <path>]
-              [--warm] [--vm-pool-sock <path>]
+              [--warm] [--vm-pool-sock <path>] [--snapshot <name>]
               [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
               [--no-seccomp] -- <cmd> [args...]
           ws <create|list|branch|run|diff|apply|sync|rm> ...
-          vm-pool <up|status|evict|down> [options]
+          vm-pool <up|status|snapshot|snapshots|snapshot-rm|evict|down> [options]
           pack [--name <n>] [--kind cell|cellpack] [--profile edge|dev|ci]
                [--compress] [--hugepage] <src-dir> <out.cell>
           verify [--base <base.cell>] <artifact.cell>
@@ -173,6 +174,7 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
     var egress_sock = ""
     var warm_vm = false
     var vm_pool_sock = ""
+    var snapshot_name = ""
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -338,6 +340,23 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
             }
             vm_pool_sock = os.argv(i)
             warm_vm = true
+        } else if str.starts_with(arg, "--snapshot=") {
+            snapshot_name = str.slice(arg, 11, arg.len)
+            guard wire.ValidSnapshotName(snapshot_name) else {
+                eprintln("cells run: invalid --snapshot name '{}'", snapshot_name)
+                return 2
+            }
+        } else if arg == "--snapshot" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --snapshot requires a name")
+                return 2
+            }
+            snapshot_name = os.argv(i)
+            guard wire.ValidSnapshotName(snapshot_name) else {
+                eprintln("cells run: invalid --snapshot name '{}'", snapshot_name)
+                return 2
+            }
         } else if arg == "--timeout" {
             i += 1
             guard i < argc else {
@@ -412,6 +431,12 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         i += 1
     }
 
+    let eff_tier = runtime.EffectiveTier(tier, min_tier)
+    if snapshot_name.len > 0 && eff_tier < runtime.TIER_DEDICATED_VM {
+        eprintln("cells run: --snapshot requires --tier=2")
+        return 2
+    }
+
     let caps = runtime.DetectCapabilities()
     let tr = runtime.CheckTierRequirement(&caps, min_tier)
     if tr.err != 0 {
@@ -433,7 +458,7 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         if km_n > 0 { kmod_dir = g_ws_kmod_buf[0..km_n].as_str() }
     }
     let spec = runtime.RunSpec.{
-        tier: runtime.EffectiveTier(tier, min_tier),
+        tier: eff_tier,
         min_tier: min_tier,
         net_mode: net_mode,
         workspace_dir: workspace_dir,
@@ -450,6 +475,7 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         egress_sock: egress_sock,
         warm_vm: warm_vm,
         vm_pool_sock: vm_pool_sock,
+        snapshot_name: snapshot_name,
         mount_workspace: workspace_explicit,
         bin: bin,
         args: cmd_args[0..cmd_argc],
@@ -725,11 +751,14 @@ func cmdOCIImport(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stde
 
 func cmdVmPoolUsage() uses /io/stdout:wo {
     println("""
-        Usage: cells vm-pool <up|status|evict|down> [options]
+        Usage: cells vm-pool <up|status|snapshot|snapshots|snapshot-rm|evict|down> [options]
 
         Commands:
           up [--sock <path>] [--slots N] [--prewarm N] [--kuda] [--mem-mb N] [--idle-ms N]
           status [--sock <path>] [--json]
+          snapshot <name> [--sock <path>] [--mem-mb N] [--json]
+          snapshots [--json]
+          snapshot-rm <name>
           evict [--sock <path>] [<workspace-dir>]
           down [--sock <path>]
         """)
@@ -876,6 +905,87 @@ func cmdVmPool(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:
         }
         return 0
     }
+    if sub == "snapshot" {
+        guard pos_arg.len > 0 && wire.ValidSnapshotName(pos_arg) else {
+            eprintln("cells vm-pool snapshot: valid snapshot <name> required")
+            return 2
+        }
+        let sr = runtime.VmPoolSnapshot(sock_path, pos_arg, mem_mb)
+        if sr.err != 0 {
+            eprintln("cells vm-pool snapshot: failed for '{}' (errno {})", pos_arg, sr.err)
+            return 1
+        }
+        if as_json {
+            println(
+                "{\"snapshot\":\"{}\",\"mem_mb\":{},\"size_bytes\":{},\"sock\":\"{}\"}",
+                pos_arg,
+                sr.val.mem_mb,
+                sr.val.size_bytes,
+                sock_path,
+            )
+        } else {
+            println(
+                "vm-pool snapshot saved name={} mem_mb={} size_bytes={} sock={}",
+                pos_arg,
+                sr.val.mem_mb,
+                sr.val.size_bytes,
+                sock_path,
+            )
+        }
+        return 0
+    }
+    if sub == "snapshots" {
+        var snaps: [64]runtime.VmSnapshotInfo
+        let lr = runtime.VmListSnapshots(snaps[..])
+        if lr.err != 0 {
+            eprintln("cells vm-pool snapshots: failed (errno {})", lr.err)
+            return 1
+        }
+        let count = lr.val
+        if as_json {
+            print("[")
+            for j in 0..count {
+                if j > 0 { print(",") }
+                let nm = snaps[j].name[0..snaps[j].name_len].as_str()
+                let ar = snaps[j].arch[0..snaps[j].arch_len].as_str()
+                print(
+                    "{\"name\":\"{}\",\"arch\":\"{}\",\"mem_mb\":{},\"net_mode\":{},\"size_bytes\":{}}",
+                    nm,
+                    ar,
+                    snaps[j].mem_mb,
+                    snaps[j].net_mode,
+                    snaps[j].size_bytes,
+                )
+            }
+            println("]")
+        } else {
+            for j in 0..count {
+                let nm = snaps[j].name[0..snaps[j].name_len].as_str()
+                let ar = snaps[j].arch[0..snaps[j].arch_len].as_str()
+                println(
+                    "{} arch={} mem_mb={} size_bytes={}",
+                    nm,
+                    ar,
+                    snaps[j].mem_mb,
+                    snaps[j].size_bytes,
+                )
+            }
+        }
+        return 0
+    }
+    if sub == "snapshot-rm" {
+        guard pos_arg.len > 0 && wire.ValidSnapshotName(pos_arg) else {
+            eprintln("cells vm-pool snapshot-rm: valid snapshot <name> required")
+            return 2
+        }
+        let rr = runtime.VmRemoveSnapshot(pos_arg)
+        if rr.err != 0 {
+            eprintln("cells vm-pool snapshot-rm: failed for '{}' (errno {})", pos_arg, rr.err)
+            return 1
+        }
+        println("vm-pool snapshot removed name={}", pos_arg)
+        return 0
+    }
     if sub == "evict" {
         var ev_b: [512]u8
         let target = if pos_arg.len > 0 { wsAbsPath(pos_arg, ev_b[..]) } else { "" }
@@ -914,7 +1024,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.9.0 (pure-Kuda)")
+        println("cells 0.10.0 (pure-Kuda)")
         return 0
     }
     if cmd == "doctor" {

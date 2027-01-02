@@ -124,7 +124,7 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_ver: [1]str = ["version"]
     assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
-    assert(str.contains(out[0..n].as_str(), "0.9.0"), "cells version must report 0.9.0")
+    assert(str.contains(out[0..n].as_str(), "0.10.0"), "cells version must report 0.10.0")
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
@@ -1311,4 +1311,203 @@ test "cells_ws_tier2_to_tier1_sync_roundtrip_live" {
     assert(str.contains(am_s, "t1-line") && str.contains(am_s, "t2-line") && str.contains(am_s, "t1-after-sync"), "applied target must have full Tier-1->Tier-2->Tier-1 history")
     assert(fs.exists(anew_p) && fs.exists(akeep_p) && !fs.exists(adrop_p), "applied target must reflect added & deleted files")
     assert(fs.exists(drop_p), "host base drop.txt must remain completely untouched")
+}
+
+test "runtime_arm64_kvm_config_and_helpers" {
+    assert(runtime.VmQemuMachineForArch(true) == "virt,gic-version=max", "arm64 machine must be virt,gic-version=max")
+    assert(runtime.VmQemuMachineForArch(false) == "q35", "amd64 machine must be q35")
+    assert(runtime.VmQemuBinaryNameForArch(true) == "qemu-system-aarch64", "arm64 binary must be qemu-system-aarch64")
+    assert(runtime.VmQemuBinaryNameForArch(false) == "qemu-system-x86_64", "amd64 binary must be qemu-system-x86_64")
+
+    let arm_app = runtime.VmKernelAppendForArch(true)
+    assert(str.contains(arm_app, "console=ttyAMA0"), "arm64 append must use console=ttyAMA0")
+    assert(str.contains(arm_app, "rdinit=/init"), "arm64 append must set rdinit=/init")
+    let x86_app = runtime.VmKernelAppendForArch(false)
+    assert(str.contains(x86_app, "console=ttyS0"), "amd64 append must use console=ttyS0")
+    assert(str.contains(x86_app, "rdinit=/init"), "amd64 append must set rdinit=/init")
+
+    var cfg = runtime.DefaultVMConfig()
+    cfg.hypervisor = runtime.HYPERVISOR_QEMU
+    cfg.kernel = "/boot/Image"
+    cfg.rootfs = "/tmp/rootfs.img"
+    cfg.net_mode = runtime.NET_NONE
+    var qbuf: [2048]u8
+    let qn = runtime.BuildQEMUArgs(&cfg, qbuf[..]).unwrap_or(0)
+    assert(qn > 0, "BuildQEMUArgs must emit non-empty argv")
+    let qs = qbuf[0..qn].as_str()
+    assert(str.contains(qs, "-M\n"), "BuildQEMUArgs must include -M")
+    assert(str.contains(qs, "-nic\nnone\n"), "BuildQEMUArgs must include -nic none on NET_NONE")
+}
+
+test "cells_tier2_vm_snapshot_restore_and_isolation_live" {
+    let caps = runtime.DetectCapabilities()
+    if !caps.multi_tenant_safe || !fs.exists("dist/cells") || !fs.exists("dist/cells-vm-zygote") || !fs.exists("dist/cells-guest-init") {
+        return
+    }
+
+    let pid = os.pid()
+    var snap_dir_b: [160]u8
+    var snap_env_b: [200]u8
+    var state_dir_b: [160]u8
+    var state_env_b: [200]u8
+    var base_dir_b: [160]u8
+    var hello_b: [200]u8
+    var pool_sock_b: [160]u8
+    var pool_log_b: [180]u8
+    var ws_name_b: [64]u8
+    var snap_file_b: [220]u8
+    var meta_file_b: [220]u8
+
+    let snap_dir = format(snap_dir_b[..], "/tmp/cells_snap_dir_{pid}").unwrap_or("")
+    let snap_env = format(snap_env_b[..], "CELLS_VM_SNAPSHOT_DIR={snap_dir}").unwrap_or("")
+    let state_dir = format(state_dir_b[..], "/tmp/cells_snap_ws_{pid}").unwrap_or("")
+    let state_env = format(state_env_b[..], "CELLS_STATE_DIR={state_dir}").unwrap_or("")
+    let base_dir = format(base_dir_b[..], "/tmp/cells_snap_base_{pid}").unwrap_or("")
+    let hello_p = format(hello_b[..], "{base_dir}/hello.txt").unwrap_or("")
+    let pool_sock = format(pool_sock_b[..], "/tmp/cells_snap_pool_{pid}.sock").unwrap_or("")
+    let pool_log = format(pool_log_b[..], "{pool_sock}.log").unwrap_or("")
+    let ws_name = format(ws_name_b[..], "ws-snap-{pid}").unwrap_or("")
+    let snap_file = format(snap_file_b[..], "{snap_dir}/base-clean.snap").unwrap_or("")
+    let meta_file = format(meta_file_b[..], "{snap_dir}/base-clean.meta").unwrap_or("")
+    let test_env: [2]str = [snap_env, state_env]
+
+    let _ = fs.mkdir_all(base_dir)
+    let _ = fs.mkdir_all(state_dir)
+    assert(fs.write_file(hello_p, b"SNAP_WS_CONTENT\n").err == 0)
+
+    var out: [16384]u8
+    var n: usize = 0
+    defer {
+        let dn_args: [4]str = ["vm-pool", "down", "--sock", pool_sock]
+        let _ = runCmdWithEnv("dist/cells", dn_args[..], test_env[..], 15000u64, out[..], &mut n)
+        let rm_ws: [3]str = ["ws", "rm", ws_name]
+        let _ = runCmdWithEnv("dist/cells", rm_ws[..], test_env[..], 15000u64, out[..], &mut n)
+        fs.unlink(pool_sock)
+        fs.unlink(pool_log)
+        var rm_args: [5]str = ["-rf", snap_dir, state_dir, base_dir, pool_log]
+        let _ = runCmd("/bin/rm", rm_args[..], out[..], &mut n)
+    }
+
+    // 1. Start warm pool (2 slots, 1 prewarmed).
+    let up_args: [8]str = ["vm-pool", "up", "--sock", pool_sock, "--slots", "2", "--prewarm", "1"]
+    assert(runCmdWithEnv("dist/cells", up_args[..], test_env[..], 30000u64, out[..], &mut n) == 0, "vm-pool up for snapshot test must succeed")
+
+    // 2. Taint slot 0 with a secret workload BEFORE snapshotting to prove vm-pool snapshot
+    //    NEVER snapshots a dirty slot (must snapshot a virgin VM instead!).
+    let taint_args: [9]str = [
+        "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--",
+        "/bin/sh", "-c", "echo PRE_SNAP_TAINT_SECRET_999 > /tmp/pre.txt && echo TAINT_DONE",
+    ]
+    assert(runCmdWithEnv("dist/cells", taint_args[..], test_env[..], 20000u64, out[..], &mut n) == 0, "taint exec must succeed")
+
+    // 3. Save snapshot "base-clean" (must boot virgin staging VM since slot 0 is tainted).
+    let snap_args: [6]str = ["vm-pool", "snapshot", "base-clean", "--sock", pool_sock, "--json"]
+    let snap_rc = runCmdWithEnv("dist/cells", snap_args[..], test_env[..], 30000u64, out[..], &mut n)
+    if snap_rc != 0 {
+        eprintln("vm-pool snapshot failed (rc={}):\n{}", snap_rc, out[0..n].as_str())
+    }
+    assert(snap_rc == 0, "vm-pool snapshot base-clean must succeed")
+    let snap_out = out[0..n].as_str()
+    assert(str.contains(snap_out, "\"snapshot\":\"base-clean\""), "snapshot JSON must report name")
+    assert(str.contains(snap_out, "\"mem_mb\":256"), "snapshot JSON must report mem_mb=256")
+
+    // Private permissions check: dir=0700, .snap=0600, .meta=0600.
+    assert((fs.mode(snap_dir).unwrap_or(0) & 0o777) == 0o700, "snapshot dir must be mode 0700")
+    assert((fs.mode(snap_file).unwrap_or(0) & 0o777) == 0o600, "snapshot file must be mode 0600")
+    assert((fs.mode(meta_file).unwrap_or(0) & 0o777) == 0o600, "snapshot meta must be mode 0600")
+
+    // Verify `vm-pool snapshots --json` lists base-clean.
+    let ls_args: [3]str = ["vm-pool", "snapshots", "--json"]
+    assert(runCmdWithEnv("dist/cells", ls_args[..], test_env[..], 10000u64, out[..], &mut n) == 0, "vm-pool snapshots must succeed")
+    assert(str.contains(out[0..n].as_str(), "\"name\":\"base-clean\""), "vm-pool snapshots must list base-clean")
+
+    // 4. Cold boot vs fast snapshot restore latency + zero cross-restore carryover!
+    let t_cold0 = clock.mono_ns()
+    let cold_args: [7]str = ["run", "--tier=2", "--min-tier=2", "--", "/bin/echo", "COLD_OK", ""]
+    assert(runCmdWithEnv("dist/cells", cold_args[0..6], test_env[..], 30000u64, out[..], &mut n) == 0, "cold boot exec must succeed")
+    let cold_ms = (clock.mono_ns() - t_cold0) / 1000000u64
+
+    let t_snap1 = clock.mono_ns()
+    let r1_args: [9]str = [
+        "run", "--tier=2", "--min-tier=2", "--snapshot", "base-clean", "--",
+        "/bin/sh", "-c",
+        "test ! -e /tmp/pre.txt && echo NO_PRE_LEAK && echo SNAP_A_SECRET > /tmp/snap_a.txt && echo RESTORE_1_OK",
+    ]
+    let r1_rc = runCmdWithEnv("dist/cells", r1_args[..], test_env[..], 20000u64, out[..], &mut n)
+    let snap_ms = (clock.mono_ns() - t_snap1) / 1000000u64
+    if r1_rc != 0 {
+        eprintln("snapshot restore 1 failed (rc={}):\n{}", r1_rc, out[0..n].as_str())
+    }
+    assert(r1_rc == 0, "snapshot restore 1 must exit 0")
+    let r1_out = out[0..n].as_str()
+    assert(str.contains(r1_out, "NO_PRE_LEAK") && str.contains(r1_out, "RESTORE_1_OK"), "snapshot restore 1 must see clean virgin guest")
+    if !(snap_ms < cold_ms) {
+        eprintln("snapshot restore not faster than cold boot: snap_ms={} cold_ms={}", snap_ms, cold_ms)
+    }
+    assert(snap_ms < cold_ms, "snapshot restore must be faster than cold KVM boot")
+
+    // Restore #2 from the SAME snapshot must see ZERO state/secrets from Restore #1!
+    let r2_args: [9]str = [
+        "run", "--tier=2", "--min-tier=2", "--snapshot", "base-clean", "--",
+        "/bin/sh", "-c", "test ! -e /tmp/snap_a.txt && echo ZERO_CARRYOVER_OK",
+    ]
+    assert(runCmdWithEnv("dist/cells", r2_args[..], test_env[..], 20000u64, out[..], &mut n) == 0, "snapshot restore 2 must exit 0")
+    assert(str.contains(out[0..n].as_str(), "ZERO_CARRYOVER_OK"), "restore 2 must see zero carryover from restore 1")
+
+    // 5. Workspace Tier-2 snapshot restore (`cells ws run --tier=2 --snapshot base-clean`) + warm pool restore!
+    let cws_args: [4]str = ["ws", "create", ws_name, base_dir]
+    assert(runCmdWithEnv("dist/cells", cws_args[..], test_env[..], 15000u64, out[..], &mut n) == 0, "ws create must succeed")
+
+    let ws_snap_args: [11]str = [
+        "ws", "run", "--tier=2", "--min-tier=2", "--snapshot", "base-clean", ws_name, "--",
+        "/bin/sh", "-c", "cat /workspace/hello.txt && echo ws_snap_mut > /workspace/from_snap.txt",
+    ]
+    let ws_rc = runCmdWithEnv("dist/cells", ws_snap_args[..], test_env[..], 20000u64, out[..], &mut n)
+    if ws_rc != 0 {
+        eprintln("ws run --snapshot failed (rc={}):\n{}", ws_rc, out[0..n].as_str())
+    }
+    assert(ws_rc == 0 && str.contains(out[0..n].as_str(), "SNAP_WS_CONTENT"), "ws run --tier=2 --snapshot must mount workspace lazily and read base file")
+
+    // Warm pool restore from snapshot onto workspace (slot 1 miss -> snapshot restore; next exec -> warm hit!).
+    let ws_warm_args: [12]str = [
+        "ws", "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--snapshot", "base-clean", ws_name, "--",
+        "/bin/cat", "/workspace/from_snap.txt",
+    ]
+    let ww1 = runCmdWithEnv("dist/cells", ws_warm_args[..], test_env[..], 20000u64, out[..], &mut n)
+    assert(ww1 == 0 && str.contains(out[0..n].as_str(), "ws_snap_mut"), "warm pool snapshot restore onto workspace must succeed")
+    let t_wh = clock.mono_ns()
+    let ww2 = runCmdWithEnv("dist/cells", ws_warm_args[..], test_env[..], 20000u64, out[..], &mut n)
+    let wh_ms = (clock.mono_ns() - t_wh) / 1000000u64
+    assert(ww2 == 0 && str.contains(out[0..n].as_str(), "ws_snap_mut"), "second warm pool workspace exec must succeed")
+    assert(wh_ms < 50u64, "second warm pool exec after snapshot-backed boot must be < 50ms")
+
+    // 6. Fail-closed validation checks: path traversal, missing snapshot, wrong tier, mismatched memory, tampered meta.
+    let bad_trav_save: [5]str = ["vm-pool", "snapshot", "../evil", "--sock", pool_sock]
+    assert(runCmdWithEnv("dist/cells", bad_trav_save[..], test_env[..], 10000u64, out[..], &mut n) != 0, "traversal snapshot save must fail closed")
+
+    let bad_trav_run: [7]str = ["run", "--tier=2", "--snapshot", "../evil", "--", "/bin/true", ""]
+    assert(runCmdWithEnv("dist/cells", bad_trav_run[0..6], test_env[..], 10000u64, out[..], &mut n) != 0, "traversal snapshot run must fail closed")
+
+    let bad_missing: [7]str = ["run", "--tier=2", "--snapshot", "does-not-exist", "--", "/bin/true", ""]
+    assert(runCmdWithEnv("dist/cells", bad_missing[0..6], test_env[..], 10000u64, out[..], &mut n) != 0, "missing snapshot must fail closed")
+
+    let bad_tier1: [7]str = ["run", "--tier=1", "--snapshot", "base-clean", "--", "/bin/true", ""]
+    assert(runCmdWithEnv("dist/cells", bad_tier1[0..6], test_env[..], 10000u64, out[..], &mut n) != 0, "--snapshot on --tier=1 must fail closed")
+
+    let bad_mem: [9]str = ["run", "--tier=2", "--snapshot", "base-clean", "--memory", "536870912", "--", "/bin/true", ""]
+    assert(runCmdWithEnv("dist/cells", bad_mem[0..8], test_env[..], 10000u64, out[..], &mut n) != 0, "mismatched --memory on --snapshot must fail closed")
+
+    // Tampered snapshot metadata (wrong initrd_sha256) must fail closed!
+    var meta_orig: [2048]u8
+    let m_len = readSmallFile(meta_file, meta_orig[..])
+    assert(m_len > 0, "meta file must be readable")
+    assert(fs.write_file(meta_file, b"version=1\narch=amd64\nmem_mb=256\nnet_mode=0\ninitrd_sha256=0000000000000000000000000000000000000000000000000000000000000000\nkernel_size=1\nkernel=/bad\n").err == 0)
+    let bad_meta_run: [8]str = ["run", "--tier=2", "--min-tier=2", "--snapshot", "base-clean", "--", "/bin/true", ""]
+    assert(runCmdWithEnv("dist/cells", bad_meta_run[0..7], test_env[..], 10000u64, out[..], &mut n) != 0, "tampered snapshot metadata must fail closed")
+    assert(fs.write_file(meta_file, meta_orig[0..m_len]).err == 0)
+
+    // 7. Remove snapshot cleanly.
+    let srm_args: [3]str = ["vm-pool", "snapshot-rm", "base-clean"]
+    assert(runCmdWithEnv("dist/cells", srm_args[..], test_env[..], 10000u64, out[..], &mut n) == 0, "vm-pool snapshot-rm must succeed")
+    assert(!fs.exists(snap_file) && !fs.exists(meta_file), "snapshot-rm must remove .snap and .meta")
 }
