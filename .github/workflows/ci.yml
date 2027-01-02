@@ -28,6 +28,9 @@ jobs:
           test -n "$KUDA"
           install -m 0755 "$KUDA" /tmp/kuda-ci
           /tmp/kuda-ci version
+      - name: Enable unprivileged user namespaces on Ubuntu 24.04 runner
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Build, audit --facts, and test cells
         env:
           KUDA_BIN: /tmp/kuda-ci
