@@ -467,6 +467,7 @@ func vmzQmpReadLine(qc: &mut QmpConn, timeout_ms: u32) -> !usize uses /net:rw, /
         let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
         let wait_ms = if rem_ms > 2000u64 { 2000u32 } else { rem_ms as u32 }
         let rr = net.read_timeout(qc.fd, g_qmp_rx[..], wait_ms)
+        if rr.err == ERR_EAGAIN || rr.err == ERR_ETIMEDOUT { continue }
         if rr.err != 0 { fail rr.err }
         if rr.val == 0 { fail ERR_IO }
         qc.rx_pos = 0
@@ -493,11 +494,11 @@ func vmzQmpExec(qc: &mut QmpConn, cmd: []u8, timeout_ms: u32) -> !usize uses /ne
 }
 
 func vmzQmpHandshake(qc: &mut QmpConn) -> !void uses /net:rw, /clock:ro {
-    let gn = vmzQmpReadLine(qc, 5000u32)?
+    let gn = vmzQmpReadLine(qc, 15000u32)?
     guard vmzContains(g_qmp_line[0..gn], b"\"QMP\"") else {
         fail ERR_IO
     }
-    let _ = vmzQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 5000u32)?
+    let _ = vmzQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 15000u32)?
 }
 
 func vmzQmpSaveSnapshot(qmp_sock: str, qpid: i32, snap_tmp_path: str) -> !void uses /fs:ro, /net:rw, /proc:exec, /clock:ro {
@@ -864,7 +865,7 @@ func vmzBootSlotCore(
 
         let t0 = clock.mono_ns()
         while true {
-            let sr = vmzQmpExec(&mut qc, b"{\"execute\":\"query-status\"}", 5000u32)
+            let sr = vmzQmpExec(&mut qc, b"{\"execute\":\"query-status\"}", 15000u32)
             if sr.err != 0 { vmzDestroySlot(idx); fail sr.err }
             if !vmzContains(g_qmp_line[0..sr.val], b"\"inmigrate\"") {
                 break

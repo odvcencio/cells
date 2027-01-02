@@ -619,6 +619,7 @@ func vmQmpReadLine(qc: &mut vmQmpConn, timeout_ms: u32) -> !usize uses /net:rw, 
         let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
         let wait_ms = if rem_ms > 2000u64 { 2000u32 } else { rem_ms as u32 }
         let rr = net.read_timeout(qc.fd, g_vm_qmp_rx[..], wait_ms)
+        if rr.err == ERR_EAGAIN || rr.err == ERR_ETIMEDOUT { continue }
         if rr.err != 0 { fail rr.err }
         if rr.val == 0 { fail ERR_IO }
         qc.rx_pos = 0
@@ -641,9 +642,9 @@ func vmQmpExec(qc: &mut vmQmpConn, cmd: []u8, timeout_ms: u32) -> !usize uses /n
 }
 
 func vmQmpHandshake(qc: &mut vmQmpConn) -> !void uses /net:rw, /clock:ro {
-    let gn = vmQmpReadLine(qc, 5000u32)?
+    let gn = vmQmpReadLine(qc, 15000u32)?
     guard vmBytesContains(g_vm_qmp_line[0..gn], b"\"QMP\"") else { fail ERR_IO }
-    let _ = vmQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 5000u32)?
+    let _ = vmQmpExec(qc, b"{\"execute\":\"qmp_capabilities\"}", 15000u32)?
 }
 
 func vmSnapPaths(name: str, mut snap_out: []mut u8, mut meta_out: []mut u8) -> (usize, usize) uses /env:ro {
@@ -1365,7 +1366,7 @@ func ExecKVMCell(
         vmQmpHandshake(&mut qmp_conn)?
         let ts0 = clock.mono_ns()
         while true {
-            let qst = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"query-status\"}", 5000u32)?
+            let qst = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"query-status\"}", 15000u32)?
             if !vmBytesContains(g_vm_qmp_line[0..qst], b"\"inmigrate\"") {
                 break
             }
