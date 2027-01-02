@@ -1,4 +1,4 @@
-// build.kd — pure-Kuda build, facts-audit, ARM64 cross-build, and test driver for cells v0.10.0.
+// build.kd — pure-Kuda build, facts-audit, ARM64 cross-build, and test driver for cells v0.10.1.
 // Usage: kuda run build.kd -- [build|test|facts|arm64]
 pkg cells_build
 
@@ -9,6 +9,7 @@ const (
     OUT_BUF_CAP: usize = 65536
     FACTS_BUF_CAP: usize = 524288
     BUILD_TIMEOUT_MS: u64 = 120000
+    TEST_TIMEOUT_MS: u64 = 240000
     ERR_FAIL: i32 = 1
     ERR_INVAL: i32 = 22
 )
@@ -16,9 +17,9 @@ const (
 var g_out: [65536]u8
 var g_facts: [524288]u8
 
-func runKuda(kuda_bin: str, args: []str) -> !i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+func runKudaWithTimeout(kuda_bin: str, args: []str, timeout_ms: u64) -> !i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
     var n: usize = 0
-    let code = proc.run(kuda_bin, args, b"", g_out[..], &mut n, BUILD_TIMEOUT_MS)?
+    let code = proc.run(kuda_bin, args, b"", g_out[..], &mut n, timeout_ms)?
     if n > 0 {
         if code == 0 {
             print("{}", str.from_bytes(g_out[0..n]))
@@ -27,6 +28,10 @@ func runKuda(kuda_bin: str, args: []str) -> !i32 uses /proc:exec, /io/stdout:wo,
         }
     }
     return code
+}
+
+func runKuda(kuda_bin: str, args: []str) -> !i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    return runKudaWithTimeout(kuda_bin, args, BUILD_TIMEOUT_MS)?
 }
 
 func auditFactsFile(facts_path: str, bin_path: str) -> !void uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
@@ -201,7 +206,7 @@ func cmdTest(kuda_bin: str) -> !void uses /proc:exec, /io/stdout:wo, /io/stderr:
         }
         println("{verb} {suite}")
         let args: [2]str = [verb, suite]
-        let rc = runKuda(kuda_bin, args[..])?
+        let rc = runKudaWithTimeout(kuda_bin, args[..], TEST_TIMEOUT_MS)?
         if rc != 0 {
             eprintln("{verb} FAILED: {suite} (exit {rc})")
             fail ERR_FAIL

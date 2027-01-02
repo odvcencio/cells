@@ -24,6 +24,9 @@ const (
     VM_POLLHUP: u16 = 16
     VM_POLLNVAL: u16 = 32
     VM_EOF_REOPEN_NS: u64 = 15000000u64
+    VM_HELLO_TIMEOUT_MS: u64 = 35000u64
+    VM_ERR_SRCH: i32 = 3
+    VM_ERR_EXIST: i32 = 17
 )
 
 var g_vm_hdr_buf: [16]u8
@@ -80,6 +83,8 @@ var g_vm_cwd: [512]u8
 var g_vm_qmp_rx: [4096]u8
 var g_vm_qmp_line: [4096]u8
 var g_vm_meta_buf: [2048]u8
+var g_vm_last_err: [512]u8
+var g_vm_last_err_len: usize = 0
 var g_vm_ino_seq: u32 = 1u32
 
 struct VmSnapshotInfo {
@@ -1072,6 +1077,84 @@ func vmDialQemuSock(uaddr: str, sock_path: str, qpid: i32, max_tries: usize) -> 
     fail ERR_ETIMEDOUT
 }
 
+// vmWaitHelloReady waits up to timeout_ms for PID-1 cells-guest-init's 16-byte
+// CRPC_HELLO_READY header while checking proc.wait_nb(qpid) every 250ms so a
+// crashed QEMU fails immediately instead of waiting out the boot timeout.
+func vmWaitHelloReady(sfd: i32, qpid: i32, timeout_ms: u64) -> !void uses /net:rw, /proc:exec, /clock:ro {
+    let deadline_ns = clock.mono_ns() + timeout_ms * 1000000u64
+    var got: usize = 0
+    var pfds: [1]i32 = [sfd]
+    var pev: [1]u16 = [VM_POLLIN]
+    var pout: [1]u16 = [0u16]
+    while got < wire.CRPC_FRAME_HDR_SIZE {
+        let now = clock.mono_ns()
+        if now >= deadline_ns { fail ERR_ETIMEDOUT }
+        var ec: i32 = 0
+        let wr = proc.wait_nb(qpid, &mut ec)
+        if wr.err != 0 || wr.val { fail ERR_IO }
+
+        let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
+        let wait_ms = if rem_ms > 250u64 { 250u32 } else { rem_ms as u32 }
+        pout[0] = 0u16
+        let pr = net.poll(pfds[..], pev[..], pout[..], wait_ms)
+        if pr.err != 0 || pr.val == 0 { continue }
+        if (pout[0] & (VM_POLLERR | VM_POLLNVAL)) != 0u16 { fail ERR_IO }
+        if (pout[0] & (VM_POLLIN | VM_POLLHUP)) != 0u16 {
+            let rr = net.try_read(sfd, g_vm_hdr_buf[got..wire.CRPC_FRAME_HDR_SIZE])
+            if rr.err == ERR_EAGAIN { continue }
+            if rr.err != 0 { fail rr.err }
+            if rr.val == 0 { fail ERR_IO }
+            got += rr.val
+        }
+    }
+    let hello = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    if hello.frame_type != wire.CRPC_HELLO_READY {
+        fail ERR_IO
+    }
+}
+
+// VmPoolLastError returns the last diagnostic captured from a failed warm-pool
+// daemon startup (e.g. early exit code + excerpt from <sock>.log).
+func VmPoolLastError() -> str {
+    return str.from_bytes(g_vm_last_err[0..g_vm_last_err_len])
+}
+
+func vmClearLastErr() {
+    g_vm_last_err_len = 0
+}
+
+func vmRecordDaemonExitErr(exit_code: i32, log_path: str) uses /fs:ro {
+    var code_b: [24]u8
+    let cn = vmPutU64Dec(code_b[..], (if exit_code < 0 { 0u64 } else { exit_code as u64 }))
+    var p = vmCopyStr(g_vm_last_err[..], "cells-vm-zygote exited early (code ")
+    p += vmCopy(g_vm_last_err[p..g_vm_last_err.len], code_b[0..cn])
+    p += vmCopyStr(g_vm_last_err[p..g_vm_last_err.len], ")")
+
+    var lbuf: [256]u8
+    var lgot: usize = 0
+    if vmIsRegularFile(log_path) {
+        let lfd = fs.open_ro(log_path)
+        if lfd.err == 0 && lfd.val >= 0 {
+            lgot = fs.pread(lfd.val, 0u64, lbuf[..]) ?? 0usize
+            fs.close(lfd.val)
+        }
+    }
+    while lgot > 0 && (lbuf[lgot - 1] == 10u8 || lbuf[lgot - 1] == 13u8 || lbuf[lgot - 1] == 32u8) {
+        lgot -= 1
+    }
+    for k in 0..lgot {
+        if lbuf[k] == 10u8 || lbuf[k] == 13u8 { lbuf[k] = 32u8 }
+    }
+    if lgot > 0 {
+        p += vmCopyStr(g_vm_last_err[p..g_vm_last_err.len], ": ")
+        p += vmCopy(g_vm_last_err[p..g_vm_last_err.len], lbuf[0..lgot])
+    }
+    p += vmCopyStr(g_vm_last_err[p..g_vm_last_err.len], " (see ")
+    p += vmCopyStr(g_vm_last_err[p..g_vm_last_err.len], log_path)
+    p += vmCopyStr(g_vm_last_err[p..g_vm_last_err.len], ")")
+    g_vm_last_err_len = p
+}
+
 func vmEffectiveMemMb(spec: &RunSpec) -> u64 {
     var mem_mb: u64 = 256u64
     if spec.limits.memory_bytes > 0 {
@@ -1361,7 +1444,7 @@ func ExecKVMCell(
     }
     if use_snap {
         let qmp_uaddr = vmMakeUnixAddr(qmp_path, g_vm_qmp_uaddr[..])
-        qmp_fd = vmDialQemuSock(qmp_uaddr, qmp_path, qpid, 500)?
+        qmp_fd = vmDialQemuSock(qmp_uaddr, qmp_path, qpid, 1500)?
         qmp_conn.fd = qmp_fd
         vmQmpHandshake(&mut qmp_conn)?
         let ts0 = clock.mono_ns()
@@ -1376,7 +1459,7 @@ func ExecKVMCell(
                 fail ERR_IO
             }
             let now_s = clock.mono_ns()
-            if now_s > ts0 && (now_s - ts0) >= 15000000000u64 {
+            if now_s > ts0 && (now_s - ts0) >= 25000000000u64 {
                 fail ERR_ETIMEDOUT
             }
             clock.sleep_ms(2)
@@ -1384,7 +1467,7 @@ func ExecKVMCell(
     }
 
     let uaddr = vmMakeUnixAddr(sock_path, g_vm_uaddr[..])
-    let sfd = vmDialQemuSock(uaddr, sock_path, qpid, 500)?
+    let sfd = vmDialQemuSock(uaddr, sock_path, qpid, 1500)?
     defer net.close(sfd)
 
     var cap_qfd: i32 = -1i32
@@ -1395,7 +1478,7 @@ func ExecKVMCell(
     if abs_fact.len > 0 {
         cap_uaddr = vmMakeUnixAddr(cap_path, g_vm_cap_uaddr[..])
         fact_uaddr = vmMakeUnixAddr(abs_fact, g_vm_fact_uaddr[..])
-        cap_qfd = vmDialQemuSock(cap_uaddr, cap_path, qpid, 200)?
+        cap_qfd = vmDialQemuSock(cap_uaddr, cap_path, qpid, 500)?
     }
     var egr_qfd: i32 = -1i32
     var egr_hfd: i32 = -1i32
@@ -1405,7 +1488,7 @@ func ExecKVMCell(
     if abs_egr.len > 0 {
         egr_uaddr = vmMakeUnixAddr(egr_path, g_vm_egr_uaddr[..])
         ehost_uaddr = vmMakeUnixAddr(abs_egr, g_vm_ehost_uaddr[..])
-        egr_qfd = vmDialQemuSock(egr_uaddr, egr_path, qpid, 200)?
+        egr_qfd = vmDialQemuSock(egr_uaddr, egr_path, qpid, 500)?
     }
     defer {
         if cap_hfd >= 0 { net.close(cap_hfd) }
@@ -1415,17 +1498,13 @@ func ExecKVMCell(
     }
 
     // 1. On snapshot restore, resume VM via QMP cont (guest is already at ready loop);
-    //    on cold boot, wait for CRPC_HELLO_READY pushed by cells-guest-init PID 1.
+    //    on cold boot, wait up to 35s for CRPC_HELLO_READY while polling QEMU liveness.
     if use_snap {
-        let _ = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"cont\"}", 5000u32)?
+        let _ = vmQmpExec(&mut qmp_conn, b"{\"execute\":\"cont\"}", 15000u32)?
         net.close(qmp_fd)
         qmp_fd = -1i32
     } else {
-        vmSockReadExact(sfd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)?
-        let hello = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
-        if hello.frame_type != wire.CRPC_HELLO_READY {
-            fail ERR_IO
-        }
+        vmWaitHelloReady(sfd, qpid, VM_HELLO_TIMEOUT_MS)?
     }
 
     // 2. Send CRPC_EXEC_REQ with exact capability, lazy-9p mount & network flags.
@@ -1649,15 +1728,36 @@ func vmPoolSendControl(sock_path: str, frame_type: u8, payload: []u8, timeout_ms
 
 func VmPoolQueryStatus(sock_path: str) -> !wire.CrpcPoolStatus uses /net:rw, /clock:ro {
     var empty: [0]u8
-    let fd = vmPoolSendControl(sock_path, wire.CRPC_POOL_STATUS, empty[..], 1000u32)?
+    let fd = vmPoolSendControl(sock_path, wire.CRPC_POOL_STATUS, empty[..], 1500u32)?
     defer net.close(fd)
-    vmSockReadExact(fd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 2000u32)?
+    vmSockReadExact(fd, g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 5000u32)?
     let rhdr = wire.DecodeCrpcHdr(g_vm_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
     guard rhdr.frame_type == wire.CRPC_POOL_STATUS && (rhdr.payload_len as usize) == wire.CRPC_POOL_STATUS_SIZE else {
         fail ERR_IO
     }
-    vmSockReadExact(fd, g_vm_status_buf[0..wire.CRPC_POOL_STATUS_SIZE], 2000u32)?
+    vmSockReadExact(fd, g_vm_status_buf[0..wire.CRPC_POOL_STATUS_SIZE], 5000u32)?
     return wire.DecodePoolStatus(g_vm_status_buf[0..wire.CRPC_POOL_STATUS_SIZE])?
+}
+
+func vmPoolDaemonPidAlive(sock_path: str) -> bool uses /fs:ro, /proc:exec {
+    var pidp_b: [560]u8
+    var pp = vmCopyStr(pidp_b[..], sock_path)
+    pp += vmCopyStr(pidp_b[pp..pidp_b.len], ".pid")
+    let pid_path = str.from_bytes(pidp_b[0..pp])
+    if !vmIsRegularFile(pid_path) { return false }
+    let fd = fs.open_ro(pid_path)
+    if fd.err != 0 || fd.val < 0 { return false }
+    var rbuf: [32]u8
+    let rn = fs.pread(fd.val, 0u64, rbuf[..]) ?? 0usize
+    fs.close(fd.val)
+    var end = rn
+    while end > 0 && (rbuf[end - 1] == 10u8 || rbuf[end - 1] == 13u8 || rbuf[end - 1] == 32u8) {
+        end -= 1
+    }
+    if end == 0 { return false }
+    let dpid = vmParseU64(str.from_bytes(rbuf[0..end])) ?? 0u64
+    if dpid <= 1u64 || dpid > 2147483647u64 { return false }
+    return proc.kill(dpid as i32, 0).err != VM_ERR_SRCH
 }
 
 func VmPoolEvict(sock_path: str, ws_dir: str) -> !void uses /net:rw, /clock:ro {
@@ -1699,6 +1799,84 @@ func VmPoolShutdown(sock_path: str) -> !void uses /fs:rw, /net:rw, /clock:ro {
     var lp = vmCopyStr(log_b[..], sock_path)
     lp += vmCopyStr(log_b[lp..log_b.len], ".log")
     fs.unlink(str.from_bytes(log_b[0..lp]))
+    var pidp_b: [560]u8
+    var pp = vmCopyStr(pidp_b[..], sock_path)
+    pp += vmCopyStr(pidp_b[pp..pidp_b.len], ".pid")
+    fs.unlink(str.from_bytes(pidp_b[0..pp]))
+}
+
+// vmAcquirePoolStartLock serializes concurrent VmPoolEnsureStarted callers on a
+// shared socket path using an atomic O_CREAT|O_EXCL lockfile (<sock>.lock) with
+// dead-PID stale recovery. Returns 1 if the caller acquired the lock, or -1 if
+// the pool became live while waiting (caller need not start another daemon).
+func vmAcquirePoolStartLock(lock_path: str, sock_path: str, max_wait_ms: u64) -> !i32 uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
+    let deadline_ns = clock.mono_ns() + max_wait_ms * 1000000u64
+    var empty_seen_ns: u64 = 0u64
+    while true {
+        if VmPoolQueryStatus(sock_path).err == 0 {
+            return -1i32
+        }
+        let ofd = fs.open_excl(lock_path, 0o600)
+        if ofd.err == 0 && ofd.val >= 0 {
+            var pbuf: [24]u8
+            let pn = vmPutU64Dec(pbuf[..], os.pid() as u64)
+            if pn < pbuf.len {
+                pbuf[pn] = 10u8
+                let _ = fs.write_fd(ofd.val, pbuf[0..pn + 1])
+            }
+            fs.close(ofd.val)
+            return 1i32
+        }
+        if ofd.err != VM_ERR_EXIST {
+            fail ofd.err
+        }
+        let now = clock.mono_ns()
+        if now >= deadline_ns {
+            fail ERR_ETIMEDOUT
+        }
+        // Refuse symlink or non-regular lockfiles immediately (fail-closed).
+        var sl_chk: [16]u8
+        if fs.readlink(lock_path, sl_chk[..]).err == 0 {
+            fail ERR_INVAL
+        }
+        if fs.exists(lock_path) && !vmIsRegularFile(lock_path) {
+            fail ERR_INVAL
+        }
+        // Inspect existing regular lockfile for dead owner PID.
+        if vmIsRegularFile(lock_path) {
+            let rfd = fs.open_ro(lock_path)
+            if rfd.err == 0 && rfd.val >= 0 {
+                var rbuf: [32]u8
+                let rn = fs.pread(rfd.val, 0u64, rbuf[..]) ?? 0usize
+                fs.close(rfd.val)
+                var end = rn
+                while end > 0 && (rbuf[end - 1] == 10u8 || rbuf[end - 1] == 13u8 || rbuf[end - 1] == 32u8) {
+                    end -= 1
+                }
+                if end > 0 {
+                    empty_seen_ns = 0u64
+                    let holder = vmParseU64(str.from_bytes(rbuf[0..end])) ?? 0u64
+                    if holder > 1u64 && holder <= 2147483647u64 {
+                        let kr = proc.kill(holder as i32, 0)
+                        if kr.err == VM_ERR_SRCH {
+                            fs.unlink(lock_path)
+                            continue
+                        }
+                    }
+                } else {
+                    if empty_seen_ns == 0u64 {
+                        empty_seen_ns = now
+                    } else if now > empty_seen_ns && (now - empty_seen_ns) >= 1000000000u64 {
+                        fs.unlink(lock_path)
+                        empty_seen_ns = 0u64
+                        continue
+                    }
+                }
+            }
+        }
+        clock.sleep_ms(25)
+    }
+    fail ERR_ETIMEDOUT
 }
 
 func VmPoolEnsureStarted(
@@ -1709,6 +1887,7 @@ func VmPoolEnsureStarted(
     mem_mb: u32,
     idle_ms: u64,
 ) -> !wire.CrpcPoolStatus uses /fs:rw, /env:ro, /proc:exec, /net:rw, /clock:ro {
+    vmClearLastErr()
     let st_now = VmPoolQueryStatus(sock_path)
     if st_now.err == 0 {
         return st_now.val
@@ -1744,12 +1923,53 @@ func VmPoolEnsureStarted(
         fs.mkdir_all(sdir)?
         let _ = fs.chmod(sdir, 0o700)
     }
+
+    var lock_b: [560]u8
+    var lkp = vmCopyStr(lock_b[..], sock_path)
+    lkp += vmCopyStr(lock_b[lkp..lock_b.len], ".lock")
+    let lock_path = str.from_bytes(lock_b[0..lkp])
+
+    let lk = vmAcquirePoolStartLock(lock_path, sock_path, 45000u64)?
+    if lk < 0 {
+        return VmPoolQueryStatus(sock_path)?
+    }
+    defer fs.unlink(lock_path)
+
+    // Re-check under the exclusive lock before unlinking or spawning.
+    let st_locked = VmPoolQueryStatus(sock_path)
+    if st_locked.err == 0 {
+        return st_locked.val
+    }
+    // If another live cells-vm-zygote owns this socket (e.g. currently busy
+    // cold-booting a slot for a concurrent caller), NEVER unlink its live socket
+    // or spawn a duplicate daemon — wait until it answers CRPC_POOL_STATUS.
+    if fs.exists(sock_path) && vmPoolDaemonPidAlive(sock_path) {
+        let live_dl = clock.mono_ns() + 45000000000u64
+        while clock.mono_ns() < live_dl {
+            let qr = VmPoolQueryStatus(sock_path)
+            if qr.err == 0 {
+                return qr.val
+            }
+            if !vmPoolDaemonPidAlive(sock_path) {
+                break
+            }
+            clock.sleep_ms(50)
+        }
+        if vmPoolDaemonPidAlive(sock_path) {
+            fail ERR_ETIMEDOUT
+        }
+    }
     fs.unlink(sock_path)
 
     var log_b: [560]u8
     var lp = vmCopyStr(log_b[..], sock_path)
     lp += vmCopyStr(log_b[lp..log_b.len], ".log")
     let log_path = str.from_bytes(log_b[0..lp])
+    var sl_log: [16]u8
+    if fs.readlink(log_path, sl_log[..]).err == 0 {
+        fail ERR_INVAL
+    }
+    fs.unlink(log_path)
 
     var slots_b: [16]u8
     var prewarm_b: [16]u8
@@ -1831,15 +2051,28 @@ func VmPoolEnsureStarted(
     if sp.err != 0 || sp.val <= 0 {
         fail ERR_IO
     }
+    let vmz_pid = sp.val
 
-    // Poll until cells-vm-zygote finishes prewarming and answers CRPC_POOL_STATUS.
-    for _ in 0..300 {
+    // Poll up to 45s for cells-vm-zygote readiness while fast-failing immediately
+    // if the daemon exits prematurely (surfacing <sock>.log diagnostics).
+    let ready_dl = clock.mono_ns() + 45000000000u64
+    while clock.mono_ns() < ready_dl {
         let qr = VmPoolQueryStatus(sock_path)
         if qr.err == 0 {
             return qr.val
         }
+        var vmz_ec: i32 = 0
+        let wr = proc.wait_nb(vmz_pid, &mut vmz_ec)
+        if wr.err == 0 && wr.val {
+            vmRecordDaemonExitErr(vmz_ec, log_path)
+            fail ERR_IO
+        }
         clock.sleep_ms(50)
     }
+    var tp = vmCopyStr(g_vm_last_err[..], "cells-vm-zygote readiness timed out (see ")
+    tp += vmCopyStr(g_vm_last_err[tp..g_vm_last_err.len], log_path)
+    tp += vmCopyStr(g_vm_last_err[tp..g_vm_last_err.len], ")")
+    g_vm_last_err_len = tp
     fail ERR_ETIMEDOUT
 }
 
@@ -1953,22 +2186,25 @@ func ExecKVMWarm(
     g_vm_pool_req.envc = ec as u16
 
     let plen = wire.EncodePoolReq(&g_vm_pool_req, g_vm_pool_buf[..])?
+    vmClearLastErr()
     // Fast path: dial warm pool directly (saving a status round-trip); auto-start only on miss.
     var fdr = vmPoolSendControl(sock_path, wire.CRPC_POOL_EXEC, g_vm_pool_buf[0..plen], 5000u32)
     if fdr.err != 0 {
-        let init_prewarm = if spec.snapshot_name.len > 0 { 0u32 } else { 1u32 }
+        // Skip prewarming an empty ws="" slot when bootstrapping for a workspace or snapshot
+        // (avoids wasting a 2 GiB --kuda cold boot that won't match abs_ws).
+        let init_prewarm = if spec.snapshot_name.len > 0 || abs_ws.len > 0 { 0u32 } else { 1u32 }
         let _ = VmPoolEnsureStarted(sock_path, 2u32, init_prewarm, abs_tc.len > 0, 0u32, 0u64)?
         fdr = vmPoolSendControl(sock_path, wire.CRPC_POOL_EXEC, g_vm_pool_buf[0..plen], 5000u32)
     }
     let fd = fdr?
     defer net.close(fd)
 
-    var read_timeout: u32 = 35000u32
+    var read_timeout: u32 = 75000u32
     if timeout_ms > 0 {
         if timeout_ms >= 3600000 {
-            read_timeout = 3605000u32
+            read_timeout = 3645000u32
         } else {
-            read_timeout = (timeout_ms + 15000) as u32
+            read_timeout = (timeout_ms + 45000) as u32
         }
     }
     var out_pos: usize = 0

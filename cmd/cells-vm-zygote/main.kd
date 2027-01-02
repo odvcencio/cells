@@ -5,7 +5,10 @@
 // org.cells.egress.0). Strictly allocs=0 audited via `kuda run build.kd -- facts`.
 pkg main
 
-import cells.wire
+import (
+    cells.wire
+    std.fs as sfs
+)
 
 const (
     VMZ_MAX_SLOTS: usize = 4
@@ -14,6 +17,7 @@ const (
     VMZ_REQ_HDR_LEN: usize = 144
     VMZ_REQ_MAX: usize = 2192
     VMZ_NET_NONE: i32 = 0
+    VMZ_HELLO_TIMEOUT_MS: u64 = 35000u64
 
     VMZ_POLLIN: u16 = 1
     VMZ_POLLERR: u16 = 8
@@ -23,6 +27,7 @@ const (
     VMZ_EOF_REOPEN_NS: u64 = 15000000u64
 
     ERR_NOENT: i32 = 2
+    ERR_SRCH: i32 = 3
     ERR_IO: i32 = 5
     ERR_AGAIN: i32 = 11
     ERR_EAGAIN: i32 = 11
@@ -92,6 +97,8 @@ var g_boot_seq: u64 = 0u64
 
 var g_sock_buf: [512]u8
 var g_sock_len: usize = 0
+var g_pid_path_buf: [560]u8
+var g_pid_path_len: usize = 0
 var g_kernel_buf: [512]u8
 var g_kernel_len: usize = 0
 var g_qemu_buf: [512]u8
@@ -128,6 +135,8 @@ var g_qmp_line: [4096]u8
 var g_qmp_cmd: [1024]u8
 var g_meta_buf: [2048]u8
 var g_snap_meta: SnapMeta
+var g_tmp_list: [131072]u8
+var g_sub_list: [4096]u8
 
 var g_chardev_rpc: [256]u8
 var g_chardev_cap: [256]u8
@@ -442,6 +451,137 @@ func vmzDestroyAllSlots() uses /fs:rw, /net:rw, /proc:exec, /clock:ro {
         if g_slots[i].active || g_slots[i].qpid > 0 || g_slots[i].run_dir_len > 0 {
             vmzDestroySlot(i)
         }
+    }
+}
+
+func vmzIsRealDir(path: str) -> bool uses /fs:ro {
+    if !fs.exists(path) { return false }
+    var lbuf: [16]u8
+    if fs.readlink(path, lbuf[..]).err == 0 { return false }
+    let mr = fs.mode(path)
+    if mr.err != 0 { return false }
+    return (mr.val & 0o170000) == 0o040000
+}
+
+// vmzParseStalePoolPid extracts <pid> from "cells-vmpool-<pid>-<ns>".
+// Returns 0 if the name does not strictly match that pattern.
+func vmzParseStalePoolPid(name: []u8) -> i32 {
+    let pfx = b"cells-vmpool-"
+    if !vmzHasPrefix(name, pfx) || name.len <= pfx.len + 2 { return 0 }
+    var pos = pfx.len
+    var pid: u64 = 0u64
+    var pid_digits: usize = 0
+    while pos < name.len && name[pos] != 45u8 {
+        let b = name[pos]
+        if b < 48u8 || b > 57u8 { return 0 }
+        let d = (b - 48u8) as u64
+        if pid > 214748364u64 { return 0 }
+        pid = pid * 10u64 + d
+        pid_digits += 1
+        pos += 1
+    }
+    if pid_digits == 0 || pos >= name.len || name[pos] != 45u8 { return 0 }
+    pos += 1
+    var ns_digits: usize = 0
+    while pos < name.len {
+        let b = name[pos]
+        if b < 48u8 || b > 57u8 { return 0 }
+        ns_digits += 1
+        pos += 1
+    }
+    if ns_digits == 0 || pid <= 1u64 || pid > 2147483647u64 { return 0 }
+    return pid as i32
+}
+
+// vmzPruneStaleRunDirs safely removes leftover /tmp/cells-vmpool-<pid>-<ns>
+// directories belonging to already-dead cells-vm-zygote PIDs (e.g. killed via
+// SIGKILL/SIGHUP). Never touches live PIDs, other users' dirs, or symlinks.
+func vmzPruneStaleRunDirs() uses /fs:rw, /proc:exec {
+    let lr = fs.list("/tmp", g_tmp_list[..])
+    if lr.err != 0 || lr.val == 0 { return }
+    let my_pid = os.pid() as i32
+    var it: sfs.DirIter
+    sfs.DirStart(&mut it, g_tmp_list[0..lr.val])
+    var dir_b: [256]u8
+    var sub_b: [320]u8
+    var f_b: [384]u8
+    while true {
+        let nxt = sfs.DirNext(&mut it)
+        guard nxt != none else { break }
+        let entry = nxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+        let pid = vmzParseStalePoolPid(entry.name)
+        if pid <= 1 || pid == my_pid { continue }
+        // Only prune if kill(pid, 0) confirms ESRCH (process definitely dead).
+        let kr = proc.kill(pid, 0)
+        if kr.err != ERR_SRCH { continue }
+
+        let dn = vmzJoin("/tmp", entry.name.as_str(), dir_b[..])
+        let dpath = str.from_bytes(dir_b[0..dn])
+        if !vmzIsRealDir(dpath) { continue }
+
+        let slr = fs.list(dpath, g_sub_list[..])
+        if slr.err == 0 && slr.val > 0 {
+            var sit: sfs.DirIter
+            sfs.DirStart(&mut sit, g_sub_list[0..slr.val])
+            while true {
+                let snxt = sfs.DirNext(&mut sit)
+                guard snxt != none else { break }
+                let se = snxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+                let sname = se.name.as_str()
+                if sname == "." || sname == ".." { continue }
+                let sn = vmzJoin(dpath, sname, sub_b[..])
+                let spath = str.from_bytes(sub_b[0..sn])
+                if !vmzIsRealDir(spath) { continue }
+                if sname == "empty" {
+                    let _ = fs.chmod(spath, 0o700)
+                    let _ = fs.rmdir(spath)
+                } else if se.name.len >= 3 && se.name[0] == 115u8 {
+                    let files: [5]str = ["rpc.sock", "cap.sock", "egr.sock", "qmp.sock", "con.log"]
+                    for fi in 0..5 {
+                        let fn_len = vmzJoin(spath, files[fi], f_b[..])
+                        fs.unlink(str.from_bytes(f_b[0..fn_len]))
+                    }
+                    let _ = fs.rmdir(spath)
+                }
+            }
+        }
+        let _ = fs.rmdir(dpath)
+    }
+}
+
+// vmzWaitHelloReady waits up to timeout_ms for PID-1 cells-guest-init's 16-byte
+// CRPC_HELLO_READY header while polling proc.wait_nb(qpid) every 250ms so a
+// crashed QEMU fails immediately instead of waiting out the full boot budget.
+func vmzWaitHelloReady(rpc_fd: i32, qpid: i32, timeout_ms: u64) -> !void uses /net:rw, /proc:exec, /clock:ro {
+    let deadline_ns = clock.mono_ns() + timeout_ms * 1000000u64
+    var got: usize = 0
+    var pfds: [1]i32 = [rpc_fd]
+    var pev: [1]u16 = [VMZ_POLLIN]
+    var pout: [1]u16 = [0u16]
+    while got < wire.CRPC_FRAME_HDR_SIZE {
+        let now = clock.mono_ns()
+        if now >= deadline_ns { fail ERR_ETIMEDOUT }
+        var ec: i32 = 0
+        let wr = proc.wait_nb(qpid, &mut ec)
+        if wr.err != 0 || wr.val { fail ERR_IO }
+
+        let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
+        let wait_ms = if rem_ms > 250u64 { 250u32 } else { rem_ms as u32 }
+        pout[0] = 0u16
+        let pr = net.poll(pfds[..], pev[..], pout[..], wait_ms)
+        if pr.err != 0 || pr.val == 0 { continue }
+        if (pout[0] & (VMZ_POLLERR | VMZ_POLLNVAL)) != 0u16 { fail ERR_IO }
+        if (pout[0] & (VMZ_POLLIN | VMZ_POLLHUP)) != 0u16 {
+            let rr = net.try_read(rpc_fd, g_hdr_buf[got..wire.CRPC_FRAME_HDR_SIZE])
+            if rr.err == ERR_EAGAIN { continue }
+            if rr.err != 0 { fail rr.err }
+            if rr.val == 0 { fail ERR_IO }
+            got += rr.val
+        }
+    }
+    let dh = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+    if dh.err != 0 || dh.val.frame_type != wire.CRPC_HELLO_READY {
+        fail ERR_IO
     }
 }
 
@@ -856,7 +996,7 @@ func vmzBootSlotCore(
     g_slots[idx].qpid = qpr.val
 
     if incoming_snap.len > 0 {
-        let qfd = vmzDialQemu(qmp_sock, g_slots[idx].qpid, 500, g_uaddr_qmp[..])
+        let qfd = vmzDialQemu(qmp_sock, g_slots[idx].qpid, 1500, g_uaddr_qmp[..])
         if qfd.err != 0 { vmzDestroySlot(idx); fail qfd.err }
         defer net.close(qfd.val)
         var qc = QmpConn.{ fd: qfd.val, rx_pos: 0, rx_len: 0 }
@@ -874,44 +1014,42 @@ func vmzBootSlotCore(
             let wr = proc.wait_nb(g_slots[idx].qpid, &mut ec)
             if wr.err != 0 || wr.val { vmzDestroySlot(idx); fail ERR_IO }
             let now = clock.mono_ns()
-            if now > t0 && (now - t0) >= 15000000000u64 { vmzDestroySlot(idx); fail ERR_ETIMEDOUT }
+            if now > t0 && (now - t0) >= 25000000000u64 { vmzDestroySlot(idx); fail ERR_ETIMEDOUT }
             clock.sleep_ms(2)
         }
 
-        let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 200, g_uaddr_a[..])
-        if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
-        g_slots[idx].rpc_fd = rfd.val
-
-        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 200, g_uaddr_b[..])
-        if cfd2.err != 0 { vmzDestroySlot(idx); fail cfd2.err }
-        g_slots[idx].cap_fd = cfd2.val
-
-        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 200, g_uaddr_c[..])
-        if efd2.err != 0 { vmzDestroySlot(idx); fail efd2.err }
-        g_slots[idx].egr_fd = efd2.val
-
-        let cr = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 5000u32)
-        if cr.err != 0 { vmzDestroySlot(idx); fail cr.err }
-    } else {
         let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 500, g_uaddr_a[..])
         if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
         g_slots[idx].rpc_fd = rfd.val
 
-        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 200, g_uaddr_b[..])
+        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 500, g_uaddr_b[..])
         if cfd2.err != 0 { vmzDestroySlot(idx); fail cfd2.err }
         g_slots[idx].cap_fd = cfd2.val
 
-        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 200, g_uaddr_c[..])
+        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 500, g_uaddr_c[..])
         if efd2.err != 0 { vmzDestroySlot(idx); fail efd2.err }
         g_slots[idx].egr_fd = efd2.val
 
-        // Wait for PID-1 cells-guest-init CRPC_HELLO_READY handshake.
-        let hr = vmzReadExact(g_slots[idx].rpc_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 10000u32)
-        if hr.err != 0 { vmzDestroySlot(idx); fail hr.err }
-        let dh = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
-        if dh.err != 0 || dh.val.frame_type != wire.CRPC_HELLO_READY {
+        let cr = vmzQmpExec(&mut qc, b"{\"execute\":\"cont\"}", 15000u32)
+        if cr.err != 0 { vmzDestroySlot(idx); fail cr.err }
+    } else {
+        let rfd = vmzDialQemu(rpc_sock, g_slots[idx].qpid, 1500, g_uaddr_a[..])
+        if rfd.err != 0 { vmzDestroySlot(idx); fail rfd.err }
+        g_slots[idx].rpc_fd = rfd.val
+
+        let cfd2 = vmzDialQemu(cap_sock, g_slots[idx].qpid, 500, g_uaddr_b[..])
+        if cfd2.err != 0 { vmzDestroySlot(idx); fail cfd2.err }
+        g_slots[idx].cap_fd = cfd2.val
+
+        let efd2 = vmzDialQemu(egr_sock, g_slots[idx].qpid, 500, g_uaddr_c[..])
+        if efd2.err != 0 { vmzDestroySlot(idx); fail efd2.err }
+        g_slots[idx].egr_fd = efd2.val
+
+        // Wait up to 35s for PID-1 cells-guest-init CRPC_HELLO_READY while polling QEMU liveness.
+        let hr = vmzWaitHelloReady(g_slots[idx].rpc_fd, g_slots[idx].qpid, VMZ_HELLO_TIMEOUT_MS)
+        if hr.err != 0 {
             vmzDestroySlot(idx)
-            fail ERR_IO
+            fail hr.err
         }
     }
 
@@ -1954,12 +2092,35 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 1
     }
     let _ = fs.chmod(empty_dir, 0o500)
+    // Safely prune any stale /tmp/cells-vmpool-<deadpid>-* dirs from prior killed daemons.
+    vmzPruneStaleRunDirs()
     defer {
         vmzDestroyAllSlots()
         let _ = fs.chmod(empty_dir, 0o700)
         let _ = fs.rmdir(empty_dir)
         let _ = fs.rmdir(base_run)
         fs.unlink(sock_path)
+        if g_pid_path_len > 0 {
+            fs.unlink(str.from_bytes(g_pid_path_buf[0..g_pid_path_len]))
+        }
+    }
+
+    // Write <sock>.pid atomically (0600, O_CREAT|O_EXCL — never follows symlinks)
+    // so concurrent starters can detect a live daemon even while busy booting a slot.
+    var pp = vmzCopyStr(g_pid_path_buf[..], sock_path)
+    pp += vmzCopyStr(g_pid_path_buf[pp..g_pid_path_buf.len], ".pid")
+    g_pid_path_len = pp
+    let pid_path = str.from_bytes(g_pid_path_buf[0..g_pid_path_len])
+    fs.unlink(pid_path)
+    let pfd = fs.open_excl(pid_path, 0o600)
+    if pfd.err == 0 && pfd.val >= 0 {
+        var mypid_b: [24]u8
+        let mpn = vmzPutU64Dec(mypid_b[..], os.pid() as u64)
+        if mpn < mypid_b.len {
+            mypid_b[mpn] = 10u8
+            let _ = fs.write_fd(pfd.val, mypid_b[0..mpn + 1])
+        }
+        fs.close(pfd.val)
     }
 
     // Prewarm default airgapped microVM slot(s) before listening so callers see instant readiness.

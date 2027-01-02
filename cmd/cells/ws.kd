@@ -818,7 +818,12 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         let _ = fs.write_fd(1, g_stdout[0..stdout_len])
     }
     if rr.err != 0 {
-        eprintln("cells ws run: failed (errno {})", rr.err)
+        let detail = runtime.VmPoolLastError()
+        if detail.len > 0 {
+            eprintln("cells ws run: failed (errno {}): {}", rr.err, detail)
+        } else {
+            eprintln("cells ws run: failed (errno {})", rr.err)
+        }
         return 125
     }
     return rr.val.exit_code

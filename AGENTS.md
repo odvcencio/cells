@@ -1,4 +1,4 @@
-# AGENTS.md — Contributing to Cells (`v0.10.0`, pure Kuda `0.25.0`)
+# AGENTS.md — Contributing to Cells (`v0.10.1`, pure Kuda `0.25.0`)
 
 Work incrementally: understand, implement, verify, report. Check `git status` before and after every change.
 
@@ -30,7 +30,7 @@ Work incrementally: understand, implement, verify, report. Check `git status` be
 
 | Path | Role |
 |---|---|
-| `kuda.toml` | Package manifest (`cells v0.10.0`) and `[capabilities]` allowlist |
+| `kuda.toml` | Package manifest (`cells v0.10.1`) and `[capabilities]` allowlist |
 | `build.kd` | Pure-Kuda build, `--facts` zero-alloc audit (`amd64` + `arm64`), and test driver |
 | `format/` | `CELLBIN\x01` v1 header, profiles (`edge`/`dev`/`ci`), packer, verifier, unpacker |
 | `seccomp/` | Zero-alloc cBPF filter builder (`x86_64` + `arm64` host and guest filters) and `proc.cell_seccomp` installer |

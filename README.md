@@ -1,8 +1,8 @@
-# Cells (`github.com/odvcencio/cells` `v0.10.0`)
+# Cells (`github.com/odvcencio/cells` `v0.10.1`)
 
 **Cells** is a 100% pure-Kuda, zero-allocation micro-runtime and sealed artifact toolchain for autonomous code editing and hardware-isolated sandboxed verification.
 
-Version `0.10.0` builds cleanly on pure Kuda (`0.25.0`, `edition = "2026"`) across both `linux/amd64` and `linux/arm64` (with all 5 dataplane binaries strictly `allocs=0` on both architectures) and adds **QEMU QMP VM memory-snapshots & fast restore** (`cells vm-pool snapshot|snapshots|snapshot-rm`, `cells run --tier=2 --snapshot <name>`, `cells ws run --tier=2 --snapshot <name>`, restoring virgin hardware microVMs in ~314 ms vs ~1000 ms cold boot with zero secret carryover, alongside ~16–18 ms warm pool reuse), plus **full multi-arch `linux/arm64` KVM support** (`qemu-system-aarch64`, `-M virt,gic-version=max`, `console=ttyAMA0`, ARM64 guest cBPF seccomp).
+Version `0.10.1` builds cleanly on pure Kuda (`0.25.0`, `edition = "2026"`) across both `linux/amd64` and `linux/arm64` (with all 5 dataplane binaries strictly `allocs=0` on both architectures) and hardens warm KVM pool reliability under heavy host contention (35 s cold-boot handshake with live QEMU exit detection, immediate fast-fail on early daemon exit with `<sock>.log` diagnostics, atomic `O_CREAT|O_EXCL` + live-PID startup serialization on shared `vm-pool.sock`, zero wasted 2 GiB slot-0 prewarm on workspace runs, and safe dead-PID `/tmp/cells-vmpool-*` pruning), building on `v0.10.0` QEMU QMP memory-snapshots and multi-arch `linux/arm64` KVM support.
 
 ## Honest Support Matrix (`cells doctor` / `cells backends`)
 
