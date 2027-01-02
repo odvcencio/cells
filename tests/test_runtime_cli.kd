@@ -1921,10 +1921,23 @@ test "cells_policy_derive_diff_and_live_enforcement_tier1_tier2" {
     let df_tight: [7]str = ["policy", "diff", vmz_json, pure_json, "--max-delta", "none", "--json"]
     assert(runCmd("dist/cells", df_tight[..], out[..], &mut n) == 0, "removing capabilities (tightening) must exit 0 under --max-delta none")
 
-    // 3. Fail-closed validation: symlink policy, tampered policy_sha256, symlink --synth-ctl (incl. trailing '/').
+    // 3. Fail-closed validation: symlink policy, forged policy (omitted sha256 / contradicting declared_uses),
+    //    tampered policy_sha256, symlink --synth-ctl (leaf, trailing '/', and ancestor symlink parent).
     assert(fs.symlink(pure_json, sym_pol).err == 0)
     let bad_sym: [7]str = ["run", "--tier=1", "--cap-policy", sym_pol, "--", "/bin/true", ""]
     assert(runCmd("dist/cells", bad_sym[0..6], out[..], &mut n) == 2, "symlink --cap-policy must fail closed")
+
+    var forged_b: [220]u8
+    var nosha_b: [220]u8
+    let forged_json = format(forged_b[..], "{tdir}/forged.json").unwrap_or("")
+    let nosha_json = format(nosha_b[..], "{tdir}/nosha.json").unwrap_or("")
+    assert(fs.write_file(forged_json, b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false,\"allow_write\":true,\"allow_exec\":true,\"allow_env\":false,\"declared_uses\":[\"/fs:ro\"]}\n").err == 0)
+    let bad_forged: [7]str = ["run", "--tier=1", "--cap-policy", forged_json, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_forged[0..6], out[..], &mut n) == 2, "forged allow_* contradicting declared_uses must fail closed")
+
+    assert(fs.write_file(nosha_json, b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false,\"allow_write\":false,\"allow_exec\":false,\"allow_env\":false,\"declared_uses\":[]}\n").err == 0)
+    let bad_nosha: [7]str = ["run", "--tier=1", "--cap-policy", nosha_json, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_nosha[0..6], out[..], &mut n) == 2, "policy omitting mandatory policy_sha256 must fail closed")
 
     assert(fs.write_file(tamp_json, b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false,\"allow_write\":true,\"allow_exec\":false,\"allow_env\":false,\"cap_flags\":5,\"declared_uses\":[],\"syscalls\":[],\"policy_sha256\":\"95e068c36a83dca5b50fcdedf9353362532cc7b481f83bc1c3e5f27358d16d01\"}\n").err == 0)
     let bad_tamp: [7]str = ["run", "--tier=1", "--cap-policy", tamp_json, "--", "/bin/true", ""]
@@ -1933,6 +1946,13 @@ test "cells_policy_derive_diff_and_live_enforcement_tier1_tier2" {
     assert(fs.symlink(ws_dir, sym_ctl).err == 0)
     let bad_ctl: [7]str = ["run", "--tier=1", "--synth-ctl", sym_ctl_slash, "--", "/bin/true", ""]
     assert(runCmd("dist/cells", bad_ctl[0..6], out[..], &mut n) != 0, "symlink --synth-ctl (with trailing slash) must fail closed")
+
+    var sym_child_b: [240]u8
+    var ws_esc_b: [240]u8
+    let sym_ctl_child = format(sym_child_b[..], "{sym_ctl}/nested_ctl").unwrap_or("")
+    let ws_esc_dir = format(ws_esc_b[..], "{ws_dir}/nested_ctl").unwrap_or("")
+    let bad_anc: [7]str = ["run", "--tier=1", "--synth-ctl", sym_ctl_child, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_anc[0..6], out[..], &mut n) != 0 && !fs.exists(ws_esc_dir), "ancestor symlink in --synth-ctl must fail closed without creating target")
 
     // 4. Live Tier-1 enforcement: env scrubbing + Landlock RO workspace + no-exec + --synth-ctl!
     let t1_env: [10]str = ["run", "--tier=1", "--cap-policy", pure_json, "--workspace", ws_dir, "--env", "SECRET_T1=hide_me", "--", "/usr/bin/env"]
@@ -1975,6 +1995,26 @@ test "cells_policy_derive_diff_and_live_enforcement_tier1_tier2" {
         var ev2_buf: [256]u8
         let ev2_n = readSmallFile(ev2_path, ev2_buf[..])
         assert(ev2_buf[0..ev2_n].as_str() == "ev_t2 ok\n", "Tier-2 synth-ctl events must be sanitized")
+
+        // Tier-2 direct execution of a pure binary on 9p (/workspace/sub_bin) under allow_exec=false
+        // must succeed via fd-pinned Landlock rule while subprocess exec remains denied!
+        var sb_src_b: [240]u8
+        var sb_bin_b: [240]u8
+        var sb_pol_b: [240]u8
+        let sb_src = format(sb_src_b[..], "{tdir}/sub_bin.kd").unwrap_or("")
+        let sb_bin = format(sb_bin_b[..], "{ws_dir}/sub_bin").unwrap_or("")
+        let sb_pol = format(sb_pol_b[..], "{tdir}/sub_pol.json").unwrap_or("")
+        assert(fs.write_file(sb_src, b"pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"PURE_9P_DIRECT_OK\")\n    return 0\n}\n").err == 0)
+        let kexe = os.env("KUDA_BIN") ?? "kuda"
+        let kb_args: [4]str = ["build", "-o", sb_bin, sb_src]
+        if runCmd(kexe, kb_args[..], out[..], &mut n) == 0 {
+            let dp_sb: [5]str = ["policy", "derive", sb_src, "-o", sb_pol]
+            assert(runCmd("dist/cells", dp_sb[..], out[..], &mut n) == 0)
+            let t2_dir: [9]str = ["run", "--tier=2", "--min-tier=2", "--cap-policy", sb_pol, "--workspace", ws_dir, "--", "/workspace/sub_bin"]
+            assert(runCmdLong("dist/cells", t2_dir[..], out[..], &mut n) == 0 && str.contains(out[0..n].as_str(), "PURE_9P_DIRECT_OK"), "Tier-2 direct 9p pure binary must execute under allow_exec=false")
+            let t2_sub: [11]str = ["run", "--tier=2", "--min-tier=2", "--cap-policy", sb_pol, "--workspace", ws_dir, "--", "/bin/sh", "-c", "/workspace/sub_bin"]
+            assert(runCmdLong("dist/cells", t2_sub[..], out[..], &mut n) != 0, "Tier-2 child subprocess exec of /workspace/sub_bin must stay denied under allow_exec=false")
+        }
     }
 
     // 6. Verify `cells ws run --cap-policy` also enforces read-only Landlock & env scrub on named workspaces.
@@ -2086,7 +2126,17 @@ test "cells_ws_checkpoint_fork_and_cellmount_synth9p_factotum_live" {
         assert(runCmdWithEnv("dist/cells", rm_a[..], wenv[..], 10000u64, out[..], &mut n) == 0)
     }
 
-    // 3. Live zero-alloc `cells-cellmount serve9p --synth --factotum-sock` over stdio 9P2000.L frames!
+    // 3. Verify `cells-cellmount serve9p --policy-file` rejects FIFOs immediately (never hangs) + live 9P2000.L Factotum signing!
+    var fifo_b: [240]u8
+    let fifo_path = format(fifo_b[..], "{tdir}/pol.fifo").unwrap_or("")
+    let mkf_a: [1]str = [fifo_path]
+    if runCmd("/usr/bin/mkfifo", mkf_a[..], out[..], &mut n) == 0 {
+        let t_f0 = clock.mono_ns()
+        let bad_fifo: [5]str = ["serve9p", "--synth", "--policy-file", fifo_path, base_dir]
+        assert(runCmd("dist/cells-cellmount", bad_fifo[..], out[..], &mut n) != 0, "cells-cellmount --policy-file FIFO must fail closed")
+        assert(((clock.mono_ns() - t_f0) / 1000000u64) < 2000u64, "cells-cellmount --policy-file FIFO must fail immediately without hanging")
+    }
+
     fs.unlink(fact_sock)
     let fact_lfd = net.listen(fact_uaddr)?
     defer net.close(fact_lfd)

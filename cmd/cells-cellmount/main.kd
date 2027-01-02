@@ -66,6 +66,22 @@ func parseU64CM(text: str) -> ?u64 {
     return some(v)
 }
 
+func cmHasSymlinkComponent(path: str) -> bool uses /fs:ro {
+    let pb = path.bytes()
+    if pb.len == 0 { return true }
+    var end = pb.len
+    while end > 1 && pb[end - 1] == 47u8 { end -= 1 }
+    var lb: [16]u8
+    var i: usize = 0
+    while i < end {
+        if pb[i] == 47u8 && i > 0 {
+            if fs.readlink(pb[0..i].as_str(), lb[..]).err == 0 { return true }
+        }
+        i += 1
+    }
+    return fs.readlink(pb[0..end].as_str(), lb[..]).err == 0
+}
+
 func serve9pStdio(
     root_dir: str,
     synth_on: bool,
@@ -83,9 +99,13 @@ func serve9pStdio(
     if synth_on {
         cap9p.SynthEnable(&mut g_vfs)
         if policy_file.len > 0 {
-            var lb: [16]u8
-            if fs.readlink(policy_file, lb[..]).err == 0 {
+            if cmHasSymlinkComponent(policy_file) {
                 eprintln("cells-cellmount: symlink policy file rejected")
+                return 1
+            }
+            let mr = fs.mode(policy_file)
+            if mr.err != 0 || (mr.val & cap9p.MODE_TYPE_MASK) != cap9p.MODE_REG {
+                eprintln("cells-cellmount: policy file must be a regular file: {}", policy_file)
                 return 1
             }
             let pfd = fs.open_ro(policy_file)

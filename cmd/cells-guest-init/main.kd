@@ -252,6 +252,37 @@ func parseHexMask(s: str) -> u16 {
     return 0u16
 }
 
+func is9pGuestPath(p: str) -> bool {
+    return str.starts_with(p, "/workspace/") || str.starts_with(p, "/toolchain/") || str.starts_with(p, "/kuda-cache/")
+}
+
+func fmtProcFdPath(fd: i32, mut dst: []mut u8) -> usize {
+    let pfx = b"/proc/self/fd/"
+    var p: usize = 0
+    for i in 0..pfx.len {
+        dst[p] = pfx[i]
+        p += 1
+    }
+    var tmp: [16]u8
+    var n: usize = 0
+    var x = fd as u64
+    if x == 0u64 {
+        dst[p] = 48u8
+        return p + 1
+    }
+    while x > 0u64 && n < 16 {
+        tmp[n] = (48u64 + (x % 10u64)) as u8
+        x = x / 10u64
+        n += 1
+    }
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = tmp[n]
+        p += 1
+    }
+    return p
+}
+
 // runConfinedChild runs as `/init --exec-confined <mask_hex> <bin> [args...]`.
 // Defense-in-depth per-exec confinement inside the guest microVM:
 //   1. Fails closed on Landlock (abi <= 0 -> exit 71), strips MAKE_CHAR|MAKE_BLOCK
@@ -276,6 +307,21 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         g_exec_args[extra_n] = os.argv(i)
         extra_n += 1
         i += 1
+    }
+
+    // Pin 9p binaries via an open fd (/proc/self/fd/<fd>) when allow_exec=false so
+    // v9fs (cache=none) cannot evict/revalidate the inode between Landlock cell_allow
+    // and execve, while still denying all subprocess execs of /workspace/* & /toolchain/*.
+    var exec_target = bin
+    var pin_fd: i32 = -1i32
+    var fd_path_buf: [64]u8
+    if cap_no_exec && is9pGuestPath(bin) {
+        let op = fs.open_ro(bin)
+        if op.err == 0 && op.val >= 0 {
+            pin_fd = op.val
+            let fn_len = fmtProcFdPath(pin_fd, fd_path_buf[..])
+            exec_target = fd_path_buf[0..fn_len].as_str()
+        }
     }
 
     // 1. Fail-closed Landlock confinement (never fail open if ABI unavailable).
@@ -306,7 +352,7 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
     allowGuestPath(rules, "/toolchain", ro_exec)
     allowGuestPath(rules, "/kuda-cache", LANDLOCK_NOEXEC_RO_RIGHTS)
     allowGuestPath(rules, "/proc", LANDLOCK_NOEXEC_RO_RIGHTS)
-    allowGuestPath(rules, bin, LANDLOCK_FILE_RO_EXEC)
+    allowGuestPath(rules, exec_target, LANDLOCK_FILE_RO_EXEC)
     if cap_ro {
         allowGuestPath(rules, "/tmp", ro_exec)
         if (cap_mask & 4u16) != 0u16 {
@@ -358,7 +404,8 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         return 71
     }
 
-    let ex = proc.exec(bin, g_exec_args[0..extra_n])
+    let ex = proc.exec(exec_target, g_exec_args[0..extra_n])
+    if pin_fd >= 0 { fs.close(pin_fd) }
     if ex.err != 0 {
         return 127
     }
@@ -430,10 +477,14 @@ func ensureGuestMounts(req_flags: u16) -> bool uses /fs:rw, /proc:exec {
         let ro_pol: [4]str = ["mount", "-o", "remount,bind,ro", "/cells-ctl/policy"]
         let b_bud: [5]str = ["mount", "-o", "bind", "/cells-ctl/budget", "/cells-ctl/budget"]
         let ro_bud: [4]str = ["mount", "-o", "remount,bind,ro", "/cells-ctl/budget"]
-        let _ = proc.run("/bin/busybox", b_pol[..], b"", m_out[..], &mut m_len, 2000)
-        let _ = proc.run("/bin/busybox", ro_pol[..], b"", m_out[..], &mut m_len, 2000)
-        let _ = proc.run("/bin/busybox", b_bud[..], b"", m_out[..], &mut m_len, 2000)
-        let _ = proc.run("/bin/busybox", ro_bud[..], b"", m_out[..], &mut m_len, 2000)
+        let r1 = proc.run("/bin/busybox", b_pol[..], b"", m_out[..], &mut m_len, 2000)
+        if r1.err != 0 || r1.val != 0 { return false }
+        let r2 = proc.run("/bin/busybox", ro_pol[..], b"", m_out[..], &mut m_len, 2000)
+        if r2.err != 0 || r2.val != 0 { return false }
+        let r3 = proc.run("/bin/busybox", b_bud[..], b"", m_out[..], &mut m_len, 2000)
+        if r3.err != 0 || r3.val != 0 { return false }
+        let r4 = proc.run("/bin/busybox", ro_bud[..], b"", m_out[..], &mut m_len, 2000)
+        if r4.err != 0 || r4.val != 0 { return false }
         g_ctl_mounted = true
     }
     return true

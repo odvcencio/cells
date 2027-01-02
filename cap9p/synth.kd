@@ -101,6 +101,23 @@ func synthIsSymlink(path: str) -> bool uses /fs:ro {
     return fs.readlink(path, lb[..]).err == 0
 }
 
+func synthHasSymlinkComponent(path: str) -> bool uses /fs:ro {
+    let pb = path.bytes()
+    if pb.len == 0 { return true }
+    var end = pb.len
+    while end > 1 && pb[end - 1] == BYTE_SLASH {
+        end -= 1
+    }
+    var i: usize = 0
+    while i < end {
+        if pb[i] == BYTE_SLASH && i > 0 {
+            if synthIsSymlink(pb[0..i].as_str()) { return true }
+        }
+        i += 1
+    }
+    return synthIsSymlink(pb[0..end].as_str())
+}
+
 func synthValidHostPath(path: str, max_len: usize) -> bool {
     let pb = path.bytes()
     if pb.len == 0 || pb.len > max_len { return false }
@@ -167,7 +184,7 @@ func SynthSetBudgetMicros(limit_micros: u64, spent_micros: u64) {
 // Refuses symlinks and non-regular files fail-closed.
 func SynthSetBudgetFile(path: str) -> !void uses /fs:ro {
     guard synthValidHostPath(path, 511) else { fail ERRNO_EINVAL as i32 }
-    if synthIsSymlink(path) { fail ERRNO_EACCES as i32 }
+    if synthHasSymlinkComponent(path) { fail ERRNO_EACCES as i32 }
     let mr = fs.mode(path)?
     guard (mr & MODE_TYPE_MASK) == MODE_REG else { fail ERRNO_EINVAL as i32 }
     g_synth.budget_file_len = synthCopyBytes(g_synth.budget_file[..], path.bytes())
@@ -177,7 +194,7 @@ func SynthSetBudgetFile(path: str) -> !void uses /fs:ro {
 // writes are persisted. Refuses symlinks and non-regular files fail-closed.
 func SynthSetEventsLog(path: str) -> !void uses /fs:ro {
     guard synthValidHostPath(path, 511) else { fail ERRNO_EINVAL as i32 }
-    if synthIsSymlink(path) { fail ERRNO_EACCES as i32 }
+    if synthHasSymlinkComponent(path) { fail ERRNO_EACCES as i32 }
     if fs.exists(path) {
         let mr = fs.mode(path)?
         guard (mr & MODE_TYPE_MASK) == MODE_REG else { fail ERRNO_EINVAL as i32 }
@@ -189,7 +206,7 @@ func SynthSetEventsLog(path: str) -> !void uses /fs:ro {
 // Validates non-symlink S_IFSOCK and Unix sun_path length <= 107.
 func SynthSetFactotumSock(sock_path: str) -> !void uses /fs:ro {
     guard synthValidHostPath(sock_path, 107) else { fail ERRNO_EINVAL as i32 }
-    if synthIsSymlink(sock_path) { fail ERRNO_EACCES as i32 }
+    if synthHasSymlinkComponent(sock_path) { fail ERRNO_EACCES as i32 }
     let mr = fs.mode(sock_path)?
     guard (mr & MODE_TYPE_MASK) == MODE_SOCK else { fail ERRNO_EINVAL as i32 }
     g_synth.fact_sock_len = synthCopyBytes(g_synth.fact_sock[..], sock_path.bytes())

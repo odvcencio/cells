@@ -148,8 +148,27 @@ func polIsSymlink(path: str) -> bool uses /fs:ro {
     return fs.readlink(path, lb[..]).err == 0
 }
 
+func polHasSymlinkComponent(path: str) -> bool uses /fs:ro {
+    let pb = path.bytes()
+    if pb.len == 0 { return true }
+    var end = pb.len
+    while end > 1 && pb[end - 1] == 47u8 {
+        end -= 1
+    }
+    var i: usize = 0
+    while i < end {
+        if pb[i] == 47u8 {
+            if i > 0 && polIsSymlink(pb[0..i].as_str()) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return polIsSymlink(pb[0..end].as_str())
+}
+
 func polIsRegFile(path: str) -> bool uses /fs:ro {
-    if path.len == 0 || polIsSymlink(path) { return false }
+    if path.len == 0 || polHasSymlinkComponent(path) { return false }
     let mr = fs.mode(path)
     if mr.err != 0 { return false }
     return (mr.val & 0o170000) == 0o100000
@@ -161,7 +180,7 @@ func polReadRegFile(path: str, mut dst: []mut u8) -> !usize uses /fs:ro {
     for i in 0..pb.len {
         guard pb[i] != 0u8 else { fail ERR_INVAL }
     }
-    guard !polIsSymlink(path) else { fail ERR_ACCES }
+    guard !polHasSymlinkComponent(path) else { fail ERR_ACCES }
     let mr = fs.mode(path)?
     guard (mr & 0o170000) == 0o100000 else { fail ERR_INVAL }
     let fd = fs.open_ro(path)?
@@ -370,7 +389,8 @@ func polParseStrictBool(obj: []u8, key: []u8) -> !bool {
 }
 
 // ParsePolicyJSON strictly validates a cells.policy/v1 JSON document, failing
-// closed on missing required fields or tampered policy_sha256.
+// closed on missing required fields (including declared_uses & policy_sha256),
+// forged allow_* booleans contradicting declared_uses, or tampered hashes.
 func ParsePolicyJSON(data: []u8, out: &mut CapPolicy) -> !void {
     polInit(out)
     let sch_sp = json.Field(data, b"schema")
@@ -381,10 +401,10 @@ func ParsePolicyJSON(data: []u8, out: &mut CapPolicy) -> !void {
         fail ERR_INVAL
     }
 
-    out.allow_net = polParseStrictBool(data, b"allow_net")?
-    out.allow_write = polParseStrictBool(data, b"allow_write")?
-    out.allow_exec = polParseStrictBool(data, b"allow_exec")?
-    out.allow_env = polParseStrictBool(data, b"allow_env")?
+    let want_net = polParseStrictBool(data, b"allow_net")?
+    let want_write = polParseStrictBool(data, b"allow_write")?
+    let want_exec = polParseStrictBool(data, b"allow_exec")?
+    let want_env = polParseStrictBool(data, b"allow_env")?
 
     let pkg_sp = json.Field(data, b"package")
     if pkg_sp.err == 0 {
@@ -396,9 +416,19 @@ func ParsePolicyJSON(data: []u8, out: &mut CapPolicy) -> !void {
         let ur = json.UnescapeString(data[src_sp.val.start..src_sp.val.end], tmp[..])
         if ur.err == 0 { out.source_len = polCopyBytes(out.source[..], ur.val) }
     }
+
+    // Require explicit declared_uses array and verify allow_* booleans match it (no forged capabilities).
+    let du_sp = json.Field(data, b"declared_uses")
+    if du_sp.err != 0 { fail ERR_INVAL }
+    let du_ait = json.NewArrIter(data[du_sp.val.start..du_sp.val.end])
+    if du_ait.err != 0 { fail ERR_INVAL }
     polExtractStrArr(data, b"declared_uses", out.uses_list[..], &mut out.uses_count)
     polExtractStrArr(data, b"syscalls", out.syscalls[..], &mut out.syscalls_count)
 
+    polDeriveBoolsFromUses(out)
+    if out.allow_net != want_net || out.allow_write != want_write || out.allow_exec != want_exec || out.allow_env != want_env {
+        fail ERR_PERM
+    }
     polRecomputeFlagsAndHash(out)
 
     let cf_sp = json.Field(data, b"cap_flags")
@@ -409,15 +439,15 @@ func ParsePolicyJSON(data: []u8, out: &mut CapPolicy) -> !void {
         }
     }
 
+    // policy_sha256 is mandatory and must match canonical digest in constant time.
     let sha_sp = json.Field(data, b"policy_sha256")
-    if sha_sp.err == 0 {
-        let su = json.UnescapeString(data[sha_sp.val.start..sha_sp.val.end], tmp[..])
-        if su.err != 0 || su.val.len != 64 || !isLowerHex64(su.val) {
-            fail ERR_INVAL
-        }
-        if out.sha256_len != 64 || !crypto.ConstTimeEq(out.sha256[..], su.val) {
-            fail ERR_PERM
-        }
+    if sha_sp.err != 0 { fail ERR_INVAL }
+    let su = json.UnescapeString(data[sha_sp.val.start..sha_sp.val.end], tmp[..])
+    if su.err != 0 || su.val.len != 64 || !isLowerHex64(su.val) {
+        fail ERR_INVAL
+    }
+    if out.sha256_len != 64 || !crypto.ConstTimeEq(out.sha256[..], su.val) {
+        fail ERR_PERM
     }
 }
 
@@ -650,7 +680,8 @@ func SynthCtlPrepare(
     guard !str.contains(abs_dir, "/../") && !str.ends_with(abs_dir, "/..") else {
         fail ERR_INVAL
     }
-    guard !polIsSymlink(abs_dir) else { fail ERR_ACCES }
+    // Reject symlinks anywhere along ancestor components OR final leaf before mkdir_all/writes.
+    guard !polHasSymlinkComponent(abs_dir) else { fail ERR_ACCES }
     if fs.exists(abs_dir) {
         let mr = fs.mode(abs_dir)?
         guard (mr & 0o170000) == 0o040000 else { fail ERR_INVAL }
