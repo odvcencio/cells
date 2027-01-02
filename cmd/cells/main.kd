@@ -1,4 +1,4 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.10.0 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.10.1 (pure-Kuda).
 pkg main
 
 import (
@@ -489,7 +489,12 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         let _ = fs.write_fd(1, g_stdout[0..stdout_len])
     }
     if rr.err != 0 {
-        eprintln("cells run: failed (errno {})", rr.err)
+        let detail = runtime.VmPoolLastError()
+        if detail.len > 0 {
+            eprintln("cells run: failed (errno {}): {}", rr.err, detail)
+        } else {
+            eprintln("cells run: failed (errno {})", rr.err)
+        }
         return 125
     }
     return rr.val.exit_code
@@ -855,7 +860,12 @@ func cmdVmPool(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:
     if sub == "up" {
         let st = runtime.VmPoolEnsureStarted(sock_path, slots, prewarm, use_kuda, mem_mb, idle_ms)
         if st.err != 0 {
-            eprintln("cells vm-pool up: failed (errno {})", st.err)
+            let detail = runtime.VmPoolLastError()
+            if detail.len > 0 {
+                eprintln("cells vm-pool up: failed (errno {}): {}", st.err, detail)
+            } else {
+                eprintln("cells vm-pool up: failed (errno {})", st.err)
+            }
             return 1
         }
         println(
@@ -1024,7 +1034,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.10.0 (pure-Kuda)")
+        println("cells 0.10.1 (pure-Kuda)")
         return 0
     }
     if cmd == "doctor" {

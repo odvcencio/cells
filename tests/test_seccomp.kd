@@ -90,7 +90,7 @@ func evalSeccompBPF(insns: []u64, arch: u32, nr: u32, arg0: u32, arg1: u32) -> u
     return 0
 }
 
-func waitChildExit(pid: i32) -> i32 {
+func waitChildExit(pid: i32) -> i32 uses /proc:exec, /proc/fork:ctl, /clock:ro {
     var status: i32 = -1
     for _ in 0..500 {
         let res = proc.try_wait(pid)
@@ -106,7 +106,7 @@ func waitChildExit(pid: i32) -> i32 {
     return status
 }
 
-func test_seccomp_x86_64_exact_lengths_and_structure() {
+func test_seccomp_x86_64_exact_lengths_and_structure() uses /io/stdout:wo {
     var none_buf: [128]u64
     let n_none = seccomp.BuildFilterX86_64(seccomp.NET_NONE, true, true, none_buf[..]).unwrap_or(0)
     assert(n_none == 52, "NET_NONE must emit exact 52 instructions")
@@ -151,7 +151,7 @@ func test_seccomp_x86_64_exact_lengths_and_structure() {
     println("PASS seccomp_x86_64_exact_lengths_and_structure")
 }
 
-func test_seccomp_x86_64_semantics_eval() {
+func test_seccomp_x86_64_semantics_eval() uses /io/stdout:wo {
     var none_buf: [128]u64
     let n_none = seccomp.BuildFilterX86_64(seccomp.NET_NONE, true, true, none_buf[..]).unwrap_or(0)
     let none_prog = none_buf[0..n_none]
@@ -192,7 +192,7 @@ func test_seccomp_x86_64_semantics_eval() {
     println("PASS seccomp_x86_64_semantics_eval")
 }
 
-func test_seccomp_arm64_valid_forward_jumps() {
+func test_seccomp_arm64_valid_forward_jumps() uses /io/stdout:wo {
     var buf: [128]u64
     let n = seccomp.BuildFilterArm64(seccomp.NET_NONE, true, true, buf[..]).unwrap_or(0)
     assert(n > 0, "ARM64 filter must be non-empty")
@@ -210,7 +210,7 @@ func test_seccomp_arm64_valid_forward_jumps() {
     println("PASS seccomp_arm64_valid_forward_jumps")
 }
 
-func test_seccomp_guest_filters_x86_64_and_arm64() {
+func test_seccomp_guest_filters_x86_64_and_arm64() uses /io/stdout:wo {
     let eperm = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_EPERM
     let enosys = seccomp.SECCOMP_RET_ERRNO | seccomp.LINUX_ENOSYS
 
@@ -280,7 +280,7 @@ func test_seccomp_guest_filters_x86_64_and_arm64() {
     println("PASS seccomp_guest_filters_x86_64_and_arm64")
 }
 
-func test_seccomp_live_kernel_net_none() {
+func test_seccomp_live_kernel_net_none() uses /io/stdout:wo, /proc:exec, /proc/fork:ctl, /net:rw, /clock:ro {
     let pid = proc.fork().unwrap_or(-1)
     assert(pid >= 0, "proc.fork must succeed")
     if pid == 0 {
@@ -309,7 +309,7 @@ func test_seccomp_live_kernel_net_none() {
     println("PASS seccomp_live_kernel_net_none")
 }
 
-func test_seccomp_live_kernel_block_getpid() {
+func test_seccomp_live_kernel_block_getpid() uses /io/stdout:wo, /proc:exec, /proc/fork:ctl, /clock:ro {
     let pid = proc.fork().unwrap_or(-1)
     assert(pid >= 0, "proc.fork must succeed")
     if pid == 0 {

@@ -2,6 +2,17 @@
 
 All notable changes to Cells are documented in this file.
 
+## [0.10.1] - 2027-01-02
+
+### Fixed
+
+- **Warm KVM pool cold-boot timeout under heavy host CPU load (`cmd/cells-vm-zygote/main.kd`, `runtime/vm_runner.kd`)**: raised cold-boot `CRPC_HELLO_READY` wait from 10 s to 35 s (`vmzWaitHelloReady` / `vmWaitHelloReady`) while polling `proc.wait_nb(qpid)` every 250 ms so slow loaded boots succeed cleanly and crashed QEMU processes fail immediately; widened QEMU socket dial windows cleanly (`15 s` RPC/QMP, `5 s` cap/egress).
+- **`VmPoolEnsureStarted` fast-fail + diagnostics (`runtime/vm_runner.kd`, `cmd/cells/main.kd`, `cmd/cells/ws.kd`)**: readiness loop now checks `proc.wait_nb(vmz_pid)` on every tick so an early daemon exit fails immediately (instead of hanging 15 s+ returning opaque `errno 110`) and surfaces the `<sock>.log` error excerpt via `runtime.VmPoolLastError()`.
+- **Workspace warm-pool startup efficiency & concurrency (`runtime/vm_runner.kd`, `cmd/cells-vm-zygote/main.kd`)**:
+  - `ExecKVMWarm` now sets `init_prewarm = 0` when bootstrapping a pool for a workspace (`abs_ws.len > 0`), eliminating the wasted 2 GiB empty-workspace slot-0 boot on `cells ws run --tier=2 --warm --kuda`.
+  - Serialized concurrent `VmPoolEnsureStarted` callers on shared sockets (including default `~/.cache/cells/vm/vm-pool.sock`) via atomic `O_CREAT|O_EXCL` `<sock>.lock` with dead-PID stale recovery, symlink fail-closed refusal, and live `<sock>.pid` daemon ownership verification so parallel callers never unlink each other's live socket or spawn duplicate daemons.
+  - Added zero-alloc `vmzPruneStaleRunDirs()` on `cells-vm-zygote` startup to safely clean up leftover `/tmp/cells-vmpool-<deadpid>-*` directories from previously killed daemons (`kill(pid, 0) == ESRCH`, real non-symlink dir checks).
+
 ## [0.10.0] - 2027-01-01
 
 ### Added
