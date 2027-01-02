@@ -1,0 +1,752 @@
+// runtime.policy — compiler-derived least-privilege sandbox policies
+// (cells.policy/v1), capability delta diffing, and synthetic control-dir prep.
+pkg runtime
+
+import (
+    cells.wire
+    std.crypto
+    std.hex
+    std.json
+)
+
+const (
+    MAX_POLICY_USES: usize = 64
+    MAX_POLICY_SYSCALLS: usize = 128
+    MAX_POLICY_STR: usize = 64
+    MAX_POLICY_JSON: usize = 524288
+    MAX_SYNTH_EVENTS_BYTES: usize = 65536
+)
+
+struct PolicyStr {
+    buf: [64]u8,
+    len: usize,
+}
+
+struct CapPolicy {
+    pkg_name: [64]u8,
+    pkg_len: usize,
+    source: [256]u8,
+    source_len: usize,
+    allow_net: bool,
+    allow_write: bool,
+    allow_exec: bool,
+    allow_env: bool,
+    cap_flags: u32,
+    uses_list: [64]PolicyStr,
+    uses_count: usize,
+    syscalls: [128]PolicyStr,
+    syscalls_count: usize,
+    sha256: [64]u8,
+    sha256_len: usize,
+}
+
+struct CapDiff {
+    added: [64]PolicyStr,
+    added_count: usize,
+    removed: [64]PolicyStr,
+    removed_count: usize,
+    net_escalated: bool,
+    write_escalated: bool,
+    exec_escalated: bool,
+    env_escalated: bool,
+    allowed: bool,
+    before_sha256: [64]u8,
+    after_sha256: [64]u8,
+}
+
+var g_pol_raw_buf: [524288]u8
+var g_pol_ev_buf: [65536]u8
+
+func polCopyBytes(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+func polCopyStr(mut dst: []mut u8, s: str) -> usize {
+    return polCopyBytes(dst, s.bytes())
+}
+
+func polAppendBytes(mut dst: []mut u8, pos: usize, src: []u8) -> !usize {
+    if pos + src.len > dst.len { fail ERR_EOVERFLOW }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func polAppendStr(mut dst: []mut u8, pos: usize, s: str) -> !usize {
+    return polAppendBytes(dst, pos, s.bytes())
+}
+
+func polAppendJsonEscaped(mut dst: []mut u8, pos: usize, s: []u8) -> !usize {
+    var p = polAppendBytes(dst, pos, b"\"")?
+    for i in 0..s.len {
+        let c = s[i]
+        if c == 34u8 {
+            p = polAppendBytes(dst, p, b"\\\"")?
+        } else if c == 92u8 {
+            p = polAppendBytes(dst, p, b"\\\\")?
+        } else if c == 10u8 {
+            p = polAppendBytes(dst, p, b"\\n")?
+        } else if c == 13u8 {
+            p = polAppendBytes(dst, p, b"\\r")?
+        } else if c == 9u8 {
+            p = polAppendBytes(dst, p, b"\\t")?
+        } else if c >= 32u8 && c < 127u8 {
+            if p >= dst.len { fail ERR_EOVERFLOW }
+            dst[p] = c
+            p += 1
+        }
+    }
+    return polAppendBytes(dst, p, b"\"")?
+}
+
+func polAppendU64(mut dst: []mut u8, pos: usize, v: u64) -> !usize {
+    var tmp: [24]u8
+    var n: usize = 0
+    var x = v
+    if x == 0u64 {
+        return polAppendBytes(dst, pos, b"0")?
+    }
+    while x > 0u64 {
+        tmp[n] = (48u64 + (x % 10u64)) as u8
+        x = x / 10u64
+        n += 1
+    }
+    var p = pos
+    while n > 0 {
+        n -= 1
+        if p >= dst.len { fail ERR_EOVERFLOW }
+        dst[p] = tmp[n]
+        p += 1
+    }
+    return p
+}
+
+func polCmpBytes(a: []u8, b: []u8) -> i32 {
+    var n = a.len
+    if b.len < n { n = b.len }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+func polEqBytes(a: []u8, b: []u8) -> bool {
+    return polCmpBytes(a, b) == 0
+}
+
+func polIsSymlink(path: str) -> bool uses /fs:ro {
+    var lb: [16]u8
+    return fs.readlink(path, lb[..]).err == 0
+}
+
+func polIsRegFile(path: str) -> bool uses /fs:ro {
+    if path.len == 0 || polIsSymlink(path) { return false }
+    let mr = fs.mode(path)
+    if mr.err != 0 { return false }
+    return (mr.val & 0o170000) == 0o100000
+}
+
+func polReadRegFile(path: str, mut dst: []mut u8) -> !usize uses /fs:ro {
+    let pb = path.bytes()
+    guard pb.len > 0 else { fail ERR_INVAL }
+    for i in 0..pb.len {
+        guard pb[i] != 0u8 else { fail ERR_INVAL }
+    }
+    guard !polIsSymlink(path) else { fail ERR_ACCES }
+    let mr = fs.mode(path)?
+    guard (mr & 0o170000) == 0o100000 else { fail ERR_INVAL }
+    let fd = fs.open_ro(path)?
+    defer fs.close(fd)
+    let fsz = fs.fsize(fd)?
+    guard fsz <= (dst.len as u64) else { fail ERR_EFBIG }
+    var pos: usize = 0
+    var off: u64 = 0u64
+    while pos < dst.len {
+        let n = fs.pread(fd, off, dst[pos..dst.len])?
+        if n == 0 { break }
+        pos += n
+        off += n as u64
+    }
+    return pos
+}
+
+func polInit(p: &mut CapPolicy) {
+    p.pkg_len = 0
+    p.source_len = 0
+    p.allow_net = false
+    p.allow_write = false
+    p.allow_exec = false
+    p.allow_env = false
+    p.cap_flags = wire.CAP_FLAG_ENFORCE
+    p.uses_count = 0
+    p.syscalls_count = 0
+    p.sha256_len = 0
+}
+
+func polAddUnique(mut arr: []mut PolicyStr, count: &mut usize, item: []u8) {
+    if item.len == 0 || item.len > MAX_POLICY_STR { return }
+    for i in 0..item.len {
+        if item[i] < 32u8 || item[i] >= 127u8 { return }
+    }
+    for i in 0..(*count) {
+        if polEqBytes(arr[i].buf[0..arr[i].len], item) { return }
+    }
+    if *count >= arr.len { return }
+    let idx = *count
+    arr[idx].len = polCopyBytes(arr[idx].buf[..], item)
+    *count = idx + 1
+}
+
+func polSortStrs(mut arr: []mut PolicyStr, count: usize) {
+    for i in 1..count {
+        let key = arr[i]
+        var j = i
+        while j > 0 && polCmpBytes(arr[j - 1].buf[0..arr[j - 1].len], key.buf[0..key.len]) > 0 {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = key
+    }
+}
+
+func polRecomputeFlagsAndHash(p: &mut CapPolicy) {
+    polSortStrs(p.uses_list[..], p.uses_count)
+    polSortStrs(p.syscalls[..], p.syscalls_count)
+    var cf: u32 = wire.CAP_FLAG_ENFORCE
+    if p.allow_net { cf = cf | wire.CAP_FLAG_ALLOW_NET }
+    if p.allow_write { cf = cf | wire.CAP_FLAG_ALLOW_WRITE }
+    if p.allow_exec { cf = cf | wire.CAP_FLAG_ALLOW_EXEC }
+    if p.allow_env { cf = cf | wire.CAP_FLAG_ALLOW_ENV }
+    p.cap_flags = cf
+
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    crypto.Sha256Update(&mut st, b"cells.policy/v1\n")
+    crypto.Sha256Update(&mut st, if p.allow_net { b"net=1\n" } else { b"net=0\n" })
+    crypto.Sha256Update(&mut st, if p.allow_write { b"write=1\n" } else { b"write=0\n" })
+    crypto.Sha256Update(&mut st, if p.allow_exec { b"exec=1\n" } else { b"exec=0\n" })
+    crypto.Sha256Update(&mut st, if p.allow_env { b"env=1\n" } else { b"env=0\n" })
+    crypto.Sha256Update(&mut st, b"uses=")
+    for i in 0..p.uses_count {
+        if i > 0 { crypto.Sha256Update(&mut st, b",") }
+        crypto.Sha256Update(&mut st, p.uses_list[i].buf[0..p.uses_list[i].len])
+    }
+    crypto.Sha256Update(&mut st, b"\nsyscalls=")
+    for i in 0..p.syscalls_count {
+        if i > 0 { crypto.Sha256Update(&mut st, b",") }
+        crypto.Sha256Update(&mut st, p.syscalls[i].buf[0..p.syscalls[i].len])
+    }
+    crypto.Sha256Update(&mut st, b"\n")
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hr = hex.Encode(dig.bytes[..], p.sha256[..])
+    if hr.err == 0 && hr.val == 64 {
+        p.sha256_len = 64
+    } else {
+        p.sha256_len = 0
+    }
+}
+
+func polDeriveBoolsFromUses(p: &mut CapPolicy) {
+    p.allow_net = false
+    p.allow_write = false
+    p.allow_exec = false
+    p.allow_env = false
+    for i in 0..p.uses_count {
+        let u = p.uses_list[i].buf[0..p.uses_list[i].len].as_str()
+        if u == "/net" || str.starts_with(u, "/net:") || str.starts_with(u, "/net/") {
+            p.allow_net = true
+        }
+        if str.starts_with(u, "/fs") && (str.ends_with(u, ":rw") || str.ends_with(u, ":wo")) {
+            p.allow_write = true
+        }
+        if u == "/proc:exec" || u == "/proc/fork:ctl" || str.starts_with(u, "/proc:exec") || str.starts_with(u, "/proc/fork") {
+            p.allow_exec = true
+        }
+        if u == "/env" || str.starts_with(u, "/env:") || str.starts_with(u, "/env/") {
+            p.allow_env = true
+        }
+    }
+}
+
+func polExtractStrArr(obj: []u8, key: []u8, mut dst: []mut PolicyStr, count: &mut usize) {
+    let fsp = json.Field(obj, key)
+    if fsp.err != 0 { return }
+    let arr_raw = obj[fsp.val.start..fsp.val.end]
+    let ait_r = json.NewArrIter(arr_raw)
+    if ait_r.err != 0 { return }
+    var ait = ait_r.val
+    var tmp: [128]u8
+    while true {
+        let nxt = ait.Next()
+        if nxt.err != 0 || nxt.val.len == 0 { break }
+        let ur = json.UnescapeString(nxt.val, tmp[..])
+        if ur.err == 0 && ur.val.len > 0 {
+            polAddUnique(dst, count, ur.val)
+        }
+    }
+}
+
+// DerivePolicyFromCapsJSON parses `kuda explain --caps --json` output into a
+// deterministic least-privilege cells.policy/v1 CapPolicy.
+func DerivePolicyFromCapsJSON(data: []u8, source_label: str, out: &mut CapPolicy) -> !void {
+    polInit(out)
+    let has_caps = json.Field(data, b"capabilities").err == 0
+    let has_cg = json.Field(data, b"call_graph").err == 0
+    guard has_caps || has_cg else {
+        fail ERR_INVAL
+    }
+    var tmp: [256]u8
+    let pkg_sp = json.Field(data, b"package")
+    if pkg_sp.err == 0 {
+        let ur = json.UnescapeString(data[pkg_sp.val.start..pkg_sp.val.end], tmp[..])
+        if ur.err == 0 {
+            out.pkg_len = polCopyBytes(out.pkg_name[..], ur.val)
+        }
+    }
+    let path_sp = json.Field(data, b"path")
+    if path_sp.err == 0 {
+        let ur = json.UnescapeString(data[path_sp.val.start..path_sp.val.end], tmp[..])
+        if ur.err == 0 {
+            out.source_len = polCopyBytes(out.source[..], ur.val)
+        }
+    }
+    if out.source_len == 0 && source_label.len > 0 {
+        out.source_len = polCopyStr(out.source[..], source_label)
+    }
+
+    if has_caps {
+        let csp_r = json.Field(data, b"capabilities")
+        if csp_r.err != 0 { fail ERR_INVAL }
+        let csp = csp_r.val
+        let ait_r = json.NewArrIter(data[csp.start..csp.end])
+        if ait_r.err != 0 { fail ERR_INVAL }
+        var ait = ait_r.val
+        while true {
+            let nxt = ait.Next()
+            if nxt.err != 0 { fail ERR_INVAL }
+            if nxt.val.len == 0 { break }
+            polExtractStrArr(nxt.val, b"uses", out.uses_list[..], &mut out.uses_count)
+        }
+    }
+
+    if has_cg {
+        let gsp_r = json.Field(data, b"call_graph")
+        if gsp_r.err != 0 { fail ERR_INVAL }
+        let gsp = gsp_r.val
+        let ait_r = json.NewArrIter(data[gsp.start..gsp.end])
+        if ait_r.err != 0 { fail ERR_INVAL }
+        var ait = ait_r.val
+        while true {
+            let nxt = ait.Next()
+            if nxt.err != 0 { fail ERR_INVAL }
+            if nxt.val.len == 0 { break }
+            polExtractStrArr(nxt.val, b"declared_uses", out.uses_list[..], &mut out.uses_count)
+            polExtractStrArr(nxt.val, b"transitive_uses", out.uses_list[..], &mut out.uses_count)
+            polExtractStrArr(nxt.val, b"syscalls", out.syscalls[..], &mut out.syscalls_count)
+        }
+    }
+
+    polDeriveBoolsFromUses(out)
+    polRecomputeFlagsAndHash(out)
+}
+
+func polParseStrictBool(obj: []u8, key: []u8) -> !bool {
+    let sp = json.Field(obj, key)
+    if sp.err != 0 { fail ERR_INVAL }
+    let v = obj[sp.val.start..sp.val.end]
+    if polEqBytes(v, b"true") { return true }
+    if polEqBytes(v, b"false") { return false }
+    fail ERR_INVAL
+}
+
+// ParsePolicyJSON strictly validates a cells.policy/v1 JSON document, failing
+// closed on missing required fields or tampered policy_sha256.
+func ParsePolicyJSON(data: []u8, out: &mut CapPolicy) -> !void {
+    polInit(out)
+    let sch_sp = json.Field(data, b"schema")
+    if sch_sp.err != 0 { fail ERR_INVAL }
+    var tmp: [256]u8
+    let sch_u = json.UnescapeString(data[sch_sp.val.start..sch_sp.val.end], tmp[..])
+    if sch_u.err != 0 || !polEqBytes(sch_u.val, b"cells.policy/v1") {
+        fail ERR_INVAL
+    }
+
+    out.allow_net = polParseStrictBool(data, b"allow_net")?
+    out.allow_write = polParseStrictBool(data, b"allow_write")?
+    out.allow_exec = polParseStrictBool(data, b"allow_exec")?
+    out.allow_env = polParseStrictBool(data, b"allow_env")?
+
+    let pkg_sp = json.Field(data, b"package")
+    if pkg_sp.err == 0 {
+        let ur = json.UnescapeString(data[pkg_sp.val.start..pkg_sp.val.end], tmp[..])
+        if ur.err == 0 { out.pkg_len = polCopyBytes(out.pkg_name[..], ur.val) }
+    }
+    let src_sp = json.Field(data, b"source")
+    if src_sp.err == 0 {
+        let ur = json.UnescapeString(data[src_sp.val.start..src_sp.val.end], tmp[..])
+        if ur.err == 0 { out.source_len = polCopyBytes(out.source[..], ur.val) }
+    }
+    polExtractStrArr(data, b"declared_uses", out.uses_list[..], &mut out.uses_count)
+    polExtractStrArr(data, b"syscalls", out.syscalls[..], &mut out.syscalls_count)
+
+    polRecomputeFlagsAndHash(out)
+
+    let cf_sp = json.Field(data, b"cap_flags")
+    if cf_sp.err == 0 {
+        let cr = json.ReadU64(data[cf_sp.val.start..cf_sp.val.end])
+        if cr.err != 0 || (cr.val as u32) != out.cap_flags {
+            fail ERR_PERM
+        }
+    }
+
+    let sha_sp = json.Field(data, b"policy_sha256")
+    if sha_sp.err == 0 {
+        let su = json.UnescapeString(data[sha_sp.val.start..sha_sp.val.end], tmp[..])
+        if su.err != 0 || su.val.len != 64 || !isLowerHex64(su.val) {
+            fail ERR_INVAL
+        }
+        if out.sha256_len != 64 || !crypto.ConstTimeEq(out.sha256[..], su.val) {
+            fail ERR_PERM
+        }
+    }
+}
+
+// LoadCapPolicyFile loads and strictly validates a cells.policy/v1 file.
+// Refuses symlinks, non-regular files, malformed JSON, and tampered hashes.
+func LoadCapPolicyFile(path: str, out: &mut CapPolicy) -> !void uses /fs:ro {
+    let n = polReadRegFile(path, g_pol_raw_buf[..])?
+    ParsePolicyJSON(g_pol_raw_buf[0..n], out)?
+}
+
+// LoadPolicyOrCapsFile accepts either a cells.policy/v1 file or raw
+// `kuda explain --caps --json` output for `cells policy diff`.
+func LoadPolicyOrCapsFile(path: str, out: &mut CapPolicy) -> !void uses /fs:ro {
+    let n = polReadRegFile(path, g_pol_raw_buf[..])?
+    let data = g_pol_raw_buf[0..n]
+    if json.Field(data, b"schema").err == 0 {
+        ParsePolicyJSON(data, out)?
+        return
+    }
+    DerivePolicyFromCapsJSON(data, path, out)?
+}
+
+// DerivePolicyFromTarget derives a cells.policy/v1 policy from either a
+// pre-generated JSON file or a Kuda package directory / .kd source file.
+func DerivePolicyFromTarget(target: str, kuda_bin: str, out: &mut CapPolicy) -> !void uses /fs:ro, /proc:exec {
+    guard target.len > 0 else { fail ERR_INVAL }
+    if str.ends_with(target, ".json") {
+        LoadPolicyOrCapsFile(target, out)?
+        return
+    }
+    guard fs.exists(target) else { fail ERR_NOENT }
+    let eff_kuda = if kuda_bin.len > 0 { kuda_bin } else { "kuda" }
+    let args: [4]str = ["explain", "--caps", "--json", target]
+    var n: usize = 0
+    let rc = proc.run(eff_kuda, args[..], b"", g_pol_raw_buf[..], &mut n, 60000)?
+    if rc != 0 || n == 0 {
+        fail ERR_IO
+    }
+    DerivePolicyFromCapsJSON(g_pol_raw_buf[0..n], target, out)?
+}
+
+// EncodePolicyJSON serializes p as deterministic cells.policy/v1 JSON.
+func EncodePolicyJSON(p: &CapPolicy, mut out: []mut u8) -> !usize {
+    var pos: usize = 0
+    pos = polAppendStr(out, pos, "{\"schema\":\"cells.policy/v1\"")?
+    if p.pkg_len > 0 {
+        pos = polAppendStr(out, pos, ",\"package\":")?
+        pos = polAppendJsonEscaped(out, pos, p.pkg_name[0..p.pkg_len])?
+    }
+    if p.source_len > 0 {
+        pos = polAppendStr(out, pos, ",\"source\":")?
+        pos = polAppendJsonEscaped(out, pos, p.source[0..p.source_len])?
+    }
+    pos = polAppendStr(out, pos, ",\"allow_net\":")?
+    pos = polAppendStr(out, pos, if p.allow_net { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"allow_write\":")?
+    pos = polAppendStr(out, pos, if p.allow_write { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"allow_exec\":")?
+    pos = polAppendStr(out, pos, if p.allow_exec { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"allow_env\":")?
+    pos = polAppendStr(out, pos, if p.allow_env { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"cap_flags\":")?
+    pos = polAppendU64(out, pos, p.cap_flags as u64)?
+    pos = polAppendStr(out, pos, ",\"declared_uses\":[")?
+    for i in 0..p.uses_count {
+        if i > 0 { pos = polAppendStr(out, pos, ",")? }
+        pos = polAppendJsonEscaped(out, pos, p.uses_list[i].buf[0..p.uses_list[i].len])?
+    }
+    pos = polAppendStr(out, pos, "],\"syscalls\":[")?
+    for i in 0..p.syscalls_count {
+        if i > 0 { pos = polAppendStr(out, pos, ",")? }
+        pos = polAppendJsonEscaped(out, pos, p.syscalls[i].buf[0..p.syscalls[i].len])?
+    }
+    pos = polAppendStr(out, pos, "],\"policy_sha256\":")?
+    pos = polAppendJsonEscaped(out, pos, p.sha256[0..p.sha256_len])?
+    pos = polAppendStr(out, pos, "}\n")?
+    return pos
+}
+
+func polHasUse(p: &CapPolicy, item: []u8) -> bool {
+    for i in 0..p.uses_count {
+        if polEqBytes(p.uses_list[i].buf[0..p.uses_list[i].len], item) { return true }
+    }
+    return false
+}
+
+func polIsReadOnlyCap(u: str) -> bool {
+    return u == "/fs:ro" || u == "/clock:ro" || u == "/io/stdout:wo" || u == "/io/stderr:wo" || u == "/rand:ro"
+}
+
+// DiffPolicies computes exact added/removed capabilities between before and after
+// and evaluates compliance against max_delta ("none", "allow-ro", or "any").
+func DiffPolicies(before: &CapPolicy, after: &CapPolicy, max_delta: str, out: &mut CapDiff) -> !void {
+    guard max_delta == "none" || max_delta == "allow-ro" || max_delta == "any" else {
+        fail ERR_INVAL
+    }
+    out.added_count = 0
+    out.removed_count = 0
+    out.net_escalated = !before.allow_net && after.allow_net
+    out.write_escalated = !before.allow_write && after.allow_write
+    out.exec_escalated = !before.allow_exec && after.allow_exec
+    out.env_escalated = !before.allow_env && after.allow_env
+    let _ = polCopyBytes(out.before_sha256[..], before.sha256[0..before.sha256_len])
+    let _ = polCopyBytes(out.after_sha256[..], after.sha256[0..after.sha256_len])
+
+    for i in 0..after.uses_count {
+        let u = after.uses_list[i].buf[0..after.uses_list[i].len]
+        if !polHasUse(before, u) {
+            polAddUnique(out.added[..], &mut out.added_count, u)
+        }
+    }
+    for i in 0..before.uses_count {
+        let u = before.uses_list[i].buf[0..before.uses_list[i].len]
+        if !polHasUse(after, u) {
+            polAddUnique(out.removed[..], &mut out.removed_count, u)
+        }
+    }
+    polSortStrs(out.added[..], out.added_count)
+    polSortStrs(out.removed[..], out.removed_count)
+
+    let any_bool_esc = out.net_escalated || out.write_escalated || out.exec_escalated || out.env_escalated
+    if max_delta == "any" {
+        out.allowed = true
+    } else if max_delta == "none" {
+        out.allowed = out.added_count == 0 && !any_bool_esc
+    } else {
+        var ro_ok = !any_bool_esc
+        if ro_ok {
+            for i in 0..out.added_count {
+                let u = out.added[i].buf[0..out.added[i].len].as_str()
+                if !polIsReadOnlyCap(u) {
+                    ro_ok = false
+                    break
+                }
+            }
+        }
+        out.allowed = ro_ok
+    }
+}
+
+func EncodePolicyDiffJSON(d: &CapDiff, max_delta: str, mut out: []mut u8) -> !usize {
+    var pos: usize = 0
+    pos = polAppendStr(out, pos, "{\"schema\":\"cells.policy.diff/v1\",\"max_delta\":")?
+    pos = polAppendJsonEscaped(out, pos, max_delta.bytes())?
+    pos = polAppendStr(out, pos, ",\"allowed\":")?
+    pos = polAppendStr(out, pos, if d.allowed { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"net_escalated\":")?
+    pos = polAppendStr(out, pos, if d.net_escalated { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"write_escalated\":")?
+    pos = polAppendStr(out, pos, if d.write_escalated { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"exec_escalated\":")?
+    pos = polAppendStr(out, pos, if d.exec_escalated { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"env_escalated\":")?
+    pos = polAppendStr(out, pos, if d.env_escalated { "true" } else { "false" })?
+    pos = polAppendStr(out, pos, ",\"added_uses\":[")?
+    for i in 0..d.added_count {
+        if i > 0 { pos = polAppendStr(out, pos, ",")? }
+        pos = polAppendJsonEscaped(out, pos, d.added[i].buf[0..d.added[i].len])?
+    }
+    pos = polAppendStr(out, pos, "],\"removed_uses\":[")?
+    for i in 0..d.removed_count {
+        if i > 0 { pos = polAppendStr(out, pos, ",")? }
+        pos = polAppendJsonEscaped(out, pos, d.removed[i].buf[0..d.removed[i].len])?
+    }
+    pos = polAppendStr(out, pos, "],\"before_sha256\":")?
+    pos = polAppendJsonEscaped(out, pos, d.before_sha256[..])?
+    pos = polAppendStr(out, pos, ",\"after_sha256\":")?
+    pos = polAppendJsonEscaped(out, pos, d.after_sha256[..])?
+    pos = polAppendStr(out, pos, "}\n")?
+    return pos
+}
+
+// ── Synthetic control directory preparation & sanitization (--synth-ctl) ─────
+
+func synthCtlJoin(dir: str, leaf: str, mut dst: []mut u8) -> !str {
+    var p = polAppendStr(dst, 0, dir)?
+    if p > 0 && dst[p - 1] != 47u8 {
+        p = polAppendStr(dst, p, "/")?
+    }
+    p = polAppendStr(dst, p, leaf)?
+    return dst[0..p].as_str()
+}
+
+func synthCtlWriteROFile(path: str, data: []u8) -> !void uses /fs:rw {
+    guard !polIsSymlink(path) else { fail ERR_ACCES }
+    if fs.exists(path) {
+        let mr = fs.mode(path)?
+        guard (mr & 0o170000) == 0o100000 else { fail ERR_INVAL }
+        let _ = fs.chmod(path, 0o600)
+        fs.unlink(path)
+    }
+    let fd = fs.open_excl(path, 0o600)?
+    var off: u64 = 0u64
+    while (off as usize) < data.len {
+        let wr = fs.pwrite(fd, off, data[(off as usize)..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            fail ERR_IO
+        }
+        off += wr.val as u64
+    }
+    fs.close(fd)
+    let _ = fs.chmod(path, 0o444)
+}
+
+// SynthCtlPrepare initializes a symlink-confined synthetic control directory
+// containing read-only `policy` & `budget` snapshots and a write-only `events`
+// file sink. Writes the absolute events file path into ev_path_out.
+func SynthCtlPrepare(
+    dir: str,
+    tier: u8,
+    cap_flags: u32,
+    policy_sha256: str,
+    budget_micros: u64,
+    mut ev_path_out: []mut u8,
+) -> !usize uses /fs:rw, /proc:exec {
+    let db = dir.bytes()
+    guard db.len > 0 && db.len <= 440 else { fail ERR_INVAL }
+    for i in 0..db.len {
+        guard db[i] != 0u8 else { fail ERR_INVAL }
+    }
+    var abs_b: [512]u8
+    var abs_dir = shimAbsPath(dir, abs_b[..])
+    // Strip trailing slashes before readlink so symlinked dirs like "/tmp/sym/" never bypass symlink detection.
+    var ab_end = abs_dir.len
+    while ab_end > 1 && abs_b[ab_end - 1] == 47u8 {
+        ab_end -= 1
+    }
+    abs_dir = abs_b[0..ab_end].as_str()
+    guard !str.contains(abs_dir, "/../") && !str.ends_with(abs_dir, "/..") else {
+        fail ERR_INVAL
+    }
+    guard !polIsSymlink(abs_dir) else { fail ERR_ACCES }
+    if fs.exists(abs_dir) {
+        let mr = fs.mode(abs_dir)?
+        guard (mr & 0o170000) == 0o040000 else { fail ERR_INVAL }
+    } else {
+        fs.mkdir_all(abs_dir)?
+        let _ = fs.chmod(abs_dir, 0o700)
+    }
+
+    var pol_p_b: [560]u8
+    var bud_p_b: [560]u8
+    var ev_p_b: [560]u8
+    let pol_path = synthCtlJoin(abs_dir, "policy", pol_p_b[..])?
+    let bud_path = synthCtlJoin(abs_dir, "budget", bud_p_b[..])?
+    let ev_path = synthCtlJoin(abs_dir, "events", ev_p_b[..])?
+    guard !polIsSymlink(ev_path) else { fail ERR_ACCES }
+
+    let enf = (cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32
+    let a_net = !enf || (cap_flags & wire.CAP_FLAG_ALLOW_NET) != 0u32
+    let a_wr = !enf || (cap_flags & wire.CAP_FLAG_ALLOW_WRITE) != 0u32
+    let a_ex = !enf || (cap_flags & wire.CAP_FLAG_ALLOW_EXEC) != 0u32
+    let a_en = !enf || (cap_flags & wire.CAP_FLAG_ALLOW_ENV) != 0u32
+
+    var pbody: [512]u8
+    var pp: usize = 0
+    pp = polAppendStr(pbody[..], pp, "{\"schema\":\"cells.policy/v1\",\"tier\":")?
+    pp = polAppendU64(pbody[..], pp, tier as u64)?
+    pp = polAppendStr(pbody[..], pp, ",\"enforced\":")?
+    pp = polAppendStr(pbody[..], pp, if enf { "true" } else { "false" })?
+    pp = polAppendStr(pbody[..], pp, ",\"cap_flags\":")?
+    pp = polAppendU64(pbody[..], pp, cap_flags as u64)?
+    pp = polAppendStr(pbody[..], pp, ",\"allow_net\":")?
+    pp = polAppendStr(pbody[..], pp, if a_net { "true" } else { "false" })?
+    pp = polAppendStr(pbody[..], pp, ",\"allow_write\":")?
+    pp = polAppendStr(pbody[..], pp, if a_wr { "true" } else { "false" })?
+    pp = polAppendStr(pbody[..], pp, ",\"allow_exec\":")?
+    pp = polAppendStr(pbody[..], pp, if a_ex { "true" } else { "false" })?
+    pp = polAppendStr(pbody[..], pp, ",\"allow_env\":")?
+    pp = polAppendStr(pbody[..], pp, if a_en { "true" } else { "false" })?
+    if policy_sha256.len > 0 {
+        pp = polAppendStr(pbody[..], pp, ",\"policy_sha256\":")?
+        pp = polAppendJsonEscaped(pbody[..], pp, policy_sha256.bytes())?
+    }
+    pp = polAppendStr(pbody[..], pp, "}\n")?
+    synthCtlWriteROFile(pol_path, pbody[0..pp])?
+
+    var bbody: [256]u8
+    var bp: usize = 0
+    bp = polAppendStr(bbody[..], bp, "{\"limit_micros\":")?
+    bp = polAppendU64(bbody[..], bp, budget_micros)?
+    bp = polAppendStr(bbody[..], bp, ",\"spent_micros\":0,\"remaining_micros\":")?
+    bp = polAppendU64(bbody[..], bp, budget_micros)?
+    bp = polAppendStr(bbody[..], bp, "}\n")?
+    synthCtlWriteROFile(bud_path, bbody[0..bp])?
+
+    if fs.exists(ev_path) {
+        let mr = fs.mode(ev_path)?
+        guard (mr & 0o170000) == 0o100000 else { fail ERR_INVAL }
+        let _ = fs.chmod(ev_path, 0o600)
+        fs.unlink(ev_path)
+    }
+    let efd = fs.open_excl(ev_path, 0o600)?
+    fs.close(efd)
+
+    return polCopyStr(ev_path_out, ev_path)
+}
+
+// SynthCtlSanitizeEvents bounds <synth_ctl>/events to 64 KiB and scrubs NUL
+// and ASCII control characters (except '\n' and '\t') after cell execution.
+func SynthCtlSanitizeEvents(events_path: str) uses /fs:rw {
+    if events_path.len == 0 || !polIsRegFile(events_path) { return }
+    let rfd = fs.open_ro(events_path)
+    if rfd.err != 0 || rfd.val < 0 { return }
+    var total: usize = 0
+    var off: u64 = 0u64
+    while total < MAX_SYNTH_EVENTS_BYTES {
+        let rn = fs.pread(rfd.val, off, g_pol_ev_buf[total..MAX_SYNTH_EVENTS_BYTES])
+        if rn.err != 0 || rn.val == 0 { break }
+        total += rn.val
+        off += rn.val as u64
+    }
+    fs.close(rfd.val)
+    for i in 0..total {
+        let b = g_pol_ev_buf[i]
+        if b == 0u8 || b == 127u8 || (b < 32u8 && b != 10u8 && b != 9u8) {
+            g_pol_ev_buf[i] = 32u8
+        }
+    }
+    if polIsSymlink(events_path) { return }
+    let wfd = fs.open_rw(events_path)
+    if wfd.err != 0 || wfd.val < 0 { return }
+    let _ = fs.truncate(wfd.val, 0u64)
+    var woff: u64 = 0u64
+    while (woff as usize) < total {
+        let wr = fs.pwrite(wfd.val, woff, g_pol_ev_buf[(woff as usize)..total])
+        if wr.err != 0 || wr.val == 0 { break }
+        woff += wr.val as u64
+    }
+    fs.close(wfd.val)
+}

@@ -16,6 +16,7 @@ const (
 var g_vfs: cap9p.Vfs
 var g_req_buf: [65536]u8
 var g_resp_buf: [65536]u8
+var g_pol_buf: [1024]u8
 
 func readExactFd(fd: i32, mut dst: []mut u8) -> !usize uses /fs:ro {
     var got: usize = 0
@@ -51,11 +52,75 @@ func readU32LE(buf: []u8) -> u32 {
     return (buf[0] as u32) | ((buf[1] as u32) << 8u32) | ((buf[2] as u32) << 16u32) | ((buf[3] as u32) << 24u32)
 }
 
-func serve9pStdio(root_dir: str) -> i32 uses /fs:rw, /io/stderr:wo {
+func parseU64CM(text: str) -> ?u64 {
+    let bs = text.bytes()
+    if bs.len == 0 { return none }
+    var v: u64 = 0u64
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return none }
+        let d = (b - 48u8) as u64
+        if v > (18446744073709551615u64 - d) / 10u64 { return none }
+        v = v * 10u64 + d
+    }
+    return some(v)
+}
+
+func serve9pStdio(
+    root_dir: str,
+    synth_on: bool,
+    policy_file: str,
+    budget_micros: u64,
+    budget_file: str,
+    events_out: str,
+    fact_sock: str,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stderr:wo {
     let init_res = cap9p.Init(&mut g_vfs, root_dir, "")
     if init_res.err != 0 {
         eprintln("cells-cellmount: Init failed for {} (errno {})", root_dir, init_res.err)
         return 1
+    }
+    if synth_on {
+        cap9p.SynthEnable(&mut g_vfs)
+        if policy_file.len > 0 {
+            var lb: [16]u8
+            if fs.readlink(policy_file, lb[..]).err == 0 {
+                eprintln("cells-cellmount: symlink policy file rejected")
+                return 1
+            }
+            let pfd = fs.open_ro(policy_file)
+            if pfd.err != 0 || pfd.val < 0 {
+                eprintln("cells-cellmount: failed opening policy file {}", policy_file)
+                return 1
+            }
+            let pn = fs.pread(pfd.val, 0u64, g_pol_buf[..]) ?? 0usize
+            fs.close(pfd.val)
+            if pn > 0 {
+                cap9p.SynthSetPolicy(g_pol_buf[0..pn])
+            }
+        }
+        cap9p.SynthSetBudgetMicros(budget_micros, 0u64)
+        if budget_file.len > 0 {
+            let br = cap9p.SynthSetBudgetFile(budget_file)
+            if br.err != 0 {
+                eprintln("cells-cellmount: invalid --budget-file (errno {})", br.err)
+                return 1
+            }
+        }
+        if events_out.len > 0 {
+            let er = cap9p.SynthSetEventsLog(events_out)
+            if er.err != 0 {
+                eprintln("cells-cellmount: invalid --events-out (errno {})", er.err)
+                return 1
+            }
+        }
+        if fact_sock.len > 0 {
+            let fr = cap9p.SynthSetFactotumSock(fact_sock)
+            if fr.err != 0 {
+                eprintln("cells-cellmount: invalid --factotum-sock (errno {})", fr.err)
+                return 1
+            }
+        }
     }
 
     while true {
@@ -98,10 +163,10 @@ func serve9pStdio(root_dir: str) -> i32 uses /fs:rw, /io/stderr:wo {
 }
 
 func printUsage() uses /io/stderr:wo {
-    eprintln("usage: cells-cellmount --check | verify <artifact.cell> | unpack <artifact.cell> <dest> | serve9p <root-dir>")
+    eprintln("usage: cells-cellmount --check | verify <artifact.cell> | unpack <artifact.cell> <dest> | serve9p [--synth] [--policy-file <p>] [--budget-micros <N>] [--budget-file <p>] [--events-out <p>] [--factotum-sock <p>] <root-dir>")
 }
 
-func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
+func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /net:rw, /clock:ro {
     let argc = os.argc()
     if argc < 2 {
         printUsage()
@@ -139,11 +204,56 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw {
         return 0
     }
     if cmd == "serve9p" {
-        if argc != 3 {
+        var synth_on = false
+        var policy_file = ""
+        var budget_micros: u64 = 0u64
+        var budget_file = ""
+        var events_out = ""
+        var fact_sock = ""
+        var root_dir = ""
+        var i: usize = 2
+        while i < argc {
+            let arg = os.argv(i)
+            if arg == "--synth" {
+                synth_on = true
+            } else if arg == "--policy-file" && i + 1 < argc {
+                i += 1
+                policy_file = os.argv(i)
+                synth_on = true
+            } else if arg == "--budget-micros" && i + 1 < argc {
+                i += 1
+                let bv = parseU64CM(os.argv(i))
+                if bv.is_none() { printUsage(); return 2 }
+                budget_micros = bv.unwrap_or(0u64)
+                synth_on = true
+            } else if arg == "--budget-file" && i + 1 < argc {
+                i += 1
+                budget_file = os.argv(i)
+                synth_on = true
+            } else if arg == "--events-out" && i + 1 < argc {
+                i += 1
+                events_out = os.argv(i)
+                synth_on = true
+            } else if arg == "--factotum-sock" && i + 1 < argc {
+                i += 1
+                fact_sock = os.argv(i)
+                synth_on = true
+            } else if str.starts_with(arg, "-") {
+                printUsage()
+                return 2
+            } else if root_dir.len == 0 {
+                root_dir = arg
+            } else {
+                printUsage()
+                return 2
+            }
+            i += 1
+        }
+        if root_dir.len == 0 {
             printUsage()
             return 2
         }
-        return serve9pStdio(os.argv(2))
+        return serve9pStdio(root_dir, synth_on, policy_file, budget_micros, budget_file, events_out, fact_sock)
     }
     printUsage()
     return 2

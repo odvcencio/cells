@@ -1,4 +1,4 @@
-// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.10.1 (pure-Kuda).
+// cmd/cells/main.kd — unified CLI for odvcencio/cells v0.11.0 (pure-Kuda).
 pkg main
 
 import (
@@ -66,10 +66,12 @@ func printUsage() uses /io/stdout:wo {
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--workspace <dir>] [--rootfs <dir>] [--ro <path>] [--rw <path>]
               [--env <K=V>] [--kuda] [--factotum-sock <path>] [--egress-sock <path>]
+              [--cap-policy <file>] [--synth-ctl <dir>] [--budget-micros <N>]
               [--warm] [--vm-pool-sock <path>] [--snapshot <name>]
               [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
               [--no-seccomp] -- <cmd> [args...]
-          ws <create|list|branch|run|diff|apply|sync|rm> ...
+          policy <derive|diff> [options]
+          ws <create|list|branch|checkpoint|checkpoints|fork|run|diff|apply|sync|rm> ...
           vm-pool <up|status|snapshot|snapshots|snapshot-rm|evict|down> [options]
           pack [--name <n>] [--kind cell|cellpack] [--profile edge|dev|ci]
                [--compress] [--hugepage] <src-dir> <out.cell>
@@ -175,6 +177,9 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
     var warm_vm = false
     var vm_pool_sock = ""
     var snapshot_name = ""
+    var cap_policy_path = ""
+    var synth_ctl_dir = ""
+    var budget_micros: u64 = 0u64
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -357,6 +362,51 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
                 eprintln("cells run: invalid --snapshot name '{}'", snapshot_name)
                 return 2
             }
+        } else if str.starts_with(arg, "--cap-policy=") {
+            cap_policy_path = str.slice(arg, 13, arg.len)
+            guard cap_policy_path.len > 0 else {
+                eprintln("cells run: --cap-policy requires a file path")
+                return 2
+            }
+        } else if arg == "--cap-policy" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --cap-policy requires a file path")
+                return 2
+            }
+            cap_policy_path = os.argv(i)
+        } else if str.starts_with(arg, "--synth-ctl=") {
+            synth_ctl_dir = str.slice(arg, 12, arg.len)
+            guard synth_ctl_dir.len > 0 else {
+                eprintln("cells run: --synth-ctl requires a directory path")
+                return 2
+            }
+        } else if arg == "--synth-ctl" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --synth-ctl requires a directory path")
+                return 2
+            }
+            synth_ctl_dir = os.argv(i)
+        } else if str.starts_with(arg, "--budget-micros=") {
+            let v = parseU64(str.slice(arg, 16, arg.len))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --budget-micros value")
+                return 2
+            }
+            budget_micros = v.unwrap_or(0u64)
+        } else if arg == "--budget-micros" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells run: --budget-micros requires a value")
+                return 2
+            }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else {
+                eprintln("cells run: invalid --budget-micros value: {}", os.argv(i))
+                return 2
+            }
+            budget_micros = v.unwrap_or(0u64)
         } else if arg == "--timeout" {
             i += 1
             guard i < argc else {
@@ -450,6 +500,18 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         return 125
     }
 
+    var cap_flags: u32 = 0u32
+    var pol_sha = ""
+    if cap_policy_path.len > 0 {
+        let pr = runtime.LoadCapPolicyFile(cap_policy_path, &mut g_cli_pol)
+        if pr.err != 0 {
+            eprintln("cells run: invalid --cap-policy '{}' (errno {})", cap_policy_path, pr.err)
+            return 2
+        }
+        cap_flags = g_cli_pol.cap_flags
+        pol_sha = g_cli_pol.sha256[0..g_cli_pol.sha256_len].as_str()
+    }
+
     var kbin_dir = ""
     var kmod_dir = ""
     if use_kuda {
@@ -477,6 +539,10 @@ func cmdRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo,
         vm_pool_sock: vm_pool_sock,
         snapshot_name: snapshot_name,
         mount_workspace: workspace_explicit,
+        cap_flags: cap_flags,
+        policy_sha256: pol_sha,
+        synth_ctl_dir: synth_ctl_dir,
+        budget_micros: budget_micros,
         bin: bin,
         args: cmd_args[0..cmd_argc],
         env: envs[0..env_n],
@@ -1034,8 +1100,11 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
         return 0
     }
     if cmd == "version" {
-        println("cells 0.10.1 (pure-Kuda)")
+        println("cells 0.11.0 (pure-Kuda)")
         return 0
+    }
+    if cmd == "policy" {
+        return cmdPolicy(argc, 2)
     }
     if cmd == "doctor" {
         return cmdDoctor(argc, 2)

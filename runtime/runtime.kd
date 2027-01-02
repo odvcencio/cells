@@ -42,7 +42,7 @@ func Run(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize) -> !RunRe
         if !caps.dedicated_guest || !caps.multi_tenant_safe || caps.max_tier < TIER_DEDICATED_VM {
             fail ERR_EOPNOTSUPP
         }
-        let use_warm = spec.warm_vm || spec.vm_pool_sock.len > 0 || (os.env("CELLS_VM_WARM") ?? "") == "1"
+        let use_warm = (spec.warm_vm || spec.vm_pool_sock.len > 0 || (os.env("CELLS_VM_WARM") ?? "") == "1") && spec.synth_ctl_dir.len == 0
         if use_warm {
             return ExecKVMWarm(spec, stdout_buf, stdout_len)
         }

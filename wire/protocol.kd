@@ -25,7 +25,15 @@ const (
     CELL_FLAG_SECCOMP: u32 = 16
     CELL_FLAG_STDOUT_FILE: u32 = 32
     CELL_FLAG_SKIP_USERNS: u32 = 64
+    CELL_FLAG_SYNTH_EVENTS_RW0: u32 = 128
     CELL_FLAG_CANCEL_REQ: u32 = 0x80000000u32
+
+    // Compiler-derived least-privilege capability bitmask (cells.policy/v1).
+    CAP_FLAG_ENFORCE: u32 = 1u32
+    CAP_FLAG_ALLOW_NET: u32 = 2u32
+    CAP_FLAG_ALLOW_WRITE: u32 = 4u32
+    CAP_FLAG_ALLOW_EXEC: u32 = 8u32
+    CAP_FLAG_ALLOW_ENV: u32 = 16u32
 
     // Child init step identifiers (fail-closed diagnostic pipe).
     STEP_OK: i32 = 0
@@ -83,6 +91,11 @@ const (
     CRPC_FLAG_MOUNT_WS: u16 = 16u16
     CRPC_FLAG_MOUNT_TC: u16 = 32u16
     CRPC_FLAG_MOUNT_KM: u16 = 64u16
+    CRPC_FLAG_CAP_ENFORCE: u16 = 128u16
+    CRPC_FLAG_CAP_READONLY: u16 = 256u16
+    CRPC_FLAG_CAP_NO_EXEC: u16 = 512u16
+    CRPC_FLAG_CAP_NO_ENV: u16 = 1024u16
+    CRPC_FLAG_MOUNT_CTL: u16 = 2048u16
 
     // CRPC_EXEC_EXIT header flags (CrpcFrameHdr.flags).
     CRPC_EXIT_FLAG_DIRTY: u16 = 1u16
@@ -101,6 +114,10 @@ const (
     POOL_FLAG_CAP_FACTOTUM: u32 = 1u32
     POOL_FLAG_CAP_EGRESS: u32 = 2u32
     POOL_FLAG_MOUNT_WS: u32 = 4u32
+    POOL_FLAG_CAP_ENFORCE: u32 = 8u32
+    POOL_FLAG_CAP_READONLY: u32 = 16u32
+    POOL_FLAG_CAP_NO_EXEC: u32 = 32u32
+    POOL_FLAG_CAP_NO_ENV: u32 = 64u32
 
     // POSIX errno codes used for codec failures.
     ERR_INVAL: i32 = 22
@@ -140,7 +157,8 @@ struct CellExecReq {
     extra_rw_count: u16,
     strtab_len: u16,
     pad: u16,
-    reserved: [5]u16,
+    cap_flags: u32,
+    reserved: [3]u16,
 
     argv_off: [32]u16,
     envp_off: [32]u16,
@@ -288,7 +306,8 @@ func ReqInit(req: &mut CellExecReq, req_id: u64) {
     req.extra_rw_count = 0u16
     req.strtab_len = 1u16
     req.pad = 0u16
-    for i in 0..5 {
+    req.cap_flags = 0u32
+    for i in 0..3 {
         req.reserved[i] = 0u16
     }
     for i in 0..CELL_MAX_ARGS {
@@ -401,8 +420,9 @@ func EncodeReq(req: &CellExecReq, mut out: []mut u8) -> !void {
     putU16(out, 80, req.extra_rw_count)
     putU16(out, 82, req.strtab_len)
     putU16(out, 84, req.pad)
-    for i in 0..5 {
-        putU16(out, 86 + i * 2, req.reserved[i])
+    putU32(out, 86, req.cap_flags)
+    for i in 0..3 {
+        putU16(out, 90 + i * 2, req.reserved[i])
     }
     for i in 0..CELL_MAX_ARGS {
         putU16(out, 96 + i * 2, req.argv_off[i])
@@ -479,8 +499,9 @@ func DecodeReq(data: []u8, req: &mut CellExecReq) -> !void {
     req.extra_rw_count = extra_rw_count
     req.strtab_len = strtab_len
     req.pad = getU16(data, 84)
-    for i in 0..5 {
-        req.reserved[i] = getU16(data, 86 + i * 2)
+    req.cap_flags = getU32(data, 86)
+    for i in 0..3 {
+        req.reserved[i] = getU16(data, 90 + i * 2)
     }
     for i in 0..CELL_MAX_ARGS {
         let off = getU16(data, 96 + i * 2)

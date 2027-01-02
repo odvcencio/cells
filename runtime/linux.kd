@@ -313,26 +313,58 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     var out_b: [640]u8
     let out_path = shimJoinPath(temp_dir, ".cell.out", out_b[..])
     fs.unlink(out_path)
+    var synth_ev_b: [640]u8
+    var synth_dir_b: [512]u8
+    var synth_ev_path = ""
+    var abs_synth_dir = ""
     defer {
+        if synth_ev_path.len > 0 {
+            SynthCtlSanitizeEvents(synth_ev_path)
+        }
         fs.unlink(out_path)
         if created_tmp {
             let _ = workspace.RemoveTree(temp_dir)
         }
     }
+    // Pre-create private 0600 stdout capture file so read-only Landlock policies
+    // can allow writes solely to out_path while denying all writes to temp_dir/workspace.
+    let ofd = fs.open_excl(out_path, 0o600)?
+    fs.close(ofd)
+
+    let cap_enforced = (spec.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32
+    let cap_no_net = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_NET) == 0u32
+    let cap_no_env = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_ENV) == 0u32
+
+    if spec.synth_ctl_dir.len > 0 {
+        let evn = SynthCtlPrepare(
+            spec.synth_ctl_dir,
+            target_tier,
+            spec.cap_flags,
+            spec.policy_sha256,
+            spec.budget_micros,
+            synth_ev_b[..],
+        )?
+        synth_ev_path = synth_ev_b[0..evn].as_str()
+        abs_synth_dir = shimAbsPath(spec.synth_ctl_dir, synth_dir_b[..])
+    }
 
     var req: wire.CellExecReq
     wire.ReqInit(&mut req, clock.mono_ns())
     var flags: u32 = wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_STDOUT_FILE
-    if spec.net_mode != NET_HOST {
+    if spec.net_mode != NET_HOST || cap_no_net {
         flags = flags | wire.CELL_FLAG_NETWORK_ISOLATE
     }
     if proc.cell_landlock() > 0 {
         flags = flags | wire.CELL_FLAG_LANDLOCK
     }
-    if spec.seccomp_enabled || target_tier >= TIER_HARDENED {
+    if spec.seccomp_enabled || target_tier >= TIER_HARDENED || cap_enforced {
         flags = flags | wire.CELL_FLAG_SECCOMP
     }
+    if synth_ev_path.len > 0 {
+        flags = flags | wire.CELL_FLAG_SYNTH_EVENTS_RW0
+    }
     req.flags = flags
+    req.cap_flags = spec.cap_flags
     req.landlock_abi = -1
     if spec.limits.memory_bytes > 0 {
         req.limit_memory_bytes = spec.limits.memory_bytes
@@ -376,12 +408,16 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     var need_ro: usize = spec.extra_ro.len
     if abs_tc.len > 0 { need_ro += 1 }
     if abs_mod.len > 0 { need_ro += 1 }
+    if abs_synth_dir.len > 0 { need_ro += 1 }
     guard need_ro <= wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
     if abs_tc.len > 0 {
         shimAddExtraRO(&mut req, abs_tc)?
     }
     if abs_mod.len > 0 {
         shimAddExtraRO(&mut req, abs_mod)?
+    }
+    if abs_synth_dir.len > 0 {
+        shimAddExtraRO(&mut req, abs_synth_dir)?
     }
     for i in 0..spec.extra_ro.len {
         shimAddExtraRO(&mut req, spec.extra_ro[i])?
@@ -391,9 +427,15 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     let abs_fact = vmValidateHostCapSock(spec.factotum_sock, fact_b[..])?
     let abs_egr = vmValidateHostCapSock(spec.egress_sock, egr_b[..])?
     var need_rw: usize = spec.extra_rw.len
+    if synth_ev_path.len > 0 { need_rw += 1 }
     if abs_fact.len > 0 { need_rw += 1 }
     if abs_egr.len > 0 { need_rw += 1 }
     guard need_rw <= wire.CELL_MAX_MOUNTS else { fail ERR_EOVERFLOW }
+    // Keep synth events sink at index 0 so CELL_FLAG_SYNTH_EVENTS_RW0 permits
+    // append-only event writes even under read-only Landlock policies.
+    if synth_ev_path.len > 0 {
+        shimAddExtraRW(&mut req, synth_ev_path)?
+    }
     if abs_fact.len > 0 {
         shimAddExtraRW(&mut req, abs_fact)?
     }
@@ -417,10 +459,13 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     }
     req.argc = ac as u16
 
-    for i in 0..spec.env.len {
-        shimAddEnv(&mut req, spec.env[i])?
+    if !cap_no_env {
+        for i in 0..spec.env.len {
+            shimAddEnv(&mut req, spec.env[i])?
+        }
     }
-    if !envHasPrefix(spec.env, "PATH=") {
+    let caller_has_path = !cap_no_env && envHasPrefix(spec.env, "PATH=")
+    if !caller_has_path {
         if abs_tc.len > 0 {
             var pb: [640]u8
             var pp = shimCopyStr(pb[..], "PATH=")
@@ -431,7 +476,7 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
             shimAddEnv(&mut req, "PATH=/usr/local/bin:/usr/bin:/bin")?
         }
     }
-    if !envHasPrefix(spec.env, "HOME=") && abs_tc.len > 0 {
+    if !cap_no_env && !envHasPrefix(spec.env, "HOME=") && abs_tc.len > 0 {
         var hdir_b: [640]u8
         var kcache_b: [704]u8
         var kb_b: [736]u8
@@ -449,19 +494,25 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
         hp += shimCopyStr(he_b[hp..he_b.len], hdir)
         shimAddEnv(&mut req, str.from_bytes(he_b[0..hp]))?
     }
-    if !envHasPrefix(spec.env, "TMPDIR=") {
+    if !cap_no_env && !envHasPrefix(spec.env, "TMPDIR=") {
         var te_b: [640]u8
         var tp = shimCopyStr(te_b[..], "TMPDIR=")
         tp += shimCopyStr(te_b[tp..te_b.len], temp_dir)
         shimAddEnv(&mut req, str.from_bytes(te_b[0..tp]))?
     }
-    if abs_fact.len > 0 && !envHasPrefix(spec.env, "CELLS_FACTOTUM_SOCK=") {
+    if abs_synth_dir.len > 0 {
+        var se_b: [640]u8
+        var sp = shimCopyStr(se_b[..], "CELLS_SYNTH_CTL=")
+        sp += shimCopyStr(se_b[sp..se_b.len], abs_synth_dir)
+        shimAddEnv(&mut req, str.from_bytes(se_b[0..sp]))?
+    }
+    if abs_fact.len > 0 && (cap_no_env || !envHasPrefix(spec.env, "CELLS_FACTOTUM_SOCK=")) {
         var fe_b: [640]u8
         var fp = shimCopyStr(fe_b[..], "CELLS_FACTOTUM_SOCK=")
         fp += shimCopyStr(fe_b[fp..fe_b.len], abs_fact)
         shimAddEnv(&mut req, str.from_bytes(fe_b[0..fp]))?
     }
-    if abs_egr.len > 0 && !envHasPrefix(spec.env, "CELLS_EGRESS_SOCK=") {
+    if abs_egr.len > 0 && (cap_no_env || !envHasPrefix(spec.env, "CELLS_EGRESS_SOCK=")) {
         var ee_b: [640]u8
         var ep = shimCopyStr(ee_b[..], "CELLS_EGRESS_SOCK=")
         ep += shimCopyStr(ee_b[ep..ee_b.len], abs_egr)
@@ -533,7 +584,7 @@ func ExecLinuxCell(spec: &RunSpec, stdout_buf: []mut u8, stdout_len: &mut usize)
         fail ERR_PERM
     }
 
-    let needs_shim = spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.factotum_sock.len > 0 || spec.egress_sock.len > 0 || spec.mount_workspace
+    let needs_shim = spec.upper_dir.len > 0 || spec.extra_ro.len > 0 || spec.extra_rw.len > 0 || spec.env.len > 0 || spec.kuda_toolchain_dir.len > 0 || spec.factotum_sock.len > 0 || spec.egress_sock.len > 0 || spec.mount_workspace || (spec.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32 || spec.synth_ctl_dir.len > 0
     if needs_shim {
         if target_tier < TIER_HARDENED {
             fail ERR_EOPNOTSUPP

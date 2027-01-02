@@ -1,4 +1,4 @@
-// build.kd — pure-Kuda build, facts-audit, ARM64 cross-build, and test driver for cells v0.10.1.
+// build.kd — pure-Kuda build, facts-audit, ARM64 cross-build, and test driver for cells v0.11.0.
 // Usage: kuda run build.kd -- [build|test|facts|arm64]
 pkg cells_build
 

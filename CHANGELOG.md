@@ -2,6 +2,20 @@
 
 All notable changes to Cells are documented in this file.
 
+## [0.11.0] - 2027-01-02
+
+### Added
+
+- **Compiler-Derived Least-Privilege Sandbox (`cells.policy/v1`)** (`runtime/policy.kd`, `cmd/cells/policy.kd`, `wire/protocol.kd`, `cells-shim`/`cells-zygote`/`cells-guest-init`/`cells-vm-zygote`, `allocs=0`):
+  - `cells policy derive <pkg-or-caps-json> [-o FILE] [--json]` parses `kuda explain --caps --json` (invoking `kuda` directly or reading pre-generated JSON) into a deterministic `cells.policy/v1` policy deriving `allow_net`, `allow_write`, `allow_exec`, `allow_env`, `cap_flags`, sorted `declared_uses[]`, `syscalls[]`, and `policy_sha256`.
+  - `cells policy diff <before.json> <after.json> [--max-delta none|allow-ro|any] [--json]` detects capability creep and exits non-zero (`1`) on unauthorized escalation (accepting both `cells.policy/v1` and raw `kuda explain --caps --json`).
+  - `--cap-policy <file>` on `cells run` and `cells ws run` (Tier-1 and Tier-2) validates non-symlink regular files and `policy_sha256` fail-closed, passing fixed-width `cap_flags: u32` over `CELLREQ1`/`CELLRPC1`/`CRPC_POOL_EXEC` to enforce read-only Landlock (`!allow_write`), subprocess exec restriction (`!allow_exec`), env scrubbing (`!allow_env`), and strict `NET_NONE`/socket denial (`!allow_net`).
+- **Plan 9 Synthetic Control Filesystem in `cap9p` (`cap9p/synth.kd`, `allocs=0`)**:
+  - Extended zero-alloc `cap9p` and `cells-cellmount serve9p --synth` with virtual `.cells/` (`aname="ctl"`) control files: read-only `policy`, read-only `budget` (`--budget-micros` / live file snapshot), bounded 64 KiB NUL/control-sanitized write-only `events` (persisted on host even on read-only attachments), and keyless `factotum` challenge/signature exchange over `--factotum-sock` (zero-wiped on `Tclunk`).
+  - Wired `--synth-ctl <dir>` and `--budget-micros <N>` into `cells run` and `cells ws run` across both Tier-1 (Landlock-confined RO `policy`/`budget` + WO `events` sink) and Tier-2 KVM (`mount -t 9p synthctl /cells-ctl` with `MS_RDONLY` bind mounts on `policy`/`budget`).
+- **Atomic CoW Workspace Checkpoint & Fork (`cmd/cells/ws.kd`)**:
+  - Added `cells ws checkpoint <ws> <name> [--snapshot <vm-snap>] [--json]`, `cells ws checkpoints <ws> [--json]`, and `cells ws fork <ws> <new-ws> [--from <checkpoint>] [--json]` with atomic `.tmp` -> `rename` staging, `TreeDigest` hashing, OverlayFS whiteout preservation, and VM snapshot metadata propagation.
+
 ## [0.10.1] - 2027-01-02
 
 ### Fixed

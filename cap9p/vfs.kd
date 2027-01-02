@@ -52,6 +52,8 @@ struct Vfs {
     msize: u32,
     fids: p9.FidTable,
     fid_rw: [64]bool,
+    synth_enabled: bool,
+    fid_synth: [64]u8,
 }
 
 func copyRoot(src: str, mut dst: []mut u8) -> !usize {
@@ -96,8 +98,10 @@ func Init(v: &mut Vfs, base_root: str, work_root: str) -> !void {
     }
     v.msize = p9.P9_DEFAULT_MSIZE
     p9.FidInit(&mut v.fids)
+    v.synth_enabled = false
     for i in 0..MAX_FIDS {
         v.fid_rw[i] = false
+        v.fid_synth[i] = 0u8
     }
 }
 
@@ -105,6 +109,7 @@ func Reset(v: &mut Vfs) {
     p9.FidInit(&mut v.fids)
     for i in 0..MAX_FIDS {
         v.fid_rw[i] = false
+        v.fid_synth[i] = 0u8
     }
 }
 

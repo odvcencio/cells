@@ -1,4 +1,4 @@
-# AGENTS.md — Contributing to Cells (`v0.10.1`, pure Kuda `0.25.0`)
+# AGENTS.md — Contributing to Cells (`v0.11.0`, pure Kuda `0.25.0`/`0.26.0`)
 
 Work incrementally: understand, implement, verify, report. Check `git status` before and after every change.
 
@@ -30,15 +30,15 @@ Work incrementally: understand, implement, verify, report. Check `git status` be
 
 | Path | Role |
 |---|---|
-| `kuda.toml` | Package manifest (`cells v0.10.1`) and `[capabilities]` allowlist |
+| `kuda.toml` | Package manifest (`cells v0.11.0`) and `[capabilities]` allowlist |
 | `build.kd` | Pure-Kuda build, `--facts` zero-alloc audit (`amd64` + `arm64`), and test driver |
 | `format/` | `CELLBIN\x01` v1 header, profiles (`edge`/`dev`/`ci`), packer, verifier, unpacker |
 | `seccomp/` | Zero-alloc cBPF filter builder (`x86_64` + `arm64` host and guest filters) and `proc.cell_seccomp` installer |
 | `workspace/` | CoW workspace creation, branching, `EscapeOverlayOpt`, `DiffDirs`, `DiffOverlayUpper`, deepest-first safe `ApplyPatch`, `TreeDigest`, `RemoveTree` |
 | `wire/` | `CELLREQ1` (3840 B) / `CELLRSP1` (64 B) and unified streaming `CELLRPC1` (magic `0x43505243`, incl. warm pool `CRPC_POOL_*` & `CRPC_POOL_SNAPSHOT`) codecs |
-| `cap9p/` | Bounded-fid `9P2000.L` VFS and stateless request server with strict root-jailed traversal checks |
-| `runtime/` | Honest capability probing (`amd64`/`arm64`), fail-closed tier enforcement, egress gateway allowlist, OCI layout verifier, Linux runner, live Tier-2 KVM cold, QMP snapshot-restore & warm runner + airgapped `virtio-serial` capability bridge |
-| `cmd/cells/` | Unified `cells` CLI (`version`, `doctor`, `backends`, `run`, `ws`, `vm-pool`, `pack`, `verify`, `inspect`, `unpack`, `diff`, `apply`, `oci-import`) |
+| `cap9p/` | Bounded-fid `9P2000.L` VFS, stateless request server, and zero-alloc Plan 9 synthetic control FS (`cap9p/synth.kd`: `.cells/{policy,budget,events,factotum}`) |
+| `runtime/` | Honest capability probing (`amd64`/`arm64`), fail-closed tier enforcement, compiler-derived `cells.policy/v1` engine (`runtime/policy.kd`), egress gateway allowlist, OCI layout verifier, Linux runner, live Tier-2 KVM cold, QMP snapshot-restore & warm runner + airgapped `virtio-serial` capability bridge |
+| `cmd/cells/` | Unified `cells` CLI (`version`, `doctor`, `backends`, `policy`, `run`, `ws`, `vm-pool`, `pack`, `verify`, `inspect`, `unpack`, `diff`, `apply`, `oci-import`) |
 | `cmd/cells-shim/` | Zero-alloc execution shim dataplane binary (`--check`) |
 | `cmd/cells-zygote/` | Zero-alloc warm fork zygote dataplane binary (`--check`) |
 | `cmd/cells-guest-init/` | Zero-alloc PID-1 `CELLRPC1` guest init with lazy 9p mount, per-exec Landlock + cBPF seccomp (`x86_64`/`aarch64`), capability-port gating, and atomic warm state reset (`--check`) |

@@ -74,6 +74,8 @@ var g_vm_mem_arg: [16]u8
 var g_vm_ws_abs: [512]u8
 var g_vm_tc_abs: [512]u8
 var g_vm_mod_abs: [512]u8
+var g_vm_ctl_abs: [512]u8
+var g_vm_vfs_ctl: [640]u8
 var g_vm_fact_abs: [512]u8
 var g_vm_egr_abs: [512]u8
 var g_vm_vfs_ws: [640]u8
@@ -959,22 +961,25 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
     var has_tmpdir = false
     var has_fact_dev = false
     var has_egr_dev = false
-    for ei in 0..spec.env.len {
-        if envc >= wire.CRPC_MAX_ENVS { break }
-        let eb = spec.env[ei].bytes()
-        if eb.len == 0 { continue }
-        if vmEnvMatchesPrefix(eb, b"PATH=") { has_path = true }
-        if vmEnvMatchesPrefix(eb, b"HOME=") { has_home = true }
-        if vmEnvMatchesPrefix(eb, b"TMPDIR=") { has_tmpdir = true }
-        if vmEnvMatchesPrefix(eb, b"CELLS_FACTOTUM_DEV=") { has_fact_dev = true }
-        if vmEnvMatchesPrefix(eb, b"CELLS_EGRESS_DEV=") { has_egr_dev = true }
-        if slen + eb.len + 1 > wire.CRPC_STRTAB_CAP { break }
-        let off = slen as u16
-        for i in 0..eb.len { out[VM_REQ_HDR_LEN + slen + i] = eb[i] }
-        out[VM_REQ_HDR_LEN + slen + eb.len] = 0u8
-        slen += eb.len + 1
-        vmPutU16LE(out, 80 + envc * 2, off)
-        envc += 1
+    let cap_no_env = (spec.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32 && (spec.cap_flags & wire.CAP_FLAG_ALLOW_ENV) == 0u32
+    if !cap_no_env {
+        for ei in 0..spec.env.len {
+            if envc >= wire.CRPC_MAX_ENVS { break }
+            let eb = spec.env[ei].bytes()
+            if eb.len == 0 { continue }
+            if vmEnvMatchesPrefix(eb, b"PATH=") { has_path = true }
+            if vmEnvMatchesPrefix(eb, b"HOME=") { has_home = true }
+            if vmEnvMatchesPrefix(eb, b"TMPDIR=") { has_tmpdir = true }
+            if vmEnvMatchesPrefix(eb, b"CELLS_FACTOTUM_DEV=") { has_fact_dev = true }
+            if vmEnvMatchesPrefix(eb, b"CELLS_EGRESS_DEV=") { has_egr_dev = true }
+            if slen + eb.len + 1 > wire.CRPC_STRTAB_CAP { break }
+            let off = slen as u16
+            for i in 0..eb.len { out[VM_REQ_HDR_LEN + slen + i] = eb[i] }
+            out[VM_REQ_HDR_LEN + slen + eb.len] = 0u8
+            slen += eb.len + 1
+            vmPutU16LE(out, 80 + envc * 2, off)
+            envc += 1
+        }
     }
     if !has_path && envc < wire.CRPC_MAX_ENVS {
         let pe = if spec.kuda_toolchain_dir.len > 0 { b"PATH=/toolchain:/bin:/usr/bin" } else { b"PATH=/bin:/usr/bin" }
@@ -987,7 +992,7 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
             envc += 1
         }
     }
-    if !has_home && envc < wire.CRPC_MAX_ENVS {
+    if !cap_no_env && !has_home && envc < wire.CRPC_MAX_ENVS {
         let he = b"HOME=/tmp/home"
         if slen + he.len + 1 <= wire.CRPC_STRTAB_CAP {
             let off = slen as u16
@@ -998,13 +1003,24 @@ func vmEncodeExecReq(spec: &RunSpec, mut out: []mut u8) -> usize {
             envc += 1
         }
     }
-    if !has_tmpdir && envc < wire.CRPC_MAX_ENVS {
+    if !cap_no_env && !has_tmpdir && envc < wire.CRPC_MAX_ENVS {
         let te = b"TMPDIR=/tmp"
         if slen + te.len + 1 <= wire.CRPC_STRTAB_CAP {
             let off = slen as u16
             for i in 0..te.len { out[VM_REQ_HDR_LEN + slen + i] = te[i] }
             out[VM_REQ_HDR_LEN + slen + te.len] = 0u8
             slen += te.len + 1
+            vmPutU16LE(out, 80 + envc * 2, off)
+            envc += 1
+        }
+    }
+    if spec.synth_ctl_dir.len > 0 && envc < wire.CRPC_MAX_ENVS {
+        let ce = b"CELLS_SYNTH_CTL=/cells-ctl"
+        if slen + ce.len + 1 <= wire.CRPC_STRTAB_CAP {
+            let off = slen as u16
+            for i in 0..ce.len { out[VM_REQ_HDR_LEN + slen + i] = ce[i] }
+            out[VM_REQ_HDR_LEN + slen + ce.len] = 0u8
+            slen += ce.len + 1
             vmPutU16LE(out, 80 + envc * 2, off)
             envc += 1
         }
@@ -1259,7 +1275,36 @@ func ExecKVMCell(
     let abs_fact = vmValidateHostCapSock(spec.factotum_sock, g_vm_fact_abs[..])?
     let abs_egr = vmValidateHostCapSock(spec.egress_sock, g_vm_egr_abs[..])?
 
-    var use_snap = spec.snapshot_name.len > 0
+    let cap_enforced = (spec.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32
+    let cap_no_net = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_NET) == 0u32
+    let cap_ro = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_WRITE) == 0u32
+    let cap_no_exec = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_EXEC) == 0u32
+    let cap_no_env = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_ENV) == 0u32
+    let eff_net_mode = if cap_no_net { NET_NONE } else { spec.net_mode }
+
+    var abs_ctl = ""
+    var synth_ev_b: [640]u8
+    var synth_ev_path = ""
+    if spec.synth_ctl_dir.len > 0 {
+        let evn = SynthCtlPrepare(
+            spec.synth_ctl_dir,
+            TIER_DEDICATED_VM,
+            spec.cap_flags,
+            spec.policy_sha256,
+            spec.budget_micros,
+            synth_ev_b[..],
+        )?
+        synth_ev_path = synth_ev_b[0..evn].as_str()
+        abs_ctl = vmAbsPath(spec.synth_ctl_dir, g_vm_ctl_abs[..])?
+        if !vmValidVirtfsPath(abs_ctl) { fail ERR_INVAL }
+    }
+    defer {
+        if synth_ev_path.len > 0 {
+            SynthCtlSanitizeEvents(synth_ev_path)
+        }
+    }
+
+    var use_snap = spec.snapshot_name.len > 0 && abs_ctl.len == 0
     var snap_path_b: [600]u8
     var snap_path = ""
     var mem_mb = vmEffectiveMemMb(spec)
@@ -1267,7 +1312,7 @@ func ExecKVMCell(
         var sha_b: [64]u8
         let sha_n = vmReadInitrdStamp(initrd_path, sha_b[..])
         let (sp_n, snap_mem, snap_net) = vmLoadAndVerifySnapshot(spec.snapshot_name, kernel_path, sha_b[0..sha_n], snap_path_b[..])?
-        guard snap_net == spec.net_mode else { fail ERR_INVAL }
+        guard snap_net == eff_net_mode else { fail ERR_INVAL }
         if spec.limits.memory_bytes > 0 {
             guard mem_mb == (snap_mem as u64) else { fail ERR_INVAL }
         } else {
@@ -1406,7 +1451,14 @@ func ExecKVMCell(
         qargs[ac] = "-virtfs"; ac += 1
         qargs[ac] = str.from_bytes(g_vm_vfs_mod[0..mp]); ac += 1
     }
-    if spec.net_mode == NET_NONE {
+    if abs_ctl.len > 0 {
+        var cp = vmCopyStr(g_vm_vfs_ctl[..], "local,path=")
+        cp += vmCopyStr(g_vm_vfs_ctl[cp..g_vm_vfs_ctl.len], abs_ctl)
+        cp += vmCopyStr(g_vm_vfs_ctl[cp..g_vm_vfs_ctl.len], ",mount_tag=synthctl,security_model=none,id=ctl0")
+        qargs[ac] = "-virtfs"; ac += 1
+        qargs[ac] = str.from_bytes(g_vm_vfs_ctl[0..cp]); ac += 1
+    }
+    if eff_net_mode == NET_NONE {
         qargs[ac] = "-nic"; ac += 1
         qargs[ac] = "none"; ac += 1
     }
@@ -1512,10 +1564,15 @@ func ExecKVMCell(
     var req_flags: u16 = 0u16
     if abs_fact.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_FACTOTUM }
     if abs_egr.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_EGRESS }
-    if spec.net_mode != NET_NONE { req_flags = req_flags | wire.CRPC_FLAG_NET_HOST }
+    if eff_net_mode != NET_NONE { req_flags = req_flags | wire.CRPC_FLAG_NET_HOST }
     if abs_ws.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_WS }
     if abs_tc.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_TC }
     if abs_mod.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_KM }
+    if abs_ctl.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_MOUNT_CTL }
+    if cap_enforced { req_flags = req_flags | wire.CRPC_FLAG_CAP_ENFORCE }
+    if cap_ro { req_flags = req_flags | wire.CRPC_FLAG_CAP_READONLY }
+    if cap_no_exec { req_flags = req_flags | wire.CRPC_FLAG_CAP_NO_EXEC }
+    if cap_no_env { req_flags = req_flags | wire.CRPC_FLAG_CAP_NO_ENV }
     let rhdr = wire.CrpcFrameHdr.{
         magic: wire.CRPC_MAGIC,
         version: wire.CRPC_VERSION,
@@ -2125,11 +2182,20 @@ func ExecKVMWarm(
     } else {
         g_vm_pool_req.mem_mb = vmEffectiveMemMb(spec) as u32
     }
-    g_vm_pool_req.net_mode = spec.net_mode
+    let cap_enforced = (spec.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32
+    let cap_no_net = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_NET) == 0u32
+    let cap_ro = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_WRITE) == 0u32
+    let cap_no_exec = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_EXEC) == 0u32
+    let cap_no_env = cap_enforced && (spec.cap_flags & wire.CAP_FLAG_ALLOW_ENV) == 0u32
+    g_vm_pool_req.net_mode = if cap_no_net { NET_NONE } else { spec.net_mode }
     var pflags: u32 = 0u32
     if abs_fact.len > 0 { pflags = pflags | wire.POOL_FLAG_CAP_FACTOTUM }
     if abs_egr.len > 0 { pflags = pflags | wire.POOL_FLAG_CAP_EGRESS }
     if spec.mount_workspace && abs_ws.len > 0 { pflags = pflags | wire.POOL_FLAG_MOUNT_WS }
+    if cap_enforced { pflags = pflags | wire.POOL_FLAG_CAP_ENFORCE }
+    if cap_ro { pflags = pflags | wire.POOL_FLAG_CAP_READONLY }
+    if cap_no_exec { pflags = pflags | wire.POOL_FLAG_CAP_NO_EXEC }
+    if cap_no_env { pflags = pflags | wire.POOL_FLAG_CAP_NO_ENV }
     g_vm_pool_req.flags = pflags
 
     if abs_ws.len > 0 {
@@ -2175,13 +2241,15 @@ func ExecKVMWarm(
     g_vm_pool_req.argc = ac as u16
 
     var ec: usize = 0
-    for i in 0..spec.env.len {
-        guard ec < wire.CRPC_MAX_ENVS else { fail ERR_EOVERFLOW }
-        if spec.env[i].len == 0 { continue }
-        let eo = wire.PoolReqIntern(&mut g_vm_pool_req, spec.env[i])
-        guard eo != 0u16 else { fail ERR_EOVERFLOW }
-        g_vm_pool_req.envp_off[ec] = eo
-        ec += 1
+    if !cap_no_env {
+        for i in 0..spec.env.len {
+            guard ec < wire.CRPC_MAX_ENVS else { fail ERR_EOVERFLOW }
+            if spec.env[i].len == 0 { continue }
+            let eo = wire.PoolReqIntern(&mut g_vm_pool_req, spec.env[i])
+            guard eo != 0u16 else { fail ERR_EOVERFLOW }
+            g_vm_pool_req.envp_off[ec] = eo
+            ec += 1
+        }
     }
     g_vm_pool_req.envc = ec as u16
 

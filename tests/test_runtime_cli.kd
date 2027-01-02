@@ -124,7 +124,7 @@ test "runtime_cli_live_smoke_and_dataplane_checks" {
 
     let a_ver: [1]str = ["version"]
     assert(runCmd(cli, a_ver[..], out[..], &mut n) == 0, "cells version must succeed")
-    assert(str.contains(out[0..n].as_str(), "0.10.1"), "cells version must report 0.10.1")
+    assert(str.contains(out[0..n].as_str(), "0.11.0"), "cells version must report 0.11.0")
 
     let a_doc: [2]str = ["doctor", "--json"]
     assert(runCmd(cli, a_doc[..], out[..], &mut n) == 0, "cells doctor --json must succeed")
@@ -1758,4 +1758,418 @@ test "cells_vm_pool_hardening_fast_fail_concurrent_and_prune_live" {
     let dn_args: [4]str = ["vm-pool", "down", "--sock", sh_sock]
     assert(runCmd("dist/cells", dn_args[..], out[..], &mut n) == 0, "vm-pool down must succeed")
     assert(!fs.exists(sh_sock) && !fs.exists(sh_pid) && !fs.exists(sh_lock), "vm-pool down must clean up sock, .pid, and .lock")
+}
+
+func put16LE_t(mut b: []mut u8, off: usize, v: u16) {
+    b[off] = (v & 0xffu16) as u8
+    b[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func put32LE_t(mut b: []mut u8, off: usize, v: u32) {
+    b[off] = (v & 0xffu32) as u8
+    b[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    b[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    b[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func put64LE_t(mut b: []mut u8, off: usize, v: u64) {
+    var x = v
+    for i in 0..8 {
+        b[off + i] = (x & 0xffu64) as u8
+        x = x >> 8u64
+    }
+}
+
+func get32LE_t(b: []u8, off: usize) -> u32 {
+    return (b[off] as u32) | ((b[off + 1] as u32) << 8u32) | ((b[off + 2] as u32) << 16u32) | ((b[off + 3] as u32) << 24u32)
+}
+
+func put9pStr_t(mut b: []mut u8, off: usize, s: []u8) -> usize {
+    put16LE_t(b, off, s.len as u16)
+    for i in 0..s.len { b[off + 2 + i] = s[i] }
+    return off + 2 + s.len
+}
+
+func sendRecv9pFrame(in_w: i32, out_r: i32, req: []u8, mut resp: []mut u8, fact_lfd: i32, fact_hits: &mut usize) -> usize uses /fs:rw, /net:rw {
+    if !writeExactPipe(in_w, req) { return 0 }
+    var got: usize = 0
+    var need: usize = 4
+    while got < need {
+        // Service live Factotum Unix socket while waiting for cells-cellmount 9P reply.
+        if fact_lfd >= 0 {
+            let cfd = net.accept_timeout(fact_lfd, 0u32) ?? -1i32
+            if cfd >= 0 {
+                var cbuf: [512]u8
+                let rr = net.read_timeout(cfd, cbuf[..], 1000u32)
+                if rr.err == 0 && rr.val > 0 {
+                    var ln = rr.val
+                    while ln > 0 && (cbuf[ln - 1] == 10u8 || cbuf[ln - 1] == 13u8) { ln -= 1 }
+                    *fact_hits += 1
+                    var sb: [600]u8
+                    let line = cbuf[0..ln].as_str()
+                    let sig = format(sb[..], "PLAN9_FACTOTUM_SIG:{line}\n").unwrap_or("PLAN9_FACTOTUM_SIG\n")
+                    let _ = net.write_timeout(cfd, sig.bytes(), 1000u32)
+                }
+                net.close(cfd)
+            }
+        }
+        var pf: [1]i32 = [out_r]
+        var pe: [1]u16 = [1u16]
+        var po: [1]u16 = [0u16]
+        if (net.poll(pf[..], pe[..], po[..], 10u32) ?? 0) > 0 && (po[0] & 1u16) != 0u16 {
+            let r = fs.read_fd(out_r, resp[got..need])
+            if r.err != 0 || r.val == 0 { return 0 }
+            got += r.val
+            if got == 4 && need == 4 {
+                let flen = get32LE_t(resp[..], 0) as usize
+                if flen < 7 || flen > resp.len { return 0 }
+                need = flen
+            }
+        }
+    }
+    return need
+}
+
+test "cells_policy_derive_diff_and_live_enforcement_tier1_tier2" {
+    if !fs.exists("dist/cells") || !fs.exists("dist/cells-shim") {
+        return
+    }
+    let pid = os.pid()
+    var dir_b: [160]u8
+    let tdir = format(dir_b[..], "/tmp/cells_pol_test_{pid}").unwrap_or("")
+    let _ = fs.mkdir_all(tdir)
+    var out: [16384]u8
+    var n: usize = 0
+    defer {
+        var rm_a: [2]str = ["-rf", tdir]
+        let _ = runCmd("/bin/rm", rm_a[..], out[..], &mut n)
+    }
+
+    var pure_b: [220]u8
+    var shim_b: [220]u8
+    var vmz_b: [220]u8
+    var ro_caps_b: [220]u8
+    var ro_pol_b: [220]u8
+    var tamp_b: [220]u8
+    var sym_pol_b: [220]u8
+    var sym_ctl_b: [220]u8
+    var sym_ctl_slash_b: [220]u8
+    var ws_b: [220]u8
+    var ctl1_b: [220]u8
+    var ctl2_b: [220]u8
+    var ev1_b: [256]u8
+    var ev2_b: [256]u8
+    var ws_file_b: [256]u8
+    var ws_pwn_b: [256]u8
+
+    let pure_json = format(pure_b[..], "{tdir}/pure.json").unwrap_or("")
+    let shim_json = format(shim_b[..], "{tdir}/shim.json").unwrap_or("")
+    let vmz_json = format(vmz_b[..], "{tdir}/vmz.json").unwrap_or("")
+    let ro_caps_json = format(ro_caps_b[..], "{tdir}/ro_caps.json").unwrap_or("")
+    let ro_pol_json = format(ro_pol_b[..], "{tdir}/ro_pol.json").unwrap_or("")
+    let tamp_json = format(tamp_b[..], "{tdir}/tampered.json").unwrap_or("")
+    let sym_pol = format(sym_pol_b[..], "{tdir}/sym_pol.json").unwrap_or("")
+    let sym_ctl = format(sym_ctl_b[..], "{tdir}/sym_ctl").unwrap_or("")
+    let sym_ctl_slash = format(sym_ctl_slash_b[..], "{tdir}/sym_ctl/").unwrap_or("")
+    let ws_dir = format(ws_b[..], "{tdir}/ws").unwrap_or("")
+    let ctl1_dir = format(ctl1_b[..], "{tdir}/ctl1").unwrap_or("")
+    let ctl2_dir = format(ctl2_b[..], "{tdir}/ctl2").unwrap_or("")
+    let ev1_path = format(ev1_b[..], "{ctl1_dir}/events").unwrap_or("")
+    let ev2_path = format(ev2_b[..], "{ctl2_dir}/events").unwrap_or("")
+    let ws_base_file = format(ws_file_b[..], "{ws_dir}/base.txt").unwrap_or("")
+    let ws_pwn_file = format(ws_pwn_b[..], "{ws_dir}/pwn.txt").unwrap_or("")
+    let _ = fs.mkdir_all(ws_dir)
+    assert(fs.write_file(ws_base_file, b"base-ro\n").err == 0)
+
+    // 1. Derive policies from real Kuda packages (`wire`, `cmd/cells-shim`, `cmd/cells-vm-zygote`) + pre-generated JSON.
+    let d_wire: [5]str = ["policy", "derive", "wire", "-o", pure_json]
+    assert(runCmd("dist/cells", d_wire[..], out[..], &mut n) == 0, "policy derive wire must succeed")
+    let d_shim: [5]str = ["policy", "derive", "cmd/cells-shim", "-o", shim_json]
+    assert(runCmd("dist/cells", d_shim[..], out[..], &mut n) == 0, "policy derive cmd/cells-shim must succeed")
+    let d_vmz: [5]str = ["policy", "derive", "cmd/cells-vm-zygote", "-o", vmz_json]
+    assert(runCmd("dist/cells", d_vmz[..], out[..], &mut n) == 0, "policy derive cmd/cells-vm-zygote must succeed")
+
+    var p_read: [4096]u8
+    let pn = readSmallFile(pure_json, p_read[..])
+    let p_str = p_read[0..pn].as_str()
+    assert(str.contains(p_str, "\"schema\":\"cells.policy/v1\""), "pure.json must have cells.policy/v1 schema")
+    assert(str.contains(p_str, "\"allow_net\":false,\"allow_write\":false,\"allow_exec\":false,\"allow_env\":false"), "wire package must derive all-false least privilege")
+    assert(str.contains(p_str, "\"policy_sha256\":\""), "policy must include policy_sha256")
+
+    // Pre-generated kuda explain --caps --json file with ONLY read-only capabilities.
+    assert(fs.write_file(ro_caps_json, b"{\"package\":\"ro_demo\",\"path\":\"ro_demo\",\"capabilities\":[{\"function\":\"read\",\"uses\":[\"/fs:ro\",\"/clock:ro\"]}],\"call_graph\":[]}\n").err == 0)
+    let d_ro: [5]str = ["policy", "derive", ro_caps_json, "-o", ro_pol_json]
+    assert(runCmd("dist/cells", d_ro[..], out[..], &mut n) == 0, "policy derive from caps json must succeed")
+
+    // 2. Policy diff tests: identical, creep rejection, allow-ro, tightening.
+    let df_eq: [7]str = ["policy", "diff", pure_json, pure_json, "--max-delta", "none", "--json"]
+    assert(runCmd("dist/cells", df_eq[..], out[..], &mut n) == 0, "identical policy diff must exit 0")
+    assert(str.contains(out[0..n].as_str(), "\"allowed\":true"), "identical diff must report allowed=true")
+
+    let df_creep: [7]str = ["policy", "diff", pure_json, shim_json, "--max-delta", "none", "--json"]
+    assert(runCmd("dist/cells", df_creep[..], out[..], &mut n) == 1, "capability creep under --max-delta none must exit 1")
+    assert(str.contains(out[0..n].as_str(), "\"allowed\":false") && str.contains(out[0..n].as_str(), "\"write_escalated\":true"), "creep diff must flag write escalation")
+
+    let df_ro_none: [7]str = ["policy", "diff", pure_json, ro_pol_json, "--max-delta", "none", "--json"]
+    assert(runCmd("dist/cells", df_ro_none[..], out[..], &mut n) == 1, "adding /fs:ro under --max-delta none must exit 1")
+    let df_ro_ok: [7]str = ["policy", "diff", pure_json, ro_pol_json, "--max-delta", "allow-ro", "--json"]
+    assert(runCmd("dist/cells", df_ro_ok[..], out[..], &mut n) == 0, "adding only /fs:ro + /clock:ro under --max-delta allow-ro must exit 0")
+    let df_rw_ro: [7]str = ["policy", "diff", pure_json, shim_json, "--max-delta", "allow-ro", "--json"]
+    assert(runCmd("dist/cells", df_rw_ro[..], out[..], &mut n) == 1, "adding /fs:rw under --max-delta allow-ro must still exit 1")
+    let df_any: [7]str = ["policy", "diff", pure_json, vmz_json, "--max-delta", "any", "--json"]
+    assert(runCmd("dist/cells", df_any[..], out[..], &mut n) == 0, "--max-delta any must exit 0")
+    let df_tight: [7]str = ["policy", "diff", vmz_json, pure_json, "--max-delta", "none", "--json"]
+    assert(runCmd("dist/cells", df_tight[..], out[..], &mut n) == 0, "removing capabilities (tightening) must exit 0 under --max-delta none")
+
+    // 3. Fail-closed validation: symlink policy, tampered policy_sha256, symlink --synth-ctl (incl. trailing '/').
+    assert(fs.symlink(pure_json, sym_pol).err == 0)
+    let bad_sym: [7]str = ["run", "--tier=1", "--cap-policy", sym_pol, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_sym[0..6], out[..], &mut n) == 2, "symlink --cap-policy must fail closed")
+
+    assert(fs.write_file(tamp_json, b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false,\"allow_write\":true,\"allow_exec\":false,\"allow_env\":false,\"cap_flags\":5,\"declared_uses\":[],\"syscalls\":[],\"policy_sha256\":\"95e068c36a83dca5b50fcdedf9353362532cc7b481f83bc1c3e5f27358d16d01\"}\n").err == 0)
+    let bad_tamp: [7]str = ["run", "--tier=1", "--cap-policy", tamp_json, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_tamp[0..6], out[..], &mut n) == 2, "tampered policy_sha256 must fail closed")
+
+    assert(fs.symlink(ws_dir, sym_ctl).err == 0)
+    let bad_ctl: [7]str = ["run", "--tier=1", "--synth-ctl", sym_ctl_slash, "--", "/bin/true", ""]
+    assert(runCmd("dist/cells", bad_ctl[0..6], out[..], &mut n) != 0, "symlink --synth-ctl (with trailing slash) must fail closed")
+
+    // 4. Live Tier-1 enforcement: env scrubbing + Landlock RO workspace + no-exec + --synth-ctl!
+    let t1_env: [10]str = ["run", "--tier=1", "--cap-policy", pure_json, "--workspace", ws_dir, "--env", "SECRET_T1=hide_me", "--", "/usr/bin/env"]
+    assert(runCmd("dist/cells", t1_env[..], out[..], &mut n) == 0, "Tier-1 --cap-policy /usr/bin/env must succeed")
+    assert(!str.contains(out[0..n].as_str(), "SECRET_T1"), "allow_env=false must scrub caller --env vars")
+
+    let t1_wr: [10]str = ["run", "--tier=1", "--cap-policy", pure_json, "--workspace", ws_dir, "--", "/bin/sh", "-c", "echo pwn > pwn.txt"]
+    assert(runCmd("dist/cells", t1_wr[..], out[..], &mut n) != 0 && !fs.exists(ws_pwn_file), "allow_write=false must deny workspace writes via Landlock")
+
+    let t1_ex: [10]str = ["run", "--tier=1", "--cap-policy", pure_json, "--workspace", ws_dir, "--", "/bin/sh", "-c", "/bin/true"]
+    assert(runCmd("dist/cells", t1_ex[..], out[..], &mut n) != 0, "allow_exec=false must deny subprocess exec via Landlock")
+
+    let t1_ctl: [14]str = [
+        "run", "--tier=1", "--cap-policy", pure_json, "--workspace", ws_dir,
+        "--synth-ctl", ctl1_dir, "--budget-micros", "50000", "--",
+        "/bin/sh", "-c",
+        "read p < \"$CELLS_SYNTH_CTL/policy\"; echo \"POL=$p\"; read b < \"$CELLS_SYNTH_CTL/budget\"; echo \"BUD=$b\"; (echo X > \"$CELLS_SYNTH_CTL/policy\" 2>/dev/null && echo POL_WR || echo POL_RO_OK); printf 'ev_t1\\000bad\\033esc\\n' > \"$CELLS_SYNTH_CTL/events\"",
+    ]
+    assert(runCmd("dist/cells", t1_ctl[..], out[..], &mut n) == 0, "Tier-1 --cap-policy + --synth-ctl must succeed")
+    let t1_out = out[0..n].as_str()
+    assert(str.contains(t1_out, "\"allow_write\":false") && str.contains(t1_out, "\"remaining_micros\":50000") && str.contains(t1_out, "POL_RO_OK"), "Tier-1 synth-ctl output mismatch")
+    var ev1_buf: [256]u8
+    let ev1_n = readSmallFile(ev1_path, ev1_buf[..])
+    assert(ev1_buf[0..ev1_n].as_str() == "ev_t1 bad esc\n", "Tier-1 synth-ctl events must be sanitized")
+
+    // 5. Live Tier-2 KVM enforcement: env scrub + RO /workspace & /tmp + /cells-ctl RO policy/budget & WO events!
+    let caps = runtime.DetectCapabilities()
+    if caps.multi_tenant_safe && fs.exists("dist/cells-guest-init") {
+        let t2_ctl: [17]str = [
+            "run", "--tier=2", "--min-tier=2", "--cap-policy", pure_json, "--workspace", ws_dir,
+            "--env", "SECRET_KVM=hide_kvm", "--synth-ctl", ctl2_dir, "--budget-micros", "77000", "--",
+            "/bin/sh", "-c",
+            "echo \"ENV_K=$SECRET_KVM\"; read p < \"$CELLS_SYNTH_CTL/policy\"; echo \"VP=$p\"; read b < \"$CELLS_SYNTH_CTL/budget\"; echo \"VB=$b\"; (echo x > /cells-ctl/policy 2>/dev/null && echo VP_WR || echo VP_RO_OK); (echo x > /cells-ctl/evil 2>/dev/null && echo VC_NEW || echo VC_NOCREATE_OK); (echo x > /workspace/pwn 2>/dev/null && echo WS_WR || echo WS_RO_OK); (echo x > /tmp/pwn 2>/dev/null && echo TMP_WR || echo TMP_RO_OK); printf 'ev_t2\\000ok\\n' > \"$CELLS_SYNTH_CTL/events\"",
+        ]
+        assert(runCmdLong("dist/cells", t2_ctl[..], out[..], &mut n) == 0, "Tier-2 KVM --cap-policy + --synth-ctl must succeed")
+        let t2_out = out[0..n].as_str()
+        assert(!str.contains(t2_out, "hide_kvm"), "Tier-2 KVM allow_env=false must scrub env")
+        assert(str.contains(t2_out, "\"tier\":2") && str.contains(t2_out, "\"remaining_micros\":77000"), "Tier-2 KVM /cells-ctl policy & budget mismatch")
+        assert(str.contains(t2_out, "VP_RO_OK") && str.contains(t2_out, "VC_NOCREATE_OK") && str.contains(t2_out, "WS_RO_OK") && str.contains(t2_out, "TMP_RO_OK"), "Tier-2 KVM read-only Landlock & MS_RDONLY checks must hold")
+        var ev2_buf: [256]u8
+        let ev2_n = readSmallFile(ev2_path, ev2_buf[..])
+        assert(ev2_buf[0..ev2_n].as_str() == "ev_t2 ok\n", "Tier-2 synth-ctl events must be sanitized")
+    }
+
+    // 6. Verify `cells ws run --cap-policy` also enforces read-only Landlock & env scrub on named workspaces.
+    var st_b2: [220]u8
+    var ste_b2: [260]u8
+    var wsn_b2: [64]u8
+    let st2 = format(st_b2[..], "{tdir}/ws_state").unwrap_or("")
+    let ste2 = format(ste_b2[..], "CELLS_STATE_DIR={st2}").unwrap_or("")
+    let wsn2 = format(wsn_b2[..], "ws-pol-{pid}").unwrap_or("")
+    let wenv2: [1]str = [ste2]
+    let _ = fs.mkdir_all(st2)
+    let wsc2: [4]str = ["ws", "create", wsn2, ws_dir]
+    assert(runCmdWithEnv("dist/cells", wsc2[..], wenv2[..], 15000u64, out[..], &mut n) == 0)
+    let wsr2: [12]str = [
+        "ws", "run", "--tier=1", "--cap-policy", pure_json, "--env", "WS_SECRET=nope", wsn2, "--",
+        "/bin/sh", "-c", "echo \"S=$WS_SECRET\"; (echo x > ws_pwn.txt 2>/dev/null && echo WR_BAD || echo WS_RO_ENFORCED)",
+    ]
+    assert(runCmdWithEnv("dist/cells", wsr2[..], wenv2[..], 15000u64, out[..], &mut n) == 0)
+    let wsr2_out = out[0..n].as_str()
+    assert(!str.contains(wsr2_out, "nope") && str.contains(wsr2_out, "WS_RO_ENFORCED"), "cells ws run --cap-policy must enforce RO Landlock & env scrub")
+    let wsrm2: [3]str = ["ws", "rm", wsn2]
+    assert(runCmdWithEnv("dist/cells", wsrm2[..], wenv2[..], 10000u64, out[..], &mut n) == 0)
+}
+
+test "cells_ws_checkpoint_fork_and_cellmount_synth9p_factotum_live" {
+    if !fs.exists("dist/cells") || !fs.exists("dist/cells-cellmount") {
+        return
+    }
+    let pid = os.pid()
+    var tdir_b: [160]u8
+    var st_b: [200]u8
+    var env_b: [240]u8
+    var base_b: [200]u8
+    var fbase_b: [240]u8
+    var ws_main_b: [64]u8
+    var ws_a_b: [64]u8
+    var ws_b_b: [64]u8
+    var ws_live_b: [64]u8
+    var fsock_b: [120]u8
+    var uaddr_b: [140]u8
+    var evout_b: [240]u8
+
+    let tdir = format(tdir_b[..], "/tmp/cells_ck_test_{pid}").unwrap_or("")
+    let state_dir = format(st_b[..], "{tdir}/state").unwrap_or("")
+    let state_env = format(env_b[..], "CELLS_STATE_DIR={state_dir}").unwrap_or("")
+    let base_dir = format(base_b[..], "{tdir}/base").unwrap_or("")
+    let fbase = format(fbase_b[..], "{base_dir}/seed.txt").unwrap_or("")
+    let ws_main = format(ws_main_b[..], "ws-ck-{pid}").unwrap_or("")
+    let ws_a = format(ws_a_b[..], "ws-fa-{pid}").unwrap_or("")
+    let ws_b = format(ws_b_b[..], "ws-fb-{pid}").unwrap_or("")
+    let ws_live = format(ws_live_b[..], "ws-fl-{pid}").unwrap_or("")
+    let fact_sock = format(fsock_b[..], "/tmp/cells_p9f_{pid}.sock").unwrap_or("")
+    let fact_uaddr = format(uaddr_b[..], "unix:{fact_sock}").unwrap_or("")
+    let ev_out = format(evout_b[..], "{tdir}/p9_events.log").unwrap_or("")
+
+    let _ = fs.mkdir_all(state_dir)
+    let _ = fs.mkdir_all(base_dir)
+    assert(fs.write_file(fbase, b"seed-v0\n").err == 0)
+
+    var out: [16384]u8
+    var n: usize = 0
+    let wenv: [1]str = [state_env]
+    defer {
+        fs.unlink(fact_sock)
+        var rm_a: [2]str = ["-rf", tdir]
+        let _ = runCmd("/bin/rm", rm_a[..], out[..], &mut n)
+    }
+
+    // 1. Create workspace, mutate step1, create checkpoint `ckpt1` with linked VM snapshot metadata.
+    let c_args: [4]str = ["ws", "create", ws_main, base_dir]
+    assert(runCmdWithEnv("dist/cells", c_args[..], wenv[..], 15000u64, out[..], &mut n) == 0)
+    let r1: [8]str = ["ws", "run", "--tier=1", ws_main, "--", "/bin/sh", "-c", "echo step1 > step1.txt"]
+    assert(runCmdWithEnv("dist/cells", r1[..], wenv[..], 15000u64, out[..], &mut n) == 0)
+
+    let ck_args: [7]str = ["ws", "checkpoint", ws_main, "ckpt1", "--snapshot", "base-v11", "--json"]
+    assert(runCmdWithEnv("dist/cells", ck_args[..], wenv[..], 15000u64, out[..], &mut n) == 0, "ws checkpoint must succeed")
+    let ck_out = out[0..n].as_str()
+    assert(str.contains(ck_out, "\"checkpoint\":\"ckpt1\"") && str.contains(ck_out, "\"vm_snapshot\":\"base-v11\"") && str.contains(ck_out, "\"mode\":\"overlay\""), "checkpoint JSON mismatch")
+
+    let ls_ck: [4]str = ["ws", "checkpoints", ws_main, "--json"]
+    assert(runCmdWithEnv("dist/cells", ls_ck[..], wenv[..], 10000u64, out[..], &mut n) == 0)
+    assert(str.contains(out[0..n].as_str(), "\"checkpoint\":\"ckpt1\""), "ws checkpoints must list ckpt1")
+
+    // Mutate ws_main AFTER ckpt1 (step2.txt must NOT appear in forks from ckpt1).
+    let r2: [8]str = ["ws", "run", "--tier=1", ws_main, "--", "/bin/sh", "-c", "echo step2 > step2.txt"]
+    assert(runCmdWithEnv("dist/cells", r2[..], wenv[..], 15000u64, out[..], &mut n) == 0)
+
+    // 2. Fork two independent CoW branches from `ckpt1` + one live fork of ws_main.
+    let fa_args: [7]str = ["ws", "fork", ws_main, ws_a, "--from", "ckpt1", "--json"]
+    let fb_args: [7]str = ["ws", "fork", ws_main, ws_b, "--from", "ckpt1", "--json"]
+    let fl_args: [5]str = ["ws", "fork", ws_main, ws_live, "--json"]
+    assert(runCmdWithEnv("dist/cells", fa_args[..], wenv[..], 15000u64, out[..], &mut n) == 0, "ws fork A from ckpt1 must succeed")
+    assert(str.contains(out[0..n].as_str(), "\"vm_snapshot\":\"base-v11\""), "fork A must carry vm_snapshot metadata")
+    assert(runCmdWithEnv("dist/cells", fb_args[..], wenv[..], 15000u64, out[..], &mut n) == 0, "ws fork B from ckpt1 must succeed")
+    assert(runCmdWithEnv("dist/cells", fl_args[..], wenv[..], 15000u64, out[..], &mut n) == 0, "live ws fork must succeed")
+
+    // Branch A & B diverge independently from ckpt1 (neither sees step2.txt or each other).
+    let ra: [8]str = ["ws", "run", "--tier=1", ws_a, "--", "/bin/sh", "-c", "test -f step1.txt && test ! -e step2.txt && echo branchA > only_a.txt && echo A_OK"]
+    let rb: [8]str = ["ws", "run", "--tier=1", ws_b, "--", "/bin/sh", "-c", "test -f step1.txt && test ! -e step2.txt && test ! -e only_a.txt && echo branchB > only_b.txt && echo B_OK"]
+    let rl: [8]str = ["ws", "run", "--tier=1", ws_live, "--", "/bin/sh", "-c", "test -f step1.txt && test -f step2.txt && echo LIVE_OK"]
+    assert(runCmdWithEnv("dist/cells", ra[..], wenv[..], 15000u64, out[..], &mut n) == 0 && str.contains(out[0..n].as_str(), "A_OK"))
+    assert(runCmdWithEnv("dist/cells", rb[..], wenv[..], 15000u64, out[..], &mut n) == 0 && str.contains(out[0..n].as_str(), "B_OK"))
+    assert(runCmdWithEnv("dist/cells", rl[..], wenv[..], 15000u64, out[..], &mut n) == 0 && str.contains(out[0..n].as_str(), "LIVE_OK"))
+
+    // Clean teardown removes workspaces and checkpoints cleanly.
+    let rms: [4]str = [ws_a, ws_b, ws_live, ws_main]
+    for k in 0..4 {
+        let rm_a: [3]str = ["ws", "rm", rms[k]]
+        assert(runCmdWithEnv("dist/cells", rm_a[..], wenv[..], 10000u64, out[..], &mut n) == 0)
+    }
+
+    // 3. Live zero-alloc `cells-cellmount serve9p --synth --factotum-sock` over stdio 9P2000.L frames!
+    fs.unlink(fact_sock)
+    let fact_lfd = net.listen(fact_uaddr)?
+    defer net.close(fact_lfd)
+
+    let cm_args: [9]str = [
+        "serve9p", "--synth", "--budget-micros", "42000",
+        "--events-out", ev_out, "--factotum-sock", fact_sock, base_dir,
+    ]
+    var empty_env: [0]str
+    var cm_in: i32 = -1
+    var cm_out: i32 = -1
+    let cm_pid = proc.start_pipes("dist/cells-cellmount", cm_args[..], empty_env[..], "", &mut cm_in, &mut cm_out)?
+    defer {
+        if cm_in >= 0 { fs.close(cm_in) }
+        if cm_out >= 0 { fs.close(cm_out) }
+        let _ = proc.kill(cm_pid, 9)
+        var ec: i32 = 0
+        for _ in 0..50 {
+            let wr = proc.wait_nb(cm_pid, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1)
+        }
+    }
+
+    var req: [512]u8
+    var resp: [1024]u8
+    var fact_hits: usize = 0
+
+    // Tversion
+    put32LE_t(req[..], 7, 8192u32)
+    var off = put9pStr_t(req[..], 11, b"9P2000.L")
+    put32LE_t(req[..], 0, off as u32); req[4] = 100u8; put16LE_t(req[..], 5, 0xffffu16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..off], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 101u8)
+
+    // Tattach aname="ctl" -> fid=1
+    put32LE_t(req[..], 7, 1u32); put32LE_t(req[..], 11, 0xffffffffu32)
+    off = put9pStr_t(req[..], 15, b"")
+    off = put9pStr_t(req[..], off, b"ctl")
+    put32LE_t(req[..], off, 0u32); off += 4
+    put32LE_t(req[..], 0, off as u32); req[4] = 104u8; put16LE_t(req[..], 5, 1u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..off], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 105u8)
+
+    // Twalk "factotum" -> fid=2, Tlopen RDWR, Twrite challenge -> host signs -> Tread signature!
+    put32LE_t(req[..], 7, 1u32); put32LE_t(req[..], 11, 2u32); put16LE_t(req[..], 15, 1u16)
+    off = put9pStr_t(req[..], 17, b"factotum")
+    put32LE_t(req[..], 0, off as u32); req[4] = 110u8; put16LE_t(req[..], 5, 2u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..off], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 111u8)
+
+    put32LE_t(req[..], 7, 2u32); put32LE_t(req[..], 11, 2u32) // RDWR
+    put32LE_t(req[..], 0, 15u32); req[4] = 12u8; put16LE_t(req[..], 5, 3u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..15], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 13u8)
+
+    let chal = b"sign:kuda-plan9-msg"
+    put32LE_t(req[..], 7, 2u32); put64LE_t(req[..], 11, 0u64); put32LE_t(req[..], 19, chal.len as u32)
+    for k in 0..chal.len { req[23 + k] = chal[k] }
+    put32LE_t(req[..], 0, (23 + chal.len) as u32); req[4] = 118u8; put16LE_t(req[..], 5, 4u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..23 + chal.len], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 119u8)
+    assert(fact_hits == 1, "host Factotum Unix socket must receive exact challenge")
+
+    put32LE_t(req[..], 7, 2u32); put64LE_t(req[..], 11, 0u64); put32LE_t(req[..], 19, 256u32)
+    put32LE_t(req[..], 0, 23u32); req[4] = 116u8; put16LE_t(req[..], 5, 5u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..23], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 117u8)
+    let sig_n = get32LE_t(resp[..], 7) as usize
+    assert(resp[11..11 + sig_n].as_str() == "PLAN9_FACTOTUM_SIG:sign:kuda-plan9-msg\n", "9P .cells/factotum signature mismatch")
+
+    // Tclunk fid=2 must zero-wipe prior signature so re-opening & reading returns 0 bytes!
+    put32LE_t(req[..], 7, 2u32)
+    put32LE_t(req[..], 0, 11u32); req[4] = 120u8; put16LE_t(req[..], 5, 6u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..11], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 121u8)
+
+    put32LE_t(req[..], 7, 1u32); put32LE_t(req[..], 11, 3u32); put16LE_t(req[..], 15, 1u16)
+    off = put9pStr_t(req[..], 17, b"factotum")
+    put32LE_t(req[..], 0, off as u32); req[4] = 110u8; put16LE_t(req[..], 5, 7u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..off], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 111u8)
+    put32LE_t(req[..], 7, 3u32); put32LE_t(req[..], 11, 0u32)
+    put32LE_t(req[..], 0, 15u32); req[4] = 12u8; put16LE_t(req[..], 5, 8u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..15], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 13u8)
+    put32LE_t(req[..], 7, 3u32); put64LE_t(req[..], 11, 0u64); put32LE_t(req[..], 19, 256u32)
+    put32LE_t(req[..], 0, 23u32); req[4] = 116u8; put16LE_t(req[..], 5, 9u16)
+    assert(sendRecv9pFrame(cm_in, cm_out, req[0..23], resp[..], fact_lfd, &mut fact_hits) > 0 && resp[4] == 117u8)
+    assert(get32LE_t(resp[..], 7) == 0u32, "Tclunk must wipe prior Factotum signature")
+
+    // Close stdin so cells-cellmount exits cleanly.
+    fs.close(cm_in)
+    cm_in = -1
 }

@@ -61,7 +61,8 @@ test "wire_cellreq1_cellrsp1_roundtrip_and_corrupt_magic" {
 
     var req: wire.CellExecReq
     wire.ReqInit(&mut req, 1001u64)
-    req.flags = wire.CELL_FLAG_NETWORK_ISOLATE | wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP
+    req.flags = wire.CELL_FLAG_NETWORK_ISOLATE | wire.CELL_FLAG_NO_NEW_PRIVS | wire.CELL_FLAG_LANDLOCK | wire.CELL_FLAG_SECCOMP | wire.CELL_FLAG_SYNTH_EVENTS_RW0
+    req.cap_flags = wire.CAP_FLAG_ENFORCE | wire.CAP_FLAG_ALLOW_EXEC
     req.landlock_abi = 3
     req.base_dir_off = wire.ReqIntern(&mut req, "/ro/base")
     req.argc = 2u16
@@ -74,6 +75,7 @@ test "wire_cellreq1_cellrsp1_roundtrip_and_corrupt_magic" {
     var dec: wire.CellExecReq
     assert(wire.DecodeReq(req_buf[..], &mut dec).err == 0)
     assert(dec.req_id == 1001u64 && dec.landlock_abi == 3)
+    assert(dec.cap_flags == (wire.CAP_FLAG_ENFORCE | wire.CAP_FLAG_ALLOW_EXEC), "cap_flags round-trip mismatch")
     assert(wire.ReqStr(&dec, dec.base_dir_off) == "/ro/base")
     assert(wire.ReqStr(&dec, dec.argv_off[0]) == "/bin/echo")
     assert(wire.ReqStr(&dec, dec.argv_off[1]) == "hi")
@@ -335,4 +337,182 @@ test "cap9p_9p2000l_vfs_lifecycle_and_ro_erofs" {
 func putU32W_ret(mut dst: []mut u8, off: usize, v: u32) -> usize {
     putU32W(dst, off, v)
     return off + 4
+}
+
+test "cap9p_synth_control_fs_policy_budget_events_and_security" {
+    var bbuf: [256]u8
+    let base = makeCap9pTempDir(bbuf[..], "synth")
+    defer {
+        let _ = stdfs.RemoveAll(base)
+    }
+    var ev_p_b: [320]u8
+    var bud_p_b: [320]u8
+    var sym_p_b: [320]u8
+    let ev_log = format(ev_p_b[..], "{base}/events.log").unwrap_or("")
+    let bud_file = format(bud_p_b[..], "{base}/budget.json").unwrap_or("")
+    let sym_file = format(sym_p_b[..], "{base}/sym_bad").unwrap_or("")
+    assert(fs.write_file(bud_file, b"{\"limit_micros\":50000,\"spent_micros\":1200,\"remaining_micros\":48800}\n").err == 0)
+    assert(fs.symlink("/etc/hosts", sym_file).err == 0)
+
+    var vfs: cap9p.Vfs
+    assert(cap9p.Init(&mut vfs, base, "").err == 0)
+    cap9p.SynthEnable(&mut vfs)
+    cap9p.SynthSetPolicy(b"{\"schema\":\"cells.policy/v1\",\"allow_net\":false,\"allow_write\":false}\n")
+    cap9p.SynthSetBudgetMicros(10000u64, 500u64)
+    assert(cap9p.SynthSetEventsLog(ev_log).err == 0, "SynthSetEventsLog must accept valid host path")
+    assert(cap9p.SynthSetBudgetFile(sym_file).err != 0, "symlink budget file must fail closed")
+    assert(cap9p.SynthSetEventsLog(sym_file).err != 0, "symlink events log must fail closed")
+    assert(cap9p.SynthSetFactotumSock(sym_file).err != 0, "symlink factotum sock must fail closed")
+    assert(cap9p.SynthSetFactotumSock(bud_file).err != 0, "non-socket factotum path must fail closed")
+
+    var req: [4096]u8
+    var resp: [4096]u8
+
+    // 1. Tversion
+    var off = putU32W_ret(req[..], 7, p9.P9_DEFAULT_MSIZE)
+    off = put9pStr(req[..], off, p9.P9_PROTO_9P2000L.bytes())
+    encode9pHdr(req[..], off as u32, p9.P9_TVERSION, 0xffffu16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 101u8)
+
+    // 2. Attach RO base (fid=1) and walk [".cells", "policy"] -> fid=2
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 0xffffffffu32)
+    off = put9pStr(req[..], 15, b"")
+    off = put9pStr(req[..], off, b"base")
+    putU32W(req[..], off, 0u32)
+    off += 4
+    encode9pHdr(req[..], off as u32, p9.P9_TATTACH, 1u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 105u8)
+
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 2u32)
+    putU16W(req[..], 15, 2u16)
+    off = put9pStr(req[..], 17, b".cells")
+    off = put9pStr(req[..], off, b"policy")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 2u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 111u8, "walk .cells/policy must succeed")
+
+    // Writing to .cells/policy must fail with EROFS on Tlopen.
+    putU32W(req[..], 7, 2u32)
+    putU32W(req[..], 11, p9.P9_DOTL_WRONLY)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 3u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..15], resp[..]).err == 0 && resp[4] == 7u8 && getU32W(resp[..], 7) == cap9p.ERRNO_EROFS)
+
+    // RO open & read .cells/policy succeeds.
+    putU32W(req[..], 7, 2u32)
+    putU32W(req[..], 11, p9.P9_DOTL_RDONLY)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 4u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..15], resp[..]).err == 0 && resp[4] == 13u8)
+
+    putU32W(req[..], 7, 2u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, 256u32)
+    encode9pHdr(req[..], 23u32, p9.P9_TREAD, 5u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..23], resp[..]).err == 0 && resp[4] == 117u8)
+    let plen = getU32W(resp[..], 7) as usize
+    assert(str.contains(resp[11..11 + plen].as_str(), "\"schema\":\"cells.policy/v1\""), ".cells/policy must return active policy")
+
+    // 3. Direct attach aname="ctl" -> fid=10, walk "budget" -> fid=11
+    putU32W(req[..], 7, 10u32)
+    putU32W(req[..], 11, 0xffffffffu32)
+    off = put9pStr(req[..], 15, b"")
+    off = put9pStr(req[..], off, b"ctl")
+    putU32W(req[..], off, 0u32)
+    off += 4
+    encode9pHdr(req[..], off as u32, p9.P9_TATTACH, 6u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 105u8, "attach ctl must succeed")
+
+    putU32W(req[..], 7, 10u32)
+    putU32W(req[..], 11, 11u32)
+    putU16W(req[..], 15, 1u16)
+    off = put9pStr(req[..], 17, b"budget")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 7u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 111u8)
+
+    putU32W(req[..], 7, 11u32)
+    putU32W(req[..], 11, p9.P9_DOTL_RDONLY)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 8u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..15], resp[..]).err == 0 && resp[4] == 13u8)
+
+    putU32W(req[..], 7, 11u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, 256u32)
+    encode9pHdr(req[..], 23u32, p9.P9_TREAD, 9u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..23], resp[..]).err == 0 && resp[4] == 117u8)
+    let blen1 = getU32W(resp[..], 7) as usize
+    assert(str.contains(resp[11..11 + blen1].as_str(), "\"remaining_micros\":9500"), "static budget mismatch")
+
+    // Live budget file refresh updates subsequent reads automatically!
+    assert(cap9p.SynthSetBudgetFile(bud_file).err == 0)
+    putU32W(req[..], 7, 11u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, 256u32)
+    encode9pHdr(req[..], 23u32, p9.P9_TREAD, 10u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..23], resp[..]).err == 0 && resp[4] == 117u8)
+    let blen2 = getU32W(resp[..], 7) as usize
+    assert(str.contains(resp[11..11 + blen2].as_str(), "\"remaining_micros\":48800"), "live budget file refresh mismatch")
+
+    // 4. Unattached factotum must fail closed with ENOENT on walk.
+    putU32W(req[..], 7, 10u32)
+    putU32W(req[..], 11, 12u32)
+    putU16W(req[..], 15, 1u16)
+    off = put9pStr(req[..], 17, b"factotum")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 11u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 7u8 && getU32W(resp[..], 7) == cap9p.ERRNO_ENOENT)
+
+    // 5. Walk .cells/events from RO base (fid=1 -> fid=13): RO open fails EACCES, WRONLY succeeds, NUL/ESC sanitized, 64 KiB cap enforced!
+    putU32W(req[..], 7, 1u32)
+    putU32W(req[..], 11, 13u32)
+    putU16W(req[..], 15, 2u16)
+    off = put9pStr(req[..], 17, b".cells")
+    off = put9pStr(req[..], off, b"events")
+    encode9pHdr(req[..], off as u32, p9.P9_TWALK, 12u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..off], resp[..]).err == 0 && resp[4] == 111u8)
+
+    putU32W(req[..], 7, 13u32)
+    putU32W(req[..], 11, p9.P9_DOTL_RDONLY)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 13u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..15], resp[..]).err == 0 && resp[4] == 7u8 && getU32W(resp[..], 7) == cap9p.ERRNO_EACCES)
+
+    putU32W(req[..], 7, 13u32)
+    putU32W(req[..], 11, p9.P9_DOTL_WRONLY)
+    encode9pHdr(req[..], 15u32, p9.P9_TLOPEN, 14u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..15], resp[..]).err == 0 && resp[4] == 13u8, "events WRONLY open must succeed on RO base")
+
+    // Twrite with NUL + ESC bytes -> sanitized to spaces & persisted to ev_log.
+    let ev_msg: [11]u8 = [101u8, 118u8, 49u8, 0u8, 98u8, 97u8, 100u8, 27u8, 101u8, 115u8, 99u8]
+    putU32W(req[..], 7, 13u32)
+    putU64W(req[..], 11, 0u64)
+    putU32W(req[..], 19, ev_msg.len as u32)
+    for k in 0..ev_msg.len { req[23 + k] = ev_msg[k] }
+    encode9pHdr(req[..], (23 + ev_msg.len) as u32, p9.P9_TWRITE, 15u16)
+    assert(cap9p.HandleFrame(&mut vfs, req[0..23 + ev_msg.len], resp[..]).err == 0 && resp[4] == 119u8)
+    let ev_got = cap9p.SynthEventsData()
+    assert(ev_got.as_str() == "ev1 bad esc\n", "events must sanitize NUL/ESC and append newline")
+
+    var persisted: [128]u8
+    let pfd = fs.open_ro(ev_log)?
+    let pn = fs.pread(pfd, 0u64, persisted[..])?
+    fs.close(pfd)
+    assert(persisted[0..pn].as_str() == "ev1 bad esc\n", "events log must persist sanitized events")
+
+    // Verify 64 KiB bound fails closed with ENOSPC (28).
+    var chunk: [2048]u8
+    for k in 0..2048 { chunk[k] = 65u8 }
+    chunk[2047] = 10u8
+    var hit_nospc = false
+    for round in 0..35 {
+        putU32W(req[..], 7, 13u32)
+        putU64W(req[..], 11, 0u64)
+        putU32W(req[..], 19, 2048u32)
+        for k in 0..2048 { req[23 + k] = chunk[k] }
+        encode9pHdr(req[..], 2071u32, p9.P9_TWRITE, (20 + round) as u16)
+        assert(cap9p.HandleFrame(&mut vfs, req[0..2071], resp[..]).err == 0)
+        if resp[4] == 7u8 && getU32W(resp[..], 7) == cap9p.ERRNO_ENOSPC {
+            hit_nospc = true
+            break
+        }
+    }
+    assert(hit_nospc, "events writes exceeding 64 KiB must fail closed with ENOSPC")
+    cap9p.SynthReset(&mut vfs)
 }
