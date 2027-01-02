@@ -90,6 +90,7 @@ func serve9pStdio(
     budget_file: str,
     events_out: str,
     fact_sock: str,
+    fact_proto: u8,
 ) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stderr:wo {
     let init_res = cap9p.Init(&mut g_vfs, root_dir, "")
     if init_res.err != 0 {
@@ -140,6 +141,11 @@ func serve9pStdio(
                 eprintln("cells-cellmount: invalid --factotum-sock (errno {})", fr.err)
                 return 1
             }
+            let pr = cap9p.SynthSetFactotumProto(fact_proto)
+            if pr.err != 0 {
+                eprintln("cells-cellmount: invalid --factotum-proto (errno {})", pr.err)
+                return 1
+            }
         }
     }
 
@@ -183,7 +189,14 @@ func serve9pStdio(
 }
 
 func printUsage() uses /io/stderr:wo {
-    eprintln("usage: cells-cellmount --check | verify <artifact.cell> | unpack <artifact.cell> <dest> | serve9p [--synth] [--policy-file <p>] [--budget-micros <N>] [--budget-file <p>] [--events-out <p>] [--factotum-sock <p>] <root-dir>")
+    eprintln("usage: cells-cellmount --check | verify <artifact.cell> | unpack <artifact.cell> <dest> | serve9p [--synth] [--policy-file <p>] [--budget-micros <N>] [--budget-file <p>] [--events-out <p>] [--factotum-sock <p>] [--factotum-proto auto|factotum|line] <root-dir>")
+}
+
+func parseFactProto(s: str) -> ?u8 {
+    if s == "auto" { return some(cap9p.FACT_PROTO_AUTO) }
+    if s == "line" { return some(cap9p.FACT_PROTO_LINE) }
+    if s == "factotum" || s == "9p" { return some(cap9p.FACT_PROTO_9P) }
+    return none
 }
 
 func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /net:rw, /clock:ro {
@@ -230,6 +243,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /net:rw, /clock:ro
         var budget_file = ""
         var events_out = ""
         var fact_sock = ""
+        var fact_proto = cap9p.FACT_PROTO_AUTO
         var root_dir = ""
         var i: usize = 2
         while i < argc {
@@ -258,6 +272,17 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /net:rw, /clock:ro
                 i += 1
                 fact_sock = os.argv(i)
                 synth_on = true
+            } else if str.starts_with(arg, "--factotum-proto=") {
+                let pv = parseFactProto(str.slice(arg, 17, arg.len))
+                if pv.is_none() { printUsage(); return 2 }
+                fact_proto = pv.unwrap_or(cap9p.FACT_PROTO_AUTO)
+                synth_on = true
+            } else if arg == "--factotum-proto" && i + 1 < argc {
+                i += 1
+                let pv = parseFactProto(os.argv(i))
+                if pv.is_none() { printUsage(); return 2 }
+                fact_proto = pv.unwrap_or(cap9p.FACT_PROTO_AUTO)
+                synth_on = true
             } else if str.starts_with(arg, "-") {
                 printUsage()
                 return 2
@@ -273,7 +298,7 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /net:rw, /clock:ro
             printUsage()
             return 2
         }
-        return serve9pStdio(root_dir, synth_on, policy_file, budget_micros, budget_file, events_out, fact_sock)
+        return serve9pStdio(root_dir, synth_on, policy_file, budget_micros, budget_file, events_out, fact_sock, fact_proto)
     }
     printUsage()
     return 2

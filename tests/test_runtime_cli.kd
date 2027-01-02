@@ -2,6 +2,8 @@ pkg tests
 
 import cells.runtime
 import cells.wire
+import std.factotum
+import std.plan9 as p9
 
 func runCmd(bin: str, args: []str, mut out: []mut u8, out_len: &mut usize) -> i32 uses /proc:exec {
     *out_len = 0
@@ -2222,4 +2224,287 @@ test "cells_ws_checkpoint_fork_and_cellmount_synth9p_factotum_live" {
     // Close stdin so cells-cellmount exits cleanly.
     fs.close(cm_in)
     cm_in = -1
+}
+
+func readExactNet_t(fd: i32, mut dst: []mut u8, timeout_ms: u32) -> bool uses /net:rw {
+    var got: usize = 0
+    while got < dst.len {
+        let rr = net.read_timeout(fd, dst[got..dst.len], timeout_ms)
+        if rr.err != 0 || rr.val == 0 { return false }
+        got += rr.val
+    }
+    return true
+}
+
+func serveOneFactotum9PConn_t(cfd: i32, vault: &mut factotum.Vault) uses /net:rw {
+    var st: factotum.ServerState
+    factotum.ServerInit(&mut st)
+    var req_buf: [4608]u8
+    var resp_buf: [4608]u8
+    for _ in 0..32 {
+        if !readExactNet_t(cfd, req_buf[0..4], 1000u32) { break }
+        let total = get32LE_t(req_buf[..], 0) as usize
+        if total < p9.P9_HDR_SIZE || total > req_buf.len { break }
+        if !readExactNet_t(cfd, req_buf[4..total], 1000u32) { break }
+        let rlen = factotum.HandleFrame(vault, &mut st, req_buf[0..total], resp_buf[..])
+        if rlen.err != 0 || rlen.val == 0 { break }
+        var sent: usize = 0
+        while sent < rlen.val {
+            let wr = net.write_timeout(cfd, resp_buf[sent..rlen.val], 1000u32)
+            if wr.err != 0 || wr.val == 0 { return }
+            sent += wr.val
+        }
+    }
+}
+
+func sendRecv9pFrameFactotum_t(
+    in_w: i32,
+    out_r: i32,
+    req: []u8,
+    mut resp: []mut u8,
+    fact_lfd: i32,
+    vault: &mut factotum.Vault,
+    fact_hits: &mut usize,
+) -> usize uses /fs:rw, /net:rw {
+    if !writeExactPipe(in_w, req) { return 0 }
+    var got: usize = 0
+    var need: usize = 4
+    while got < need {
+        if fact_lfd >= 0 {
+            let cfd = net.accept_timeout(fact_lfd, 0u32) ?? -1i32
+            if cfd >= 0 {
+                *fact_hits += 1
+                serveOneFactotum9PConn_t(cfd, vault)
+                net.close(cfd)
+            }
+        }
+        var pf: [1]i32 = [out_r]
+        var pe: [1]u16 = [1u16]
+        var po: [1]u16 = [0u16]
+        if (net.poll(pf[..], pe[..], po[..], 10u32) ?? 0) > 0 && (po[0] & 1u16) != 0u16 {
+            let r = fs.read_fd(out_r, resp[got..need])
+            if r.err != 0 || r.val == 0 { return 0 }
+            got += r.val
+            if got == 4 && need == 4 {
+                let flen = get32LE_t(resp[..], 0) as usize
+                if flen < p9.P9_HDR_SIZE || flen > resp.len { return 0 }
+                need = flen
+            }
+        }
+    }
+    return need
+}
+
+test "cells_cellmount_synth9p_std_factotum_interop_live" {
+    if !fs.exists("dist/cells-cellmount") {
+        return
+    }
+    let pid = os.pid()
+    var tdir_b: [160]u8
+    var root_b: [200]u8
+    var fsock_b: [120]u8
+    var uaddr_b: [140]u8
+    var lsock_b: [120]u8
+    var luaddr_b: [140]u8
+
+    let tdir = format(tdir_b[..], "/tmp/cells_fact9p_{pid}").unwrap_or("")
+    let root_dir = format(root_b[..], "{tdir}/root").unwrap_or("")
+    let fact_sock = format(fsock_b[..], "/tmp/cells_f9p_{pid}.sock").unwrap_or("")
+    let fact_uaddr = format(uaddr_b[..], "unix:{fact_sock}").unwrap_or("")
+    let line_sock = format(lsock_b[..], "/tmp/cells_fln_{pid}.sock").unwrap_or("")
+    let line_uaddr = format(luaddr_b[..], "unix:{line_sock}").unwrap_or("")
+
+    let _ = fs.mkdir_all(root_dir)
+    var out: [4096]u8
+    var n: usize = 0
+    defer {
+        fs.unlink(fact_sock)
+        fs.unlink(line_sock)
+        var rm_a: [2]str = ["-rf", tdir]
+        let _ = runCmd("/bin/rm", rm_a[..], out[..], &mut n)
+    }
+
+    // Reject invalid --factotum-proto values fail-closed (exit 2).
+    let bad_proto: [5]str = ["serve9p", "--synth", "--factotum-proto", "bogus", root_dir]
+    assert(runCmd("dist/cells-cellmount", bad_proto[..], out[..], &mut n) == 2, "invalid --factotum-proto must exit 2")
+
+    // Prepare real std.factotum Vault + AF_UNIX listener (identical wire protocol to k8d/.k8d/factotum.sock).
+    var vault: factotum.Vault
+    factotum.VaultInit(&mut vault)
+    let secret_key = b"test-hmac-secret-v11"
+    let msg = b"hello-cells-9p"
+    assert(factotum.VaultPut(&mut vault, "SIGN_KEY", "default", factotum.KEY_HMAC, secret_key).err == 0)
+
+    var exp_hex: [128]u8
+    let exp_len = factotum.VaultSignHMAC(&vault, "SIGN_KEY", msg, exp_hex[..])?
+    assert(exp_len == 64, "HMAC-SHA256 hex digest must be 64 bytes")
+    var exp_line_b: [80]u8
+    let exp_hex_s = exp_hex[0..exp_len].as_str()
+    let exp_sig_line = format(exp_line_b[..], "{exp_hex_s}\n").unwrap_or("")
+
+    fs.unlink(fact_sock)
+    let fact_lfd = net.listen(fact_uaddr)?
+    defer net.close(fact_lfd)
+
+    // 1. Default --factotum-proto auto against real std.factotum 9P2000.L AF_UNIX socket.
+    let cm_args1: [5]str = ["serve9p", "--synth", "--factotum-sock", fact_sock, root_dir]
+    var empty_env: [0]str
+    var cm_in: i32 = -1
+    var cm_out: i32 = -1
+    let cm_pid1 = proc.start_pipes("dist/cells-cellmount", cm_args1[..], empty_env[..], "", &mut cm_in, &mut cm_out)?
+    defer {
+        if cm_in >= 0 { fs.close(cm_in) }
+        if cm_out >= 0 { fs.close(cm_out) }
+        let _ = proc.kill(cm_pid1, 9)
+        var ec: i32 = 0
+        for _ in 0..50 {
+            let wr = proc.wait_nb(cm_pid1, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1)
+        }
+    }
+
+    var req: [512]u8
+    var resp: [2048]u8
+    var fact_hits: usize = 0
+
+    // Tversion + Tattach("ctl") + Twalk("factotum") + Tlopen(RDWR)
+    var rlen = p9.EncodeTversion(req[..], p9.P9_NOTAG, 8192u32, b"9P2000.L")?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RVERSION)
+    rlen = p9.EncodeTattach(req[..], 1u16, 1u32, p9.P9_NOFID, b"", b"ctl", 0u32)?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RATTACH)
+    let fnames: [1]str = ["factotum"]
+    rlen = p9.EncodeTwalk(req[..], 2u16, 1u32, 2u32, fnames[..])?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RWALK)
+    rlen = p9.EncodeTlopen(req[..], 3u16, 2u32, p9.P9_DOTL_RDWR)?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RLOPEN)
+
+    // 1a. "sign SIGN_KEY hello-cells-9p" -> exact HMAC-SHA256 digest, zero secret leak!
+    rlen = p9.EncodeTwrite(req[..], 4u16, 2u32, 0u64, b"sign SIGN_KEY hello-cells-9p")?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RWRITE)
+    assert(fact_hits == 1, "std.factotum socket must serve 9P sign in 1 connection")
+
+    rlen = p9.EncodeTread(req[..], 5u16, 2u32, 0u64, 512u32)?
+    let rd1 = sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(rd1 > 0 && resp[4] == p9.P9_RREAD)
+    let sig1 = p9.DecodeRread(resp[0..rd1])?
+    assert(sig1.as_str() == exp_sig_line, "9P std.factotum HMAC-SHA256 mismatch")
+    assert(!str.contains(sig1.as_str(), "test-hmac-secret-v11"), "raw key must never leak into signature")
+
+    // 1b. "keys" -> key metadata JSON with zero secret leakage.
+    rlen = p9.EncodeTwrite(req[..], 6u16, 2u32, 0u64, b"keys")?
+    assert(sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RWRITE)
+    rlen = p9.EncodeTread(req[..], 7u16, 2u32, 0u64, 1024u32)?
+    let rd2 = sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(rd2 > 0 && resp[4] == p9.P9_RREAD)
+    let keys_out = p9.DecodeRread(resp[0..rd2])?.as_str()
+    assert(str.contains(keys_out, "\"name\":\"SIGN_KEY\"") && str.contains(keys_out, "\"kind\":\"hmac\""), "9P keys output mismatch")
+    assert(!str.contains(keys_out, "test-hmac-secret-v11"), "raw key must never appear in keys listing")
+
+    // 1c. Unknown secret fails closed with Rlerror(ENOENT=2) with NO fallback to line protocol.
+    let hits_before_miss = fact_hits
+    rlen = p9.EncodeTwrite(req[..], 8u16, 2u32, 0u64, b"sign NO_SUCH_KEY hello")?
+    let mr = sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(mr > 0 && resp[4] == p9.P9_RLERROR, "unknown secret must return Rlerror")
+    assert((p9.DecodeRlerror(resp[0..mr]) ?? 0u32) == 2u32, "unknown secret must return ENOENT=2")
+    assert(fact_hits == hits_before_miss + 1, "confirmed 9P error must NOT retry line protocol")
+
+    // 1d. Wiped/sealed vault fails closed with Rlerror and clears prior signature.
+    factotum.VaultWipe(&mut vault)
+    let hits_before_wipe = fact_hits
+    rlen = p9.EncodeTwrite(req[..], 9u16, 2u32, 0u64, b"sign SIGN_KEY hello-cells-9p")?
+    let wr_wipe = sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(wr_wipe > 0 && resp[4] == p9.P9_RLERROR, "wiped vault must fail closed with Rlerror")
+    assert(fact_hits == hits_before_wipe + 1, "wiped vault 9P error must NOT retry line protocol")
+    rlen = p9.EncodeTread(req[..], 10u16, 2u32, 0u64, 512u32)?
+    let rd_empty = sendRecv9pFrameFactotum_t(cm_in, cm_out, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(rd_empty > 0 && resp[4] == p9.P9_RREAD && p9.DecodeRread(resp[0..rd_empty])?.len == 0, "failed sign must leave empty response")
+
+    fs.close(cm_in)
+    cm_in = -1
+    fs.close(cm_out)
+    cm_out = -1
+
+    // 2. Explicit --factotum-proto factotum mode: shorthand "<secret> <challenge>" + invalid command fail-closed.
+    assert(factotum.VaultPut(&mut vault, "SIGN_KEY", "default", factotum.KEY_HMAC, secret_key).err == 0)
+    let cm_args2: [7]str = ["serve9p", "--synth", "--factotum-sock", fact_sock, "--factotum-proto", "factotum", root_dir]
+    var cm_in2: i32 = -1
+    var cm_out2: i32 = -1
+    let cm_pid2 = proc.start_pipes("dist/cells-cellmount", cm_args2[..], empty_env[..], "", &mut cm_in2, &mut cm_out2)?
+    defer {
+        if cm_in2 >= 0 { fs.close(cm_in2) }
+        if cm_out2 >= 0 { fs.close(cm_out2) }
+        let _ = proc.kill(cm_pid2, 9)
+        var ec: i32 = 0
+        for _ in 0..50 {
+            let wr = proc.wait_nb(cm_pid2, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1)
+        }
+    }
+
+    rlen = p9.EncodeTversion(req[..], p9.P9_NOTAG, 8192u32, b"9P2000.L")?
+    assert(sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RVERSION)
+    rlen = p9.EncodeTattach(req[..], 1u16, 1u32, p9.P9_NOFID, b"", b"ctl", 0u32)?
+    assert(sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RATTACH)
+    rlen = p9.EncodeTwalk(req[..], 2u16, 1u32, 2u32, fnames[..])?
+    assert(sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RWALK)
+    rlen = p9.EncodeTlopen(req[..], 3u16, 2u32, p9.P9_DOTL_RDWR)?
+    assert(sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RLOPEN)
+
+    // Shorthand "<secret> <challenge>"
+    rlen = p9.EncodeTwrite(req[..], 4u16, 2u32, 0u64, b"SIGN_KEY hello-cells-9p")?
+    assert(sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits) > 0 && resp[4] == p9.P9_RWRITE)
+    rlen = p9.EncodeTread(req[..], 5u16, 2u32, 0u64, 512u32)?
+    let rd3 = sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(rd3 > 0 && resp[4] == p9.P9_RREAD && p9.DecodeRread(resp[0..rd3])?.as_str() == exp_sig_line, "factotum shorthand sign mismatch")
+
+    // "sign SIGN_KEY" (missing challenge) must reject with EINVAL=22 without touching socket!
+    let hits_before_bad = fact_hits
+    rlen = p9.EncodeTwrite(req[..], 6u16, 2u32, 0u64, b"sign SIGN_KEY")?
+    let bad_cmd = sendRecv9pFrameFactotum_t(cm_in2, cm_out2, req[0..rlen], resp[..], fact_lfd, &mut vault, &mut fact_hits)
+    assert(bad_cmd > 0 && resp[4] == p9.P9_RLERROR && (p9.DecodeRlerror(resp[0..bad_cmd]) ?? 0u32) == 22u32, "incomplete sign cmd must return EINVAL=22")
+    assert(fact_hits == hits_before_bad, "invalid command under --factotum-proto factotum must not dial socket")
+
+    fs.close(cm_in2)
+    cm_in2 = -1
+    fs.close(cm_out2)
+    cm_out2 = -1
+
+    // 3. Explicit --factotum-proto=line goes straight to newline-delimited mode in 1 connection.
+    fs.unlink(line_sock)
+    let line_lfd = net.listen(line_uaddr)?
+    defer net.close(line_lfd)
+    let cm_args3: [6]str = ["serve9p", "--synth", "--factotum-sock", line_sock, "--factotum-proto=line", root_dir]
+    var cm_in3: i32 = -1
+    var cm_out3: i32 = -1
+    let cm_pid3 = proc.start_pipes("dist/cells-cellmount", cm_args3[..], empty_env[..], "", &mut cm_in3, &mut cm_out3)?
+    defer {
+        if cm_in3 >= 0 { fs.close(cm_in3) }
+        if cm_out3 >= 0 { fs.close(cm_out3) }
+        let _ = proc.kill(cm_pid3, 9)
+        var ec: i32 = 0
+        for _ in 0..50 {
+            let wr = proc.wait_nb(cm_pid3, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1)
+        }
+    }
+    var line_hits: usize = 0
+    rlen = p9.EncodeTversion(req[..], p9.P9_NOTAG, 8192u32, b"9P2000.L")?
+    assert(sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits) > 0 && resp[4] == p9.P9_RVERSION)
+    rlen = p9.EncodeTattach(req[..], 1u16, 1u32, p9.P9_NOFID, b"", b"ctl", 0u32)?
+    assert(sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits) > 0 && resp[4] == p9.P9_RATTACH)
+    rlen = p9.EncodeTwalk(req[..], 2u16, 1u32, 2u32, fnames[..])?
+    assert(sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits) > 0 && resp[4] == p9.P9_RWALK)
+    rlen = p9.EncodeTlopen(req[..], 3u16, 2u32, p9.P9_DOTL_RDWR)?
+    assert(sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits) > 0 && resp[4] == p9.P9_RLOPEN)
+    rlen = p9.EncodeTwrite(req[..], 4u16, 2u32, 0u64, b"sign SIGN_KEY hello-line")?
+    assert(sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits) > 0 && resp[4] == p9.P9_RWRITE)
+    assert(line_hits == 1, "--factotum-proto=line must hit line socket directly in 1 connection")
+    rlen = p9.EncodeTread(req[..], 5u16, 2u32, 0u64, 512u32)?
+    let rd_ln = sendRecv9pFrame(cm_in3, cm_out3, req[0..rlen], resp[..], line_lfd, &mut line_hits)
+    assert(rd_ln > 0 && resp[4] == p9.P9_RREAD && p9.DecodeRread(resp[0..rd_ln])?.as_str() == "PLAN9_FACTOTUM_SIG:sign SIGN_KEY hello-line\n", "--factotum-proto=line reply mismatch")
+    fs.close(cm_in3)
+    cm_in3 = -1
 }

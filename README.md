@@ -37,7 +37,7 @@ Fixed `4096`-byte page-0 header (`152` populated bytes, little-endian) with 4 Ki
 
 ### `9P2000.L` Capability VFS & Synthetic Control FS (`cap9p/`)
 - Stateless zero-alloc dispatcher over a bounded 64-fid table supporting `Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tgetattr`, `Tread`, `Twrite` (`EROFS` on read-only base), and `Tclunk` with strict root-jailed path and symlink-escape rejection.
-- Optional Plan 9 synthetic control directory (`cap9p/synth.kd`, `.cells/` or `aname="ctl"`, `cells-cellmount serve9p --synth`) exposing read-only `policy` & `budget`, bounded 64 KiB NUL/control-sanitized write-only `events`, and keyless host-backed `factotum` challenge/signature exchange (zero-wiped on `Tclunk`).
+- Optional Plan 9 synthetic control directory (`cap9p/synth.kd`, `.cells/` or `aname="ctl"`, `cells-cellmount serve9p --synth [--factotum-proto auto|factotum|line]`) exposing read-only `policy` & `budget`, bounded 64 KiB NUL/control-sanitized write-only `events`, and keyless host-backed `factotum` challenge/signature exchange speaking both native `std.factotum` 9P2000.L AF_UNIX (`k8d/.k8d/factotum.sock`) and newline-delimited fallback (zero-wiped on `Tclunk`).
 
 ## Build, Facts Audit, and Test
 

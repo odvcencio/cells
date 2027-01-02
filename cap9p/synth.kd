@@ -30,6 +30,11 @@ const (
     SYNTH_POLLHUP: u16 = 16
     SYNTH_POLLNVAL: u16 = 32
     SYNTH_ERR_AGAIN: i32 = 11
+
+    // Factotum backend wire protocol modes for .cells/factotum.
+    FACT_PROTO_AUTO: u8 = 0
+    FACT_PROTO_LINE: u8 = 1
+    FACT_PROTO_9P: u8 = 2
 )
 
 // SynthCtl holds fixed-size .bss buffers for virtual .cells control files.
@@ -49,10 +54,13 @@ struct SynthCtl {
     fact_sock_len: usize,
     fact_uaddr: [144]u8,
     fact_uaddr_len: usize,
+    fact_proto: u8,
     fact_req: [4098]u8,
     fact_resp: [2048]u8,
     fact_resp_len: usize,
     fact_ready: bool,
+    fact_p9_tx: [4352]u8,
+    fact_p9_rx: [2304]u8,
 }
 
 var g_synth: SynthCtl
@@ -127,10 +135,23 @@ func synthValidHostPath(path: str, max_len: usize) -> bool {
     return true
 }
 
+func synthWipeP9Scratch() {
+    for i in 0..g_synth.fact_p9_tx.len {
+        g_synth.fact_p9_tx[i] = 0u8
+    }
+    for i in 0..g_synth.fact_p9_rx.len {
+        g_synth.fact_p9_rx[i] = 0u8
+    }
+}
+
 func synthClearFactResp() {
     for i in 0..SYNTH_FACT_RESP_CAP {
         g_synth.fact_resp[i] = 0u8
     }
+    for i in 0..g_synth.fact_req.len {
+        g_synth.fact_req[i] = 0u8
+    }
+    synthWipeP9Scratch()
     g_synth.fact_resp_len = 0
     g_synth.fact_ready = false
 }
@@ -148,6 +169,7 @@ func SynthReset(vfs: &mut Vfs) {
     g_synth.events_log_len = 0
     g_synth.fact_sock_len = 0
     g_synth.fact_uaddr_len = 0
+    g_synth.fact_proto = FACT_PROTO_AUTO
     synthClearFactResp()
 }
 
@@ -214,8 +236,14 @@ func SynthSetFactotumSock(sock_path: str) -> !void uses /fs:ro {
     p += synthCopyBytes(g_synth.fact_uaddr[p..g_synth.fact_uaddr.len], b"unix:")
     p += synthCopyBytes(g_synth.fact_uaddr[p..g_synth.fact_uaddr.len], sock_path.bytes())
     g_synth.fact_uaddr_len = p
-    g_synth.fact_resp_len = 0
-    g_synth.fact_ready = false
+    synthClearFactResp()
+}
+
+// SynthSetFactotumProto selects the host Factotum socket wire protocol
+// (FACT_PROTO_AUTO, FACT_PROTO_LINE, or FACT_PROTO_9P for std.factotum).
+func SynthSetFactotumProto(proto: u8) -> !void {
+    guard proto <= FACT_PROTO_9P else { fail ERRNO_EINVAL as i32 }
+    g_synth.fact_proto = proto
 }
 
 // SynthEventsData returns the accumulated sanitized events bytes.
@@ -388,31 +416,228 @@ func synthPersistEvents() uses /fs:rw {
     fs.close(fd.val)
 }
 
-func synthFactotumExchange(challenge: []u8) -> u32 uses /fs:ro, /net:rw, /clock:ro {
-    synthClearFactResp()
-    if g_synth.fact_sock_len == 0 || g_synth.fact_uaddr_len == 0 {
-        return ERRNO_ENOENT
+func synthTrimCRLF(src: []u8) -> []u8 {
+    var end = src.len
+    while end > 0 && (src[end - 1] == 10u8 || src[end - 1] == 13u8) {
+        end -= 1
     }
-    if challenge.len == 0 || challenge.len > SYNTH_FACT_REQ_MAX {
-        return ERRNO_EINVAL
+    return src[0..end]
+}
+
+// synthParse9PFactCmd parses guest .cells/factotum input into:
+//   - "keys" -> is_keys = true
+//   - "sign <secret> <challenge>" or "<secret> <challenge>" -> secret + challenge slices
+// Returns false if input cannot be parsed as a valid 9P Factotum command.
+func synthParse9PFactCmd(raw: []u8, is_keys: &mut bool, sec_s: &mut usize, sec_e: &mut usize, pay_s: &mut usize, pay_e: &mut usize) -> bool {
+    *is_keys = false
+    *sec_s = 0
+    *sec_e = 0
+    *pay_s = 0
+    *pay_e = 0
+    let trimmed = synthTrimCRLF(raw)
+    if trimmed.len == 0 { return false }
+    if synthEqBytes(trimmed, b"keys") {
+        *is_keys = true
+        return true
     }
-    for i in 0..challenge.len {
-        if challenge[i] == BYTE_NUL {
-            return ERRNO_EINVAL
+    var sp1: usize = trimmed.len
+    for i in 0..trimmed.len {
+        if trimmed[i] == 32u8 {
+            sp1 = i
+            break
         }
     }
-    let spath = g_synth.fact_sock[0..g_synth.fact_sock_len].as_str()
-    if synthIsSymlink(spath) { return ERRNO_EACCES }
-    let mr = fs.mode(spath)
-    if mr.err != 0 || (mr.val & MODE_TYPE_MASK) != MODE_SOCK { return ERRNO_EACCES }
+    if sp1 == 0 || sp1 + 1 >= trimmed.len { return false }
+    var s_start: usize = 0
+    var s_end: usize = sp1
+    var p_start: usize = sp1 + 1
+    // Support optional leading "sign " verb ("sign <secret> <challenge>").
+    if synthEqBytes(trimmed[0..sp1], b"sign") {
+        var sp2: usize = trimmed.len
+        for i in (sp1 + 1)..trimmed.len {
+            if trimmed[i] == 32u8 {
+                sp2 = i
+                break
+            }
+        }
+        if sp2 <= sp1 + 1 || sp2 + 1 >= trimmed.len {
+            return false
+        }
+        s_start = sp1 + 1
+        s_end = sp2
+        p_start = sp2 + 1
+    }
+    let sec = trimmed[s_start..s_end]
+    if sec.len == 0 || sec.len > 64 || !ValidateSegment(sec) { return false }
+    if p_start >= trimmed.len { return false }
+    *sec_s = s_start
+    *sec_e = s_end
+    *pay_s = p_start
+    *pay_e = trimmed.len
+    return true
+}
 
+func synthP9ReadExact(fd: i32, mut dst: []mut u8, deadline_ns: u64) -> bool uses /net:rw, /clock:ro {
+    var got: usize = 0
+    var pfds: [1]i32 = [fd]
+    var pev: [1]u16 = [SYNTH_POLLIN]
+    var pout: [1]u16 = [0u16]
+    while got < dst.len {
+        let now = clock.mono_ns()
+        if now >= deadline_ns { return false }
+        let rem_ms = ((deadline_ns - now) / 1000000u64) + 1u64
+        let wms = if rem_ms > 100u64 { 100u32 } else { rem_ms as u32 }
+        pout[0] = 0u16
+        let pr = net.poll(pfds[..], pev[..], pout[..], wms)
+        if pr.err != 0 || pr.val == 0 { continue }
+        if (pout[0] & (SYNTH_POLLERR | SYNTH_POLLNVAL)) != 0u16 { return false }
+        if (pout[0] & (SYNTH_POLLIN | SYNTH_POLLHUP)) != 0u16 {
+            let rr = net.try_read(fd, dst[got..dst.len])
+            if rr.err == SYNTH_ERR_AGAIN { continue }
+            if rr.err != 0 || rr.val == 0 { return false }
+            got += rr.val
+        }
+    }
+    return true
+}
+
+func synthP9Exchange(fd: i32, req_len: usize, want_type: u8, want_tag: u16, timeout_ms: u32) -> (usize, u32) uses /net:rw, /clock:ro {
+    var sent: usize = 0
+    while sent < req_len {
+        let wr = net.write_timeout(fd, g_synth.fact_p9_tx[sent..req_len], timeout_ms)
+        if wr.err != 0 || wr.val == 0 {
+            return (0, ERRNO_EIO)
+        }
+        sent += wr.val
+    }
+    let dl = clock.mono_ns() + (timeout_ms as u64) * 1000000u64
+    if !synthP9ReadExact(fd, g_synth.fact_p9_rx[0..4], dl) {
+        return (0, ERRNO_EIO)
+    }
+    let total = ((g_synth.fact_p9_rx[0] as u32) |
+        ((g_synth.fact_p9_rx[1] as u32) << 8u32) |
+        ((g_synth.fact_p9_rx[2] as u32) << 16u32) |
+        ((g_synth.fact_p9_rx[3] as u32) << 24u32)) as usize
+    if total < p9.P9_HDR_SIZE || total > g_synth.fact_p9_rx.len {
+        return (0, ERRNO_EIO)
+    }
+    if !synthP9ReadExact(fd, g_synth.fact_p9_rx[4..total], dl) {
+        return (0, ERRNO_EIO)
+    }
+    let hr = p9.ParseHeader(g_synth.fact_p9_rx[0..total])
+    if hr.err != 0 {
+        return (0, ERRNO_EIO)
+    }
+    if hr.val.msg_type == p9.P9_RLERROR {
+        let er = p9.DecodeRlerror(g_synth.fact_p9_rx[0..total])
+        if er.err == 0 && er.val != 0u32 {
+            return (0, er.val)
+        }
+        return (0, ERRNO_EIO)
+    }
+    if hr.val.msg_type != want_type || hr.val.tag != want_tag {
+        return (0, ERRNO_EIO)
+    }
+    return (total, 0u32)
+}
+
+// synthFactotumTry9P speaks std.factotum's native 9P2000.L AF_UNIX wire framing
+// (compatible directly with k8d/.k8d/factotum.sock). Returns (errno, confirmed_9p).
+// Once Rversion succeeds (confirmed_9p == true), errors fail closed with zero fallback.
+func synthFactotumTry9P(fd: i32, challenge: []u8, ver_timeout_ms: u32) -> (u32, bool) uses /net:rw, /clock:ro {
+    let vlen = p9.EncodeTversion(g_synth.fact_p9_tx[..], p9.P9_NOTAG, p9.P9_DEFAULT_MSIZE, p9.P9_PROTO_9P2000L.bytes())
+    if vlen.err != 0 { return (ERRNO_EIO, false) }
+    let (vrx, verno) = synthP9Exchange(fd, vlen.val, p9.P9_RVERSION, p9.P9_NOTAG, ver_timeout_ms)
+    if verno != 0u32 || vrx == 0 { return (ERRNO_EIO, false) }
+    let dv = p9.DecodeVersion(g_synth.fact_p9_rx[0..vrx])
+    if dv.err != 0 { return (ERRNO_EIO, false) }
+    let proto = p9.VersionBytes(g_synth.fact_p9_rx[0..vrx], &dv.val)
+    if !synthEqBytes(proto, p9.P9_PROTO_9P2000L.bytes()) {
+        return (ERRNO_EIO, false)
+    }
+
+    // Confirmed std.factotum 9P2000.L peer: all subsequent errors fail closed.
+    var is_keys = false
+    var sec_s: usize = 0
+    var sec_e: usize = 0
+    var pay_s: usize = 0
+    var pay_e: usize = 0
+    let trimmed = synthTrimCRLF(challenge)
+    if !synthParse9PFactCmd(challenge, &mut is_keys, &mut sec_s, &mut sec_e, &mut pay_s, &mut pay_e) {
+        return (ERRNO_EINVAL, true)
+    }
+
+    let alen = p9.EncodeTattach(g_synth.fact_p9_tx[..], 1u16, 1u32, p9.P9_NOFID, b"agent", b"", 0u32)
+    if alen.err != 0 { return (ERRNO_EIO, true) }
+    let (_, aeno) = synthP9Exchange(fd, alen.val, p9.P9_RATTACH, 1u16, 2000u32)
+    if aeno != 0u32 { return (aeno, true) }
+
+    var wlen_val: usize = 0
+    var want_nwqid: usize = 0
+    if is_keys {
+        let knames: [1]str = ["keys"]
+        let wr = p9.EncodeTwalk(g_synth.fact_p9_tx[..], 2u16, 1u32, 2u32, knames[..])
+        if wr.err != 0 { return (ERRNO_EINVAL, true) }
+        wlen_val = wr.val
+        want_nwqid = 1
+    } else {
+        let snames: [2]str = ["sign", trimmed[sec_s..sec_e].as_str()]
+        let wr = p9.EncodeTwalk(g_synth.fact_p9_tx[..], 2u16, 1u32, 2u32, snames[..])
+        if wr.err != 0 { return (ERRNO_EINVAL, true) }
+        wlen_val = wr.val
+        want_nwqid = 2
+    }
+    let (wrx, weno) = synthP9Exchange(fd, wlen_val, p9.P9_RWALK, 2u16, 2000u32)
+    if weno != 0u32 { return (weno, true) }
+    let dw = p9.DecodeRwalk(g_synth.fact_p9_rx[0..wrx])
+    if dw.err != 0 || dw.val.nwqid != want_nwqid { return (ERRNO_ENOENT, true) }
+
+    let open_flags = if is_keys { p9.P9_DOTL_RDONLY } else { p9.P9_DOTL_RDWR }
+    let olen = p9.EncodeTlopen(g_synth.fact_p9_tx[..], 3u16, 2u32, open_flags)
+    if olen.err != 0 { return (ERRNO_EIO, true) }
+    let (_, oeno) = synthP9Exchange(fd, olen.val, p9.P9_RLOPEN, 3u16, 2000u32)
+    if oeno != 0u32 { return (oeno, true) }
+
+    if !is_keys {
+        let twlen = p9.EncodeTwrite(g_synth.fact_p9_tx[..], 4u16, 2u32, 0u64, trimmed[pay_s..pay_e])
+        if twlen.err != 0 { return (ERRNO_EINVAL, true) }
+        let (_, tweno) = synthP9Exchange(fd, twlen.val, p9.P9_RWRITE, 4u16, 2000u32)
+        if tweno != 0u32 { return (tweno, true) }
+    }
+
+    let rlen = p9.EncodeTread(g_synth.fact_p9_tx[..], 5u16, 2u32, 0u64, 2000u32)
+    if rlen.err != 0 { return (ERRNO_EIO, true) }
+    let (rrx, reno) = synthP9Exchange(fd, rlen.val, p9.P9_RREAD, 5u16, 2000u32)
+    if reno != 0u32 { return (reno, true) }
+    let dr = p9.DecodeRread(g_synth.fact_p9_rx[0..rrx])
+    if dr.err != 0 { return (ERRNO_EIO, true) }
+
+    let clen = p9.EncodeTclunk(g_synth.fact_p9_tx[..], 6u16, 2u32)
+    if clen.err == 0 {
+        let (_, _) = synthP9Exchange(fd, clen.val, p9.P9_RCLUNK, 6u16, 500u32)
+    }
+
+    if dr.val.len == 0 && !is_keys {
+        return (ERRNO_EIO, true)
+    }
+    var ncopy = synthCopyBytes(g_synth.fact_resp[0..SYNTH_FACT_RESP_CAP - 1], dr.val)
+    if ncopy > 0 && g_synth.fact_resp[ncopy - 1] != 10u8 {
+        g_synth.fact_resp[ncopy] = 10u8
+        ncopy += 1
+    }
+    synthWipeP9Scratch()
+    g_synth.fact_resp_len = ncopy
+    g_synth.fact_ready = true
+    return (0u32, true)
+}
+
+func synthFactotumExchangeLine(uaddr: str, challenge: []u8) -> u32 uses /net:rw, /clock:ro {
     var req_len = synthCopyBytes(g_synth.fact_req[0..SYNTH_FACT_REQ_MAX], challenge)
     if req_len > 0 && g_synth.fact_req[req_len - 1] != 10u8 {
         g_synth.fact_req[req_len] = 10u8
         req_len += 1
     }
 
-    let uaddr = g_synth.fact_uaddr[0..g_synth.fact_uaddr_len].as_str()
     let cfd = net.dial_timeout(uaddr, 2000u32)
     if cfd.err != 0 || cfd.val < 0 {
         return ERRNO_EIO
@@ -467,6 +692,68 @@ func synthFactotumExchange(challenge: []u8) -> u32 uses /fs:ro, /net:rw, /clock:
     }
     g_synth.fact_ready = true
     return 0u32
+}
+
+func synthFactotumExchange(challenge: []u8) -> u32 uses /fs:ro, /net:rw, /clock:ro {
+    synthClearFactResp()
+    if g_synth.fact_sock_len == 0 || g_synth.fact_uaddr_len == 0 {
+        return ERRNO_ENOENT
+    }
+    if challenge.len == 0 || challenge.len > SYNTH_FACT_REQ_MAX {
+        return ERRNO_EINVAL
+    }
+    for i in 0..challenge.len {
+        if challenge[i] == BYTE_NUL {
+            return ERRNO_EINVAL
+        }
+    }
+    let spath = g_synth.fact_sock[0..g_synth.fact_sock_len].as_str()
+    if synthHasSymlinkComponent(spath) { return ERRNO_EACCES }
+    let mr = fs.mode(spath)
+    if mr.err != 0 || (mr.val & MODE_TYPE_MASK) != MODE_SOCK { return ERRNO_EACCES }
+
+    let uaddr = g_synth.fact_uaddr[0..g_synth.fact_uaddr_len].as_str()
+    if g_synth.fact_proto == FACT_PROTO_LINE {
+        return synthFactotumExchangeLine(uaddr, challenge)
+    }
+    if g_synth.fact_proto == FACT_PROTO_9P {
+        var is_keys_9p = false
+        var s0_9p: usize = 0
+        var s1_9p: usize = 0
+        var p0_9p: usize = 0
+        var p1_9p: usize = 0
+        if !synthParse9PFactCmd(challenge, &mut is_keys_9p, &mut s0_9p, &mut s1_9p, &mut p0_9p, &mut p1_9p) {
+            return ERRNO_EINVAL
+        }
+        let cfd = net.dial_timeout(uaddr, 2000u32)
+        if cfd.err != 0 || cfd.val < 0 { return ERRNO_EIO }
+        let fd = cfd.val
+        defer net.close(fd)
+        let (eno, _) = synthFactotumTry9P(fd, challenge, 2000u32)
+        if eno != 0u32 { synthClearFactResp() }
+        return eno
+    }
+
+    // FACT_PROTO_AUTO: probe std.factotum 9P2000.L when request matches a 9P command;
+    // fail closed once Rversion confirms a 9P server, else fall back cleanly to line mode.
+    var is_keys = false
+    var s0: usize = 0
+    var s1: usize = 0
+    var p0: usize = 0
+    var p1: usize = 0
+    if synthParse9PFactCmd(challenge, &mut is_keys, &mut s0, &mut s1, &mut p0, &mut p1) {
+        let cfd = net.dial_timeout(uaddr, 2000u32)
+        if cfd.err != 0 || cfd.val < 0 { return ERRNO_EIO }
+        let fd = cfd.val
+        let (eno, confirmed) = synthFactotumTry9P(fd, challenge, 250u32)
+        net.close(fd)
+        if confirmed {
+            if eno != 0u32 { synthClearFactResp() }
+            return eno
+        }
+        synthClearFactResp()
+    }
+    return synthFactotumExchangeLine(uaddr, challenge)
 }
 
 func synthHandleWrite(node: u8, data: []u8, tag: u16, mut resp: []mut u8) -> !usize uses /fs:rw, /net:rw, /clock:ro {
