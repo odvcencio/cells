@@ -1219,6 +1219,7 @@ func vmzEncodeGuestExecReq(req: &wire.CrpcPoolExecReq, mut out: []mut u8) -> usi
     let has_tc = req.tc_dir_off != 0u16
     let has_fact = req.factotum_sock_off != 0u16
     let has_egr = req.egress_sock_off != 0u16
+    let cap_no_env = (req.flags & wire.POOL_FLAG_CAP_NO_ENV) != 0u32
 
     var envc: usize = 0
     var has_path = false
@@ -1227,23 +1228,25 @@ func vmzEncodeGuestExecReq(req: &wire.CrpcPoolExecReq, mut out: []mut u8) -> usi
     var has_fact_dev = false
     var has_egr_dev = false
     let req_envc = req.envc as usize
-    for i in 0..req_envc {
-        if envc >= wire.CRPC_MAX_ENVS { break }
-        let ev = wire.PoolReqStr(req, req.envp_off[i])
-        let eb = ev.bytes()
-        if eb.len == 0 { continue }
-        if vmzHasPrefix(eb, b"PATH=") { has_path = true }
-        if vmzHasPrefix(eb, b"HOME=") { has_home = true }
-        if vmzHasPrefix(eb, b"TMPDIR=") { has_tmpdir = true }
-        if vmzHasPrefix(eb, b"CELLS_FACTOTUM_DEV=") { has_fact_dev = true }
-        if vmzHasPrefix(eb, b"CELLS_EGRESS_DEV=") { has_egr_dev = true }
-        if slen + eb.len + 1 > wire.CRPC_STRTAB_CAP { break }
-        let off = slen as u16
-        for k in 0..eb.len { out[VMZ_REQ_HDR_LEN + slen + k] = eb[k] }
-        out[VMZ_REQ_HDR_LEN + slen + eb.len] = 0u8
-        slen += eb.len + 1
-        vmzPutU16LE(out, 80 + envc * 2, off)
-        envc += 1
+    if !cap_no_env {
+        for i in 0..req_envc {
+            if envc >= wire.CRPC_MAX_ENVS { break }
+            let ev = wire.PoolReqStr(req, req.envp_off[i])
+            let eb = ev.bytes()
+            if eb.len == 0 { continue }
+            if vmzHasPrefix(eb, b"PATH=") { has_path = true }
+            if vmzHasPrefix(eb, b"HOME=") { has_home = true }
+            if vmzHasPrefix(eb, b"TMPDIR=") { has_tmpdir = true }
+            if vmzHasPrefix(eb, b"CELLS_FACTOTUM_DEV=") { has_fact_dev = true }
+            if vmzHasPrefix(eb, b"CELLS_EGRESS_DEV=") { has_egr_dev = true }
+            if slen + eb.len + 1 > wire.CRPC_STRTAB_CAP { break }
+            let off = slen as u16
+            for k in 0..eb.len { out[VMZ_REQ_HDR_LEN + slen + k] = eb[k] }
+            out[VMZ_REQ_HDR_LEN + slen + eb.len] = 0u8
+            slen += eb.len + 1
+            vmzPutU16LE(out, 80 + envc * 2, off)
+            envc += 1
+        }
     }
     if !has_path && envc < wire.CRPC_MAX_ENVS {
         let pe = if has_tc { b"PATH=/toolchain:/bin:/usr/bin" } else { b"PATH=/bin:/usr/bin" }
@@ -1256,7 +1259,7 @@ func vmzEncodeGuestExecReq(req: &wire.CrpcPoolExecReq, mut out: []mut u8) -> usi
             envc += 1
         }
     }
-    if !has_home && envc < wire.CRPC_MAX_ENVS {
+    if !cap_no_env && !has_home && envc < wire.CRPC_MAX_ENVS {
         let he = b"HOME=/tmp/home"
         if slen + he.len + 1 <= wire.CRPC_STRTAB_CAP {
             let off = slen as u16
@@ -1267,7 +1270,7 @@ func vmzEncodeGuestExecReq(req: &wire.CrpcPoolExecReq, mut out: []mut u8) -> usi
             envc += 1
         }
     }
-    if !has_tmpdir && envc < wire.CRPC_MAX_ENVS {
+    if !cap_no_env && !has_tmpdir && envc < wire.CRPC_MAX_ENVS {
         let te = b"TMPDIR=/tmp"
         if slen + te.len + 1 <= wire.CRPC_STRTAB_CAP {
             let off = slen as u16
@@ -1451,6 +1454,10 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
     }
     if tc_dir.len > 0 { gflags = gflags | wire.CRPC_FLAG_MOUNT_TC }
     if mod_dir.len > 0 { gflags = gflags | wire.CRPC_FLAG_MOUNT_KM }
+    if (g_pool_req.flags & wire.POOL_FLAG_CAP_ENFORCE) != 0u32 { gflags = gflags | wire.CRPC_FLAG_CAP_ENFORCE }
+    if (g_pool_req.flags & wire.POOL_FLAG_CAP_READONLY) != 0u32 { gflags = gflags | wire.CRPC_FLAG_CAP_READONLY }
+    if (g_pool_req.flags & wire.POOL_FLAG_CAP_NO_EXEC) != 0u32 { gflags = gflags | wire.CRPC_FLAG_CAP_NO_EXEC }
+    if (g_pool_req.flags & wire.POOL_FLAG_CAP_NO_ENV) != 0u32 { gflags = gflags | wire.CRPC_FLAG_CAP_NO_ENV }
     let gseq = g_slots[idx].seq
     g_slots[idx].seq += 1u32
 

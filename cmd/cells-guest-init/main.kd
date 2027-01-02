@@ -24,6 +24,8 @@ const (
     LANDLOCK_FS_MAKE_CHAR: usize = 0x0040
     LANDLOCK_FS_MAKE_BLOCK: usize = 0x0800
     LANDLOCK_FS_TRUNCATE: usize = 0x4000
+    LANDLOCK_FILE_RO_EXEC: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE
+    LANDLOCK_NOEXEC_RO_RIGHTS: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
     LANDLOCK_RO_RIGHTS: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
     LANDLOCK_ALL_ABI1: usize = 0x1fff
     LANDLOCK_ALL_ABI2: usize = 0x3fff
@@ -68,6 +70,8 @@ var g_is_pid1: bool = false
 var g_ws_mounted: bool = false
 var g_tc_mounted: bool = false
 var g_kuda_cache_mounted: bool = false
+var g_ctl_mounted: bool = false
+var g_cap_mask_buf: [2]u8
 var g_poll_fds: [1]i32
 var g_poll_ev: [1]u16
 var g_poll_out: [1]u16
@@ -235,30 +239,66 @@ func allowGuestDev(rules: i32, path: str, dev_rw: usize) -> bool uses /fs:ro, /p
     return ar.err == 0
 }
 
-func parseHexNibble(s: str) -> u16 {
-    let bs = s.bytes()
-    if bs.len != 1 { return 0u16 }
-    let b = bs[0]
+func parseHexNibbleByte(b: u8) -> u16 {
     if b >= 48u8 && b <= 57u8 { return (b - 48u8) as u16 }
     if b >= 97u8 && b <= 102u8 { return (10u8 + (b - 97u8)) as u16 }
     return 0u16
 }
 
+func parseHexMask(s: str) -> u16 {
+    let bs = s.bytes()
+    if bs.len == 1 { return parseHexNibbleByte(bs[0]) }
+    if bs.len == 2 { return (parseHexNibbleByte(bs[0]) << 4u16) | parseHexNibbleByte(bs[1]) }
+    return 0u16
+}
+
+func is9pGuestPath(p: str) -> bool {
+    return str.starts_with(p, "/workspace/") || str.starts_with(p, "/toolchain/") || str.starts_with(p, "/kuda-cache/")
+}
+
+func fmtProcFdPath(fd: i32, mut dst: []mut u8) -> usize {
+    let pfx = b"/proc/self/fd/"
+    var p: usize = 0
+    for i in 0..pfx.len {
+        dst[p] = pfx[i]
+        p += 1
+    }
+    var tmp: [16]u8
+    var n: usize = 0
+    var x = fd as u64
+    if x == 0u64 {
+        dst[p] = 48u8
+        return p + 1
+    }
+    while x > 0u64 && n < 16 {
+        tmp[n] = (48u64 + (x % 10u64)) as u8
+        x = x / 10u64
+        n += 1
+    }
+    while n > 0 && p < dst.len {
+        n -= 1
+        dst[p] = tmp[n]
+        p += 1
+    }
+    return p
+}
+
 // runConfinedChild runs as `/init --exec-confined <mask_hex> <bin> [args...]`.
 // Defense-in-depth per-exec confinement inside the guest microVM:
-//   1. Unshares user+mount+UTS+IPC namespaces via proc.cell_spaces(true), isolating
-//      hostname/domain/SysV IPC and dropping all init-userns privileges.
-//   2. Fails closed on Landlock (abi <= 0 -> exit 71), strips MAKE_CHAR|MAKE_BLOCK
+//   1. Fails closed on Landlock (abi <= 0 -> exit 71), strips MAKE_CHAR|MAKE_BLOCK
 //      from /tmp and /workspace, blocks /sys and /dev/vport0p1 completely, and gates
-//      /dev/vport0p2, /dev/vport0p3, and /workspace RW strictly on mask bits.
-//   3. Installs the zero-alloc guest cBPF seccomp filter blocking mknod/mknodat,
+//      /dev/vport0p2, /dev/vport0p3, /workspace RW, /cells-ctl, and exec strictly on mask bits.
+//   2. Installs the zero-alloc guest cBPF seccomp filter blocking mknod/mknodat,
 //      sethostname/setdomainname, ptrace, bpf, keyctl, reboot, mount/unshare, etc.
 func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
     let argc = os.argc()
     if argc < 4 {
         return 127
     }
-    let cap_mask = parseHexNibble(os.argv(2))
+    let cap_mask = parseHexMask(os.argv(2))
+    let cap_ro = (cap_mask & 16u16) != 0u16
+    let cap_no_exec = (cap_mask & 32u16) != 0u16
+    let ctl_mounted = (cap_mask & 64u16) != 0u16
 
     let bin = os.argv(3)
     var extra_n: usize = 0
@@ -267,6 +307,21 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         g_exec_args[extra_n] = os.argv(i)
         extra_n += 1
         i += 1
+    }
+
+    // Pin 9p binaries via an open fd (/proc/self/fd/<fd>) when allow_exec=false so
+    // v9fs (cache=none) cannot evict/revalidate the inode between Landlock cell_allow
+    // and execve, while still denying all subprocess execs of /workspace/* & /toolchain/*.
+    var exec_target = bin
+    var pin_fd: i32 = -1i32
+    var fd_path_buf: [64]u8
+    if cap_no_exec && is9pGuestPath(bin) {
+        let op = fs.open_ro(bin)
+        if op.err == 0 && op.val >= 0 {
+            pin_fd = op.val
+            let fn_len = fmtProcFdPath(pin_fd, fd_path_buf[..])
+            exec_target = fd_path_buf[0..fn_len].as_str()
+        }
     }
 
     // 1. Fail-closed Landlock confinement (never fail open if ABI unavailable).
@@ -280,28 +335,47 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         return 71
     }
     let rules = rr.val
-    let rw_no_dev = handled & (0xffffffffffffffffusize ^ (LANDLOCK_FS_MAKE_CHAR | LANDLOCK_FS_MAKE_BLOCK))
+    var rw_no_dev = handled & (0xffffffffffffffffusize ^ (LANDLOCK_FS_MAKE_CHAR | LANDLOCK_FS_MAKE_BLOCK))
+    if cap_no_exec {
+        rw_no_dev = rw_no_dev & (0xffffffffffffffffusize ^ LANDLOCK_FS_EXECUTE)
+    }
+    let ro_exec = if cap_no_exec { LANDLOCK_NOEXEC_RO_RIGHTS } else { LANDLOCK_RO_RIGHTS }
 
     // Allow directory listing on "/" while denying writes to "/" and blocking
     // /sys, /dev/vport0p1 (CELLRPC1 control channel), and ungranted cap ports.
     allowGuestPath(rules, "/", LANDLOCK_FS_READ_DIR)
-    allowGuestPath(rules, "/bin", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/usr", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/bin", ro_exec)
+    allowGuestPath(rules, "/usr", ro_exec)
     allowGuestPath(rules, "/lib", LANDLOCK_RO_RIGHTS)
     allowGuestPath(rules, "/lib64", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/etc", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/toolchain", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/kuda-cache", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/proc", LANDLOCK_RO_RIGHTS)
-    allowGuestPath(rules, "/tmp", rw_no_dev)
-    // Only grant RW on /workspace when a 9p workspace is actually mounted.
-    if (cap_mask & 4u16) != 0u16 {
-        allowGuestPath(rules, "/workspace", rw_no_dev)
+    allowGuestPath(rules, "/etc", LANDLOCK_NOEXEC_RO_RIGHTS)
+    allowGuestPath(rules, "/toolchain", ro_exec)
+    allowGuestPath(rules, "/kuda-cache", LANDLOCK_NOEXEC_RO_RIGHTS)
+    allowGuestPath(rules, "/proc", LANDLOCK_NOEXEC_RO_RIGHTS)
+    allowGuestPath(rules, exec_target, LANDLOCK_FILE_RO_EXEC)
+    if cap_ro {
+        allowGuestPath(rules, "/tmp", ro_exec)
+        if (cap_mask & 4u16) != 0u16 {
+            allowGuestPath(rules, "/workspace", ro_exec)
+        }
+    } else {
+        allowGuestPath(rules, "/tmp", rw_no_dev)
+        // Only grant RW on /workspace when a 9p workspace is actually mounted.
+        if (cap_mask & 4u16) != 0u16 {
+            allowGuestPath(rules, "/workspace", rw_no_dev)
+        }
     }
 
     var dev_rw: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_WRITE_FILE
     if abi >= 3 {
         dev_rw = dev_rw | LANDLOCK_FS_TRUNCATE
+    }
+    if ctl_mounted {
+        var ctl_rights: usize = LANDLOCK_FS_READ_DIR | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_WRITE_FILE
+        if abi >= 3 {
+            ctl_rights = ctl_rights | LANDLOCK_FS_TRUNCATE
+        }
+        allowGuestPath(rules, "/cells-ctl", ctl_rights)
     }
     let _ = allowGuestDev(rules, "/dev/null", dev_rw)
     let _ = allowGuestDev(rules, "/dev/zero", dev_rw)
@@ -330,7 +404,8 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         return 71
     }
 
-    let ex = proc.exec(bin, g_exec_args[0..extra_n])
+    let ex = proc.exec(exec_target, g_exec_args[0..extra_n])
+    if pin_fd >= 0 { fs.close(pin_fd) }
     if ex.err != 0 {
         return 127
     }
@@ -389,6 +464,28 @@ func ensureGuestMounts(req_flags: u16) -> bool uses /fs:rw, /proc:exec {
         }
         g_kuda_cache_mounted = true
         prepareTmpKudaDirs()
+    }
+    if (req_flags & wire.CRPC_FLAG_MOUNT_CTL) != 0u16 && !g_ctl_mounted {
+        let _ = fs.mkdir_all("/cells-ctl")
+        let m_ctl: [7]str = ["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", "synthctl", "/cells-ctl"]
+        let r_ctl = proc.run("/bin/busybox", m_ctl[..], b"", m_out[..], &mut m_len, 2000)
+        if r_ctl.err != 0 || r_ctl.val != 0 {
+            return false
+        }
+        // Bind-mount policy and budget read-only (MS_RDONLY) so even UID 0 inside guest gets EROFS on write.
+        let b_pol: [5]str = ["mount", "-o", "bind", "/cells-ctl/policy", "/cells-ctl/policy"]
+        let ro_pol: [4]str = ["mount", "-o", "remount,bind,ro", "/cells-ctl/policy"]
+        let b_bud: [5]str = ["mount", "-o", "bind", "/cells-ctl/budget", "/cells-ctl/budget"]
+        let ro_bud: [4]str = ["mount", "-o", "remount,bind,ro", "/cells-ctl/budget"]
+        let r1 = proc.run("/bin/busybox", b_pol[..], b"", m_out[..], &mut m_len, 2000)
+        if r1.err != 0 || r1.val != 0 { return false }
+        let r2 = proc.run("/bin/busybox", ro_pol[..], b"", m_out[..], &mut m_len, 2000)
+        if r2.err != 0 || r2.val != 0 { return false }
+        let r3 = proc.run("/bin/busybox", b_bud[..], b"", m_out[..], &mut m_len, 2000)
+        if r3.err != 0 || r3.val != 0 { return false }
+        let r4 = proc.run("/bin/busybox", ro_bud[..], b"", m_out[..], &mut m_len, 2000)
+        if r4.err != 0 || r4.val != 0 { return false }
+        g_ctl_mounted = true
     }
     return true
 }
@@ -515,6 +612,12 @@ func resetGuestState() -> bool uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:r
     return true
 }
 
+func hexChar(n: u16) -> u8 {
+    let v = (n & 15u16) as u8
+    if v < 10u8 { return 48u8 + v }
+    return 87u8 + v
+}
+
 func capMaskStr(flags: u16) -> str {
     var m = flags & (wire.CRPC_FLAG_CAP_FACTOTUM | wire.CRPC_FLAG_CAP_EGRESS)
     if g_ws_mounted {
@@ -523,11 +626,18 @@ func capMaskStr(flags: u16) -> str {
     if (flags & wire.CRPC_FLAG_NET_HOST) != 0u16 {
         m = m | 8u16
     }
-    let hex_tbl: [16]str = [
-        "0", "1", "2", "3", "4", "5", "6", "7",
-        "8", "9", "a", "b", "c", "d", "e", "f",
-    ]
-    return hex_tbl[(m & 15u16) as usize]
+    if (flags & wire.CRPC_FLAG_CAP_READONLY) != 0u16 {
+        m = m | 16u16
+    }
+    if (flags & wire.CRPC_FLAG_CAP_NO_EXEC) != 0u16 {
+        m = m | 32u16
+    }
+    if g_ctl_mounted {
+        m = m | 64u16
+    }
+    g_cap_mask_buf[0] = hexChar(m >> 4u16)
+    g_cap_mask_buf[1] = hexChar(m & 15u16)
+    return g_cap_mask_buf[0..2].as_str()
 }
 
 func startGuestChild(argc: usize, envc: usize, cwd: str, req_flags: u16, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 uses /fs:ro, /proc:exec {

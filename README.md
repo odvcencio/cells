@@ -1,8 +1,8 @@
-# Cells (`github.com/odvcencio/cells` `v0.10.1`)
+# Cells (`github.com/odvcencio/cells` `v0.11.0`)
 
 **Cells** is a 100% pure-Kuda, zero-allocation micro-runtime and sealed artifact toolchain for autonomous code editing and hardware-isolated sandboxed verification.
 
-Version `0.10.1` builds cleanly on pure Kuda (`0.25.0`, `edition = "2026"`) across both `linux/amd64` and `linux/arm64` (with all 5 dataplane binaries strictly `allocs=0` on both architectures) and hardens warm KVM pool reliability under heavy host contention (35 s cold-boot handshake with live QEMU exit detection, immediate fast-fail on early daemon exit with `<sock>.log` diagnostics, atomic `O_CREAT|O_EXCL` + live-PID startup serialization on shared `vm-pool.sock`, zero wasted 2 GiB slot-0 prewarm on workspace runs, and safe dead-PID `/tmp/cells-vmpool-*` pruning), building on `v0.10.0` QEMU QMP memory-snapshots and multi-arch `linux/arm64` KVM support.
+Version `0.11.0` builds cleanly on pure Kuda (`0.25.0`/`0.26.0`, `edition = "2026"`) across both `linux/amd64` and `linux/arm64` (with all 5 dataplane binaries strictly `allocs=0` on both architectures) and adds compiler-derived least-privilege sandboxing (`cells policy derive`/`diff`, `cells.policy/v1`, `--cap-policy` enforced at the kernel Landlock/seccomp/env boundary on both Tier-1 and Tier-2), a strictly zero-alloc Plan 9 synthetic control filesystem in `cap9p` (`.cells/{policy,budget,events,factotum}` + `--synth-ctl`/`--budget-micros`), and atomic CoW workspace checkpoint/fork ergonomics (`cells ws checkpoint`/`checkpoints`/`fork`), building on `v0.10.1` warm KVM pool hardening, `v0.10.0` QEMU QMP memory-snapshots, and multi-arch `linux/arm64` KVM support.
 
 ## Honest Support Matrix (`cells doctor` / `cells backends`)
 
@@ -35,8 +35,9 @@ Fixed `4096`-byte page-0 header (`152` populated bytes, little-endian) with 4 Ki
 - Magic `0x43505243` (`"CRPC"` LE), version `1`, `16`-byte `CrpcFrameHdr`, `24`-byte `CrpcExecExit`.
 - Five frame types: `CRPC_HELLO_READY` (`1`), `CRPC_EXEC_REQ` (`2`), `CRPC_STDOUT_CHUNK` (`3`), `CRPC_STDERR_CHUNK` (`4`), `CRPC_EXEC_EXIT` (`5`).
 
-### `9P2000.L` Capability VFS (`cap9p/`)
-- Stateless dispatcher over a bounded 64-fid table supporting `Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tgetattr`, `Tread`, `Twrite` (`EROFS` on read-only base), and `Tclunk` with strict root-jailed path and symlink-escape rejection.
+### `9P2000.L` Capability VFS & Synthetic Control FS (`cap9p/`)
+- Stateless zero-alloc dispatcher over a bounded 64-fid table supporting `Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tgetattr`, `Tread`, `Twrite` (`EROFS` on read-only base), and `Tclunk` with strict root-jailed path and symlink-escape rejection.
+- Optional Plan 9 synthetic control directory (`cap9p/synth.kd`, `.cells/` or `aname="ctl"`, `cells-cellmount serve9p --synth [--factotum-proto auto|factotum|line]`) exposing read-only `policy` & `budget`, bounded 64 KiB NUL/control-sanitized write-only `events`, and keyless host-backed `factotum` challenge/signature exchange speaking both native `std.factotum` 9P2000.L AF_UNIX (`k8d/.k8d/factotum.sock`) and newline-delimited fallback (zero-wiped on `Tclunk`).
 
 ## Build, Facts Audit, and Test
 
@@ -59,9 +60,10 @@ kuda test tests/test_runtime_cli.kd
 dist/cells version
 dist/cells doctor --json
 dist/cells backends --json
-dist/cells run --tier=0 -- /bin/echo hi
-dist/cells run --tier=1 -- /bin/echo hi
-dist/cells run --tier=2 --min-tier=2 --network=none --factotum-sock /run/k8d/factotum.sock --egress-sock /run/k8d/egress.sock -- /bin/sh -c 'echo $CELLS_FACTOTUM_DEV $CELLS_EGRESS_DEV'
+dist/cells policy derive ./my-pkg -o policy.json
+dist/cells policy diff before.json after.json --max-delta none --json
+dist/cells run --tier=1 --cap-policy policy.json --synth-ctl ./ctl --budget-micros 50000 -- /bin/sh -c 'cat "$CELLS_SYNTH_CTL/policy"'
+dist/cells run --tier=2 --min-tier=2 --network=none --cap-policy policy.json --factotum-sock /run/k8d/factotum.sock --egress-sock /run/k8d/egress.sock -- /bin/sh -c 'echo $CELLS_FACTOTUM_DEV $CELLS_EGRESS_DEV'
 dist/cells vm-pool up --slots 2 --prewarm 1
 dist/cells vm-pool snapshot base-clean
 dist/cells vm-pool snapshots --json
@@ -71,8 +73,9 @@ dist/cells vm-pool status --json
 dist/cells vm-pool snapshot-rm base-clean
 dist/cells vm-pool down
 dist/cells ws create dev ./my-repo
-dist/cells ws run --tier=2 --snapshot base-clean dev -- /bin/ls /workspace
-dist/cells ws run --tier=2 --warm --kuda dev -- kuda test main.kd
+dist/cells ws checkpoint dev step1 --snapshot base-clean --json
+dist/cells ws fork dev branch-a --from step1 --json
+dist/cells ws run --tier=2 --warm --kuda --cap-policy policy.json dev -- kuda test main.kd
 dist/cells ws sync dev
 dist/cells ws diff dev
 dist/cells ws apply dev

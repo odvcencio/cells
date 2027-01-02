@@ -8,6 +8,7 @@ import (
     cells.wire
     cells.workspace
     std.fs as sfs
+    std.hex
 )
 
 const (
@@ -141,9 +142,9 @@ func detectHostKuda(mut bin_dir: []mut u8, mut mod_dir: []mut u8) -> (usize, usi
     return (bn, mn)
 }
 
-func wsWriteMeta(ws_dir: str, base_dir: str) -> !void uses /fs:rw {
+func wsWriteMetaWithSnap(ws_dir: str, base_dir: str, vm_snap: str) -> !void uses /fs:rw {
     var mp_b: [640]u8
-    var body_b: [640]u8
+    var body_b: [768]u8
     let mp = wsJoin(ws_dir, "meta", mp_b[..])
     var p = wsCopyStr(body_b[..], "base=")
     p += wsCopyStr(body_b[p..body_b.len], base_dir)
@@ -151,7 +152,45 @@ func wsWriteMeta(ws_dir: str, base_dir: str) -> !void uses /fs:rw {
         body_b[p] = 10u8
         p += 1
     }
+    if vm_snap.len > 0 {
+        p += wsCopyStr(body_b[p..body_b.len], "vm_snapshot=")
+        p += wsCopyStr(body_b[p..body_b.len], vm_snap)
+        if p < body_b.len {
+            body_b[p] = 10u8
+            p += 1
+        }
+    }
     fs.write_file(mp, body_b[0..p])?
+}
+
+func wsWriteMeta(ws_dir: str, base_dir: str) -> !void uses /fs:rw {
+    wsWriteMetaWithSnap(ws_dir, base_dir, "")?
+}
+
+func wsReadMetaKey(ws_dir: str, key: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var mp_b: [640]u8
+    let mp = wsJoin(ws_dir, "meta", mp_b[..])
+    let fd = fs.open_ro(mp)
+    if fd.err != 0 || fd.val < 0 { return 0 }
+    defer fs.close(fd.val)
+    let rn = fs.pread(fd.val, 0u64, g_ws_meta_buf[..]) ?? 0usize
+    if rn == 0 { return 0 }
+    var pos: usize = 0
+    while pos < rn {
+        var end = pos
+        while end < rn && g_ws_meta_buf[end] != 10u8 && g_ws_meta_buf[end] != 13u8 {
+            end += 1
+        }
+        let line = g_ws_meta_buf[pos..end].as_str()
+        if str.starts_with(line, key) && line.len > key.len {
+            let val = str.slice(line, key.len, line.len)
+            if val.len <= dst.len {
+                return wsCopyStr(dst, val)
+            }
+        }
+        pos = end + 1
+    }
+    return 0
 }
 
 func wsReadMetaBase(ws_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
@@ -309,9 +348,13 @@ func cmdWsUsage() uses /io/stdout:wo {
           create <name> <base-dir-or-file.cell>
           list
           branch <src> <dst>
+          checkpoint <ws> <name> [--snapshot <vm-snap>] [--json]
+          checkpoints <ws> [--json]
+          fork <ws> <new-ws> [--from <checkpoint>] [--json]
           run [--tier=0|1|2] [--min-tier=0|1|2] [--network=none|gateway|host]
               [--ro <path>] [--rw <path>] [--env <K=V>] [--kuda]
               [--factotum-sock <path>] [--egress-sock <path>]
+              [--cap-policy <file>] [--synth-ctl <dir>] [--budget-micros <N>]
               [--warm] [--vm-pool-sock <path>] [--snapshot <name>]
               [--memory <bytes>] [--cpu <ms>] [--pids <n>] [--timeout <ms>]
               [--no-seccomp] <name> -- <cmd> [args...]
@@ -553,6 +596,9 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
     var warm_vm = false
     var vm_pool_sock = ""
     var snapshot_name = ""
+    var cap_policy_path = ""
+    var synth_ctl_dir = ""
+    var budget_micros: u64 = 0u64
     var extra_ro: [8]str
     var extra_ro_n: usize = 0
     var extra_rw: [8]str
@@ -658,6 +704,30 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
                 eprintln("cells ws run: invalid --snapshot name '{}'", snapshot_name)
                 return 2
             }
+        } else if str.starts_with(arg, "--cap-policy=") {
+            cap_policy_path = str.slice(arg, 13, arg.len)
+            guard cap_policy_path.len > 0 else { eprintln("cells ws run: --cap-policy requires a path"); return 2 }
+        } else if arg == "--cap-policy" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --cap-policy requires a path"); return 2 }
+            cap_policy_path = os.argv(i)
+        } else if str.starts_with(arg, "--synth-ctl=") {
+            synth_ctl_dir = str.slice(arg, 12, arg.len)
+            guard synth_ctl_dir.len > 0 else { eprintln("cells ws run: --synth-ctl requires a dir"); return 2 }
+        } else if arg == "--synth-ctl" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --synth-ctl requires a dir"); return 2 }
+            synth_ctl_dir = os.argv(i)
+        } else if str.starts_with(arg, "--budget-micros=") {
+            let v = parseU64(str.slice(arg, 16, arg.len))
+            guard v.is_some() else { eprintln("cells ws run: invalid --budget-micros"); return 2 }
+            budget_micros = v.unwrap_or(0u64)
+        } else if arg == "--budget-micros" {
+            i += 1
+            guard i < argc else { eprintln("cells ws run: --budget-micros requires a value"); return 2 }
+            let v = parseU64(os.argv(i))
+            guard v.is_some() else { eprintln("cells ws run: invalid --budget-micros"); return 2 }
+            budget_micros = v.unwrap_or(0u64)
         } else if arg == "--memory" {
             i += 1
             guard i < argc else { eprintln("cells ws run: --memory requires a value"); return 2 }
@@ -786,6 +856,18 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         spec_mg = merged_dir
     }
 
+    var cap_flags: u32 = 0u32
+    var pol_sha = ""
+    if cap_policy_path.len > 0 {
+        let pr = runtime.LoadCapPolicyFile(cap_policy_path, &mut g_cli_pol)
+        if pr.err != 0 {
+            eprintln("cells ws run: invalid --cap-policy '{}' (errno {})", cap_policy_path, pr.err)
+            return 2
+        }
+        cap_flags = g_cli_pol.cap_flags
+        pol_sha = g_cli_pol.sha256[0..g_cli_pol.sha256_len].as_str()
+    }
+
     let spec = runtime.RunSpec.{
         tier: eff_tier,
         min_tier: min_tier,
@@ -806,6 +888,10 @@ func cmdWsRun(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:w
         vm_pool_sock: vm_pool_sock,
         snapshot_name: snapshot_name,
         mount_workspace: true,
+        cap_flags: cap_flags,
+        policy_sha256: pol_sha,
+        synth_ctl_dir: synth_ctl_dir,
+        budget_micros: budget_micros,
         bin: bin,
         args: cmd_args[0..cmd_argc],
         env: envs[0..env_n],
@@ -1113,6 +1199,397 @@ func cmdWsRm(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo
     return 0
 }
 
+func wsCopySnapshotLayer(
+    src_base_dir: str,
+    eff_base_dir: str,
+    src_dir: str,
+    dst_dir: str,
+) -> !str uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+    var src_st_b: [704]u8
+    var dst_st_b: [704]u8
+    var src_up_b: [704]u8
+    var dst_up_b: [704]u8
+    let src_st = wsJoin(src_dir, "vmstage", src_st_b[..])
+    let src_up = wsJoin(src_dir, "upper", src_up_b[..])
+    let dst_up = wsJoin(dst_dir, "upper", dst_up_b[..])
+    fs.mkdir_all(dst_up)?
+    if fs.exists(src_st) {
+        let dst_st = wsJoin(dst_dir, "vmstage", dst_st_b[..])
+        workspace.CopyTree(src_st, dst_st)?
+        return "stage"
+    }
+    if fs.exists(src_up) {
+        workspace.CopyTree(src_up, dst_up)?
+        // Preserve OverlayFS whiteout deletions that plain CopyTree cannot mknod.
+        let dr = workspace.DiffOverlayUpper(src_base_dir, src_up, g_changes[..])
+        if dr.err == 0 && dr.val > 0 {
+            var del_n: usize = 0
+            for i in 0..dr.val {
+                if g_changes[i].kind == workspace.CHANGE_DEL {
+                    del_n += 1
+                }
+            }
+            if del_n > 0 {
+                var dw_b: [704]u8
+                var dm_b: [704]u8
+                let dst_wk = wsJoin(dst_dir, "work.ckpt.tmp", dw_b[..])
+                let dst_mg = wsJoin(dst_dir, "merged.ckpt.tmp", dm_b[..])
+                let ar = wsApplyChangesToUpper(eff_base_dir, src_up, dst_up, dst_wk, dst_mg, g_changes[0..dr.val])
+                let _ = workspace.RemoveTree(dst_wk)
+                let _ = workspace.RemoveTree(dst_mg)
+                if ar.err != 0 {
+                    fail ar.err
+                }
+            }
+        }
+    }
+    return "overlay"
+}
+
+func cmdWsCheckpoint(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /env:ro {
+    var ws_name = ""
+    var ckpt_name = ""
+    var vm_snap = ""
+    var as_json = false
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "--snapshot=") {
+            vm_snap = str.slice(arg, 11, arg.len)
+            guard wire.ValidSnapshotName(vm_snap) else {
+                eprintln("cells ws checkpoint: invalid --snapshot name '{}'", vm_snap)
+                return 2
+            }
+        } else if arg == "--snapshot" {
+            i += 1
+            guard i < argc else { eprintln("cells ws checkpoint: --snapshot requires a name"); return 2 }
+            vm_snap = os.argv(i)
+            guard wire.ValidSnapshotName(vm_snap) else {
+                eprintln("cells ws checkpoint: invalid --snapshot name '{}'", vm_snap)
+                return 2
+            }
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells ws checkpoint: unknown flag {}", arg)
+            return 2
+        } else if ws_name.len == 0 {
+            ws_name = arg
+        } else if ckpt_name.len == 0 {
+            ckpt_name = arg
+        } else {
+            eprintln("cells ws checkpoint: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard ws_name.len > 0 && ckpt_name.len > 0 && wsValidName(ws_name) && wsValidName(ckpt_name) else {
+        eprintln("cells ws checkpoint: usage: ws checkpoint <ws> <name> [--snapshot <vm-snap>] [--json]")
+        return 2
+    }
+
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var ckpts_b: [704]u8
+    var ckpt_b: [768]u8
+    var tmp_b: [800]u8
+    let ws_dir = wsJoin(state_dir, ws_name, ws_b[..])
+    let bn = wsReadMetaBase(ws_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws checkpoint: workspace '{}' not found", ws_name)
+        return 1
+    }
+    let base_dir = base_b[0..bn].as_str()
+    let ckpts_dir = wsJoin(ws_dir, "checkpoints", ckpts_b[..])
+    let ckpt_dir = wsJoin(ckpts_dir, ckpt_name, ckpt_b[..])
+    if fs.exists(ckpt_dir) {
+        eprintln("cells ws checkpoint: checkpoint '{}' already exists on '{}'", ckpt_name, ws_name)
+        return 1
+    }
+    let _ = fs.mkdir_all(ckpts_dir)
+    let pid = os.pid()
+    let ckpt_tmp = format(tmp_b[..], "{ckpt_dir}.tmp.{pid}").unwrap_or("")
+    guard ckpt_tmp.len > 0 else { return 1 }
+    let _ = workspace.RemoveTree(ckpt_tmp)
+    let mk = fs.mkdir_all(ckpt_tmp)
+    if mk.err != 0 {
+        eprintln("cells ws checkpoint: mkdir failed (errno {})", mk.err)
+        return 1
+    }
+
+    let mr = wsCopySnapshotLayer(base_dir, base_dir, ws_dir, ckpt_tmp)
+    if mr.err != 0 {
+        let _ = workspace.RemoveTree(ckpt_tmp)
+        eprintln("cells ws checkpoint: failed snapshotting workspace layer (errno {})", mr.err)
+        return 1
+    }
+    let mode = mr.val
+
+    var dig_dir_b: [840]u8
+    let dig_target = if mode == "stage" { wsJoin(ckpt_tmp, "vmstage", dig_dir_b[..]) } else { wsJoin(ckpt_tmp, "upper", dig_dir_b[..]) }
+    var raw_sha: [32]u8
+    var hex_sha: [64]u8
+    var dig_hex = ""
+    let dr = workspace.TreeDigest(dig_target, raw_sha[..])
+    if dr.err == 0 {
+        let he = hex.Encode(raw_sha[..], hex_sha[..])
+        if he.err == 0 && he.val == 64 {
+            dig_hex = hex_sha[0..64].as_str()
+        }
+    }
+
+    var mp_b: [840]u8
+    var mb_b: [1024]u8
+    let mp = wsJoin(ckpt_tmp, "meta", mp_b[..])
+    let mbody = format(mb_b[..], "base={base_dir}\nmode={mode}\nparent={ws_name}\nvm_snapshot={vm_snap}\ndigest={dig_hex}\n").unwrap_or("")
+    let wm = fs.write_file(mp, mbody.bytes())
+    if wm.err != 0 {
+        let _ = workspace.RemoveTree(ckpt_tmp)
+        eprintln("cells ws checkpoint: failed writing checkpoint meta (errno {})", wm.err)
+        return 1
+    }
+    let rn = fs.rename(ckpt_tmp, ckpt_dir)
+    if rn.err != 0 {
+        let _ = workspace.RemoveTree(ckpt_tmp)
+        eprintln("cells ws checkpoint: atomic commit failed (errno {})", rn.err)
+        return 1
+    }
+    if as_json {
+        println(
+            "{\"workspace\":\"{}\",\"checkpoint\":\"{}\",\"mode\":\"{}\",\"vm_snapshot\":\"{}\",\"digest\":\"{}\"}",
+            ws_name,
+            ckpt_name,
+            mode,
+            vm_snap,
+            dig_hex,
+        )
+    } else {
+        println("checkpointed {} -> {} mode={} vm_snapshot={} digest={}", ws_name, ckpt_name, mode, vm_snap, dig_hex)
+    }
+    return 0
+}
+
+func cmdWsCheckpoints(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro, /proc:exec, /env:ro {
+    var ws_name = ""
+    var as_json = false
+    for i in start..argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells ws checkpoints: unknown flag {}", arg)
+            return 2
+        } else if ws_name.len == 0 {
+            ws_name = arg
+        } else {
+            eprintln("cells ws checkpoints: unexpected argument {}", arg)
+            return 2
+        }
+    }
+    guard ws_name.len > 0 && wsValidName(ws_name) else {
+        eprintln("cells ws checkpoints: usage: ws checkpoints <ws> [--json]")
+        return 2
+    }
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var ws_b: [640]u8
+    var base_b: [512]u8
+    var ckpts_b: [704]u8
+    let ws_dir = wsJoin(state_dir, ws_name, ws_b[..])
+    if wsReadMetaBase(ws_dir, base_b[..]) == 0 {
+        eprintln("cells ws checkpoints: workspace '{}' not found", ws_name)
+        return 1
+    }
+    let ckpts_dir = wsJoin(ws_dir, "checkpoints", ckpts_b[..])
+    if !fs.exists(ckpts_dir) {
+        if as_json { println("[]") }
+        return 0
+    }
+    var list: [16384]u8
+    let lr = fs.list(ckpts_dir, list[..])
+    if lr.err != 0 {
+        eprintln("cells ws checkpoints: failed listing checkpoints (errno {})", lr.err)
+        return 1
+    }
+    var it: sfs.DirIter
+    sfs.DirStart(&mut it, list[0..lr.val])
+    var c_b: [768]u8
+    var mode_b: [32]u8
+    var snap_b: [80]u8
+    var dig_b: [80]u8
+    var count: usize = 0
+    if as_json { print("[") }
+    while true {
+        let nxt = sfs.DirNext(&mut it)
+        guard nxt != none else { break }
+        let entry = nxt ?? sfs.DirEntry.{ name: b"", kind: sfs.EntryKind.Unknown }
+        let nm = entry.name.as_str()
+        if nm == "." || nm == ".." || !wsValidName(nm) { continue }
+        let cdir = wsJoin(ckpts_dir, nm, c_b[..])
+        let mn = wsReadMetaKey(cdir, "mode=", mode_b[..])
+        if mn == 0 { continue }
+        let sn = wsReadMetaKey(cdir, "vm_snapshot=", snap_b[..])
+        let dn = wsReadMetaKey(cdir, "digest=", dig_b[..])
+        if as_json {
+            if count > 0 { print(",") }
+            print(
+                "{\"checkpoint\":\"{}\",\"mode\":\"{}\",\"vm_snapshot\":\"{}\",\"digest\":\"{}\"}",
+                nm,
+                mode_b[0..mn].as_str(),
+                snap_b[0..sn].as_str(),
+                dig_b[0..dn].as_str(),
+            )
+        } else {
+            println("{} mode={} vm_snapshot={} digest={}", nm, mode_b[0..mn].as_str(), snap_b[0..sn].as_str(), dig_b[0..dn].as_str())
+        }
+        count += 1
+    }
+    if as_json { println("]") }
+    return 0
+}
+
+func cmdWsFork(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /env:ro {
+    var src_name = ""
+    var dst_name = ""
+    var from_ckpt = ""
+    var as_json = false
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "--from=") {
+            from_ckpt = str.slice(arg, 7, arg.len)
+            guard wsValidName(from_ckpt) else { eprintln("cells ws fork: invalid --from checkpoint name"); return 2 }
+        } else if arg == "--from" {
+            i += 1
+            guard i < argc else { eprintln("cells ws fork: --from requires a checkpoint name"); return 2 }
+            from_ckpt = os.argv(i)
+            guard wsValidName(from_ckpt) else { eprintln("cells ws fork: invalid --from checkpoint name"); return 2 }
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells ws fork: unknown flag {}", arg)
+            return 2
+        } else if src_name.len == 0 {
+            src_name = arg
+        } else if dst_name.len == 0 {
+            dst_name = arg
+        } else {
+            eprintln("cells ws fork: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard src_name.len > 0 && dst_name.len > 0 && wsValidName(src_name) && wsValidName(dst_name) else {
+        eprintln("cells ws fork: usage: ws fork <ws> <new-ws> [--from <checkpoint>] [--json]")
+        return 2
+    }
+
+    let state_dir = wsStateDir(g_ws_state_buf[..])
+    var src_b: [640]u8
+    var dst_b: [640]u8
+    var base_b: [512]u8
+    var layer_src_b: [768]u8
+    var snap_b: [80]u8
+    let src_dir = wsJoin(state_dir, src_name, src_b[..])
+    let dst_dir = wsJoin(state_dir, dst_name, dst_b[..])
+    let bn = wsReadMetaBase(src_dir, base_b[..])
+    if bn == 0 {
+        eprintln("cells ws fork: source workspace '{}' not found", src_name)
+        return 1
+    }
+    if fs.exists(dst_dir) {
+        eprintln("cells ws fork: destination workspace '{}' already exists", dst_name)
+        return 1
+    }
+
+    let src_base_dir = base_b[0..bn].as_str()
+    var layer_src = src_dir
+    var vm_snap = ""
+    if from_ckpt.len > 0 {
+        var ckpts_b: [704]u8
+        let ckpts_dir = wsJoin(src_dir, "checkpoints", ckpts_b[..])
+        layer_src = wsJoin(ckpts_dir, from_ckpt, layer_src_b[..])
+        if !fs.exists(layer_src) {
+            eprintln("cells ws fork: checkpoint '{}' not found on '{}'", from_ckpt, src_name)
+            return 1
+        }
+        let sn = wsReadMetaKey(layer_src, "vm_snapshot=", snap_b[..])
+        if sn > 0 { vm_snap = snap_b[0..sn].as_str() }
+    } else {
+        let sn = wsReadMetaKey(src_dir, "vm_snapshot=", snap_b[..])
+        if sn > 0 { vm_snap = snap_b[0..sn].as_str() }
+    }
+
+    // Stage atomically under <state_dir>/.fork.<dst>.<pid> then rename to <dst_dir>.
+    var tmp_b: [768]u8
+    let pid = os.pid()
+    let dst_tmp = format(tmp_b[..], "{state_dir}/.fork.{dst_name}.{pid}").unwrap_or("")
+    guard dst_tmp.len > 0 else { return 1 }
+    let _ = workspace.RemoveTree(dst_tmp)
+    let mk = fs.mkdir_all(dst_tmp)
+    if mk.err != 0 {
+        eprintln("cells ws fork: mkdir staging dir failed (errno {})", mk.err)
+        return 1
+    }
+    var wk_b: [800]u8
+    var mg_b: [800]u8
+    var tp_b: [800]u8
+    let _ = fs.mkdir_all(wsJoin(dst_tmp, "work", wk_b[..]))
+    let _ = fs.mkdir_all(wsJoin(dst_tmp, "merged", mg_b[..]))
+    let _ = fs.mkdir_all(wsJoin(dst_tmp, "tmp", tp_b[..]))
+
+    var src_local_b: [704]u8
+    var dst_local_b: [800]u8
+    var final_local_b: [704]u8
+    var eff_base_dir = src_base_dir
+    let src_local_base = wsJoin(src_dir, "base", src_local_b[..])
+    if src_base_dir == src_local_base {
+        let dst_local_base = wsJoin(dst_tmp, "base", dst_local_b[..])
+        let cb = workspace.CopyTree(src_local_base, dst_local_base)
+        if cb.err != 0 {
+            let _ = workspace.RemoveTree(dst_tmp)
+            eprintln("cells ws fork: failed copying local base (errno {})", cb.err)
+            return 1
+        }
+        eff_base_dir = wsJoin(dst_dir, "base", final_local_b[..])
+    }
+
+    let mr = wsCopySnapshotLayer(src_base_dir, src_base_dir, layer_src, dst_tmp)
+    if mr.err != 0 {
+        let _ = workspace.RemoveTree(dst_tmp)
+        eprintln("cells ws fork: failed cloning workspace layer (errno {})", mr.err)
+        return 1
+    }
+    let mode = mr.val
+
+    let wm = wsWriteMetaWithSnap(dst_tmp, eff_base_dir, vm_snap)
+    if wm.err != 0 {
+        let _ = workspace.RemoveTree(dst_tmp)
+        eprintln("cells ws fork: failed writing meta (errno {})", wm.err)
+        return 1
+    }
+    let rn = fs.rename(dst_tmp, dst_dir)
+    if rn.err != 0 {
+        let _ = workspace.RemoveTree(dst_tmp)
+        eprintln("cells ws fork: atomic activation failed (errno {})", rn.err)
+        return 1
+    }
+    if as_json {
+        println(
+            "{\"source\":\"{}\",\"workspace\":\"{}\",\"checkpoint\":\"{}\",\"base\":\"{}\",\"mode\":\"{}\",\"vm_snapshot\":\"{}\"}",
+            src_name,
+            dst_name,
+            from_ckpt,
+            eff_base_dir,
+            mode,
+            vm_snap,
+        )
+    } else {
+        println("forked {} -> {} checkpoint={} mode={} base={} vm_snapshot={}", src_name, dst_name, from_ckpt, mode, eff_base_dir, vm_snap)
+    }
+    return 0
+}
+
 func cmdWs(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:exec, /proc/fork:ctl, /env:ro, /net:rw {
     if start >= argc {
         cmdWsUsage()
@@ -1126,6 +1603,9 @@ func cmdWs(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, 
     if sub == "create" { return cmdWsCreate(argc, start + 1) }
     if sub == "list" || sub == "ls" { return cmdWsList() }
     if sub == "branch" { return cmdWsBranch(argc, start + 1) }
+    if sub == "checkpoint" { return cmdWsCheckpoint(argc, start + 1) }
+    if sub == "checkpoints" { return cmdWsCheckpoints(argc, start + 1) }
+    if sub == "fork" { return cmdWsFork(argc, start + 1) }
     if sub == "run" { return cmdWsRun(argc, start + 1) }
     if sub == "diff" { return cmdWsDiff(argc, start + 1) }
     if sub == "apply" { return cmdWsApply(argc, start + 1) }

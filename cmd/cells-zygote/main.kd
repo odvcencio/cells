@@ -16,8 +16,12 @@ const (
     RLIMIT_AS: usize = 9
 
     LANDLOCK_FS_EXECUTE: usize = 1
+    LANDLOCK_FS_WRITE_FILE: usize = 2
     LANDLOCK_FS_READ_FILE: usize = 4
     LANDLOCK_FS_READ_DIR: usize = 8
+    LANDLOCK_FS_TRUNCATE: usize = 0x4000
+    LANDLOCK_FILE_RO_EXEC: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE
+    LANDLOCK_NOEXEC_RO_RIGHTS: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
     LANDLOCK_RO_RIGHTS: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
     LANDLOCK_ALL_ABI1: usize = 0x1fff
     LANDLOCK_ALL_ABI2: usize = 0x3fff
@@ -115,13 +119,23 @@ func allowPathRO(rules: i32, path: str) uses /proc:exec {
     let _ = proc.cell_allow(rules, path, LANDLOCK_RO_RIGHTS)
 }
 
+func allowPathRONoExec(rules: i32, path: str) uses /proc:exec {
+    if path.len == 0 { return }
+    let _ = proc.cell_allow(rules, path, LANDLOCK_NOEXEC_RO_RIGHTS)
+}
+
 func allowPathRW(rules: i32, path: str, handled: usize) uses /proc:exec {
     if path.len == 0 { return }
     let _ = proc.cell_allow(rules, path, handled)
 }
 
 func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
-    let net_isolate = (req.flags & wire.CELL_FLAG_NETWORK_ISOLATE) != 0u32
+    let cap_enforced = (req.cap_flags & wire.CAP_FLAG_ENFORCE) != 0u32
+    let cap_ro = cap_enforced && (req.cap_flags & wire.CAP_FLAG_ALLOW_WRITE) == 0u32
+    let cap_no_exec = cap_enforced && (req.cap_flags & wire.CAP_FLAG_ALLOW_EXEC) == 0u32
+    let cap_no_net = cap_enforced && (req.cap_flags & wire.CAP_FLAG_ALLOW_NET) == 0u32
+
+    let net_isolate = cap_no_net || (req.flags & wire.CELL_FLAG_NETWORK_ISOLATE) != 0u32
     let skip_userns = (req.flags & wire.CELL_FLAG_SKIP_USERNS) != 0u32
     if !skip_userns {
         let allow_host_net = !net_isolate
@@ -170,24 +184,65 @@ func applyIsolation(req: &wire.CellExecReq) -> (i32, i32) uses /proc:exec {
             return (wire.STEP_LANDLOCK, rules_res.err)
         }
         let rules = rules_res.val
-        allowPathRO(rules, "/usr")
-        allowPathRO(rules, "/bin")
-        allowPathRO(rules, "/lib")
-        allowPathRO(rules, "/lib64")
-        allowPathRO(rules, "/etc")
-        allowPathRO(rules, "/proc")
-        allowPathRO(rules, "/dev")
-        allowPathRW(rules, "/dev/null", handled)
-        allowPathRO(rules, g_argv[0])
-        allowPathRW(rules, merged_dir, handled)
-        allowPathRW(rules, wire.ReqStr(req, req.temp_dir_off), handled)
+        let rw_rights = if cap_no_exec { handled & (0xffffffffffffffffusize ^ LANDLOCK_FS_EXECUTE) } else { handled }
+        var file_wr: usize = LANDLOCK_FS_WRITE_FILE
+        if abi >= 3 {
+            file_wr = file_wr | LANDLOCK_FS_TRUNCATE
+        }
+        if cap_no_exec {
+            allowPathRONoExec(rules, "/usr")
+            allowPathRONoExec(rules, "/bin")
+            allowPathRO(rules, "/lib")
+            allowPathRO(rules, "/lib64")
+            allowPathRO(rules, "/usr/lib")
+            allowPathRO(rules, "/usr/lib64")
+        } else {
+            allowPathRO(rules, "/usr")
+            allowPathRO(rules, "/bin")
+            allowPathRO(rules, "/lib")
+            allowPathRO(rules, "/lib64")
+        }
+        allowPathRONoExec(rules, "/etc")
+        allowPathRONoExec(rules, "/proc")
+        allowPathRONoExec(rules, "/dev")
+        allowPathRW(rules, "/dev/null", file_wr | LANDLOCK_FS_READ_FILE)
+        allowPathRW(rules, g_argv[0], LANDLOCK_FILE_RO_EXEC)
+        if cap_ro {
+            if cap_no_exec {
+                allowPathRONoExec(rules, merged_dir)
+            } else {
+                allowPathRO(rules, merged_dir)
+            }
+            if (req.flags & wire.CELL_FLAG_STDOUT_FILE) != 0u32 {
+                allowPathRW(rules, wire.ReqStr(req, req.workspace_rel_off), file_wr)
+            }
+        } else {
+            allowPathRW(rules, merged_dir, rw_rights)
+            allowPathRW(rules, wire.ReqStr(req, req.temp_dir_off), rw_rights)
+        }
         let ro_count = if (req.extra_ro_count as usize) < 8 { req.extra_ro_count as usize } else { 8 }
         for i in 0..ro_count {
-            allowPathRO(rules, wire.ReqStr(req, req.extra_ro_off[i]))
+            if cap_no_exec {
+                allowPathRONoExec(rules, wire.ReqStr(req, req.extra_ro_off[i]))
+            } else {
+                allowPathRO(rules, wire.ReqStr(req, req.extra_ro_off[i]))
+            }
         }
         let rw_count = if (req.extra_rw_count as usize) < 8 { req.extra_rw_count as usize } else { 8 }
+        let synth_ev_rw0 = (req.flags & wire.CELL_FLAG_SYNTH_EVENTS_RW0) != 0u32
         for i in 0..rw_count {
-            allowPathRW(rules, wire.ReqStr(req, req.extra_rw_off[i]), handled)
+            let rp = wire.ReqStr(req, req.extra_rw_off[i])
+            if i == 0 && synth_ev_rw0 {
+                allowPathRW(rules, rp, file_wr)
+            } else if cap_ro {
+                if cap_no_exec {
+                    allowPathRONoExec(rules, rp)
+                } else {
+                    allowPathRO(rules, rp)
+                }
+            } else {
+                allowPathRW(rules, rp, rw_rights)
+            }
         }
         let cr = proc.cell_confine(rules)
         if cr.err != 0 {

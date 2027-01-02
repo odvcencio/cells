@@ -26,6 +26,19 @@ func handleAttach(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !us
         return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
     }
     let aname = p9.AttachAname(req, &att.val)
+    if aname.as_str() == "ctl" || aname.as_str() == ".cells" {
+        if !vfs.synth_enabled {
+            return p9.EncodeRlerror(resp, tag, ERRNO_ENOENT)?
+        }
+        let qid = synthQidForNode(SYNTH_DIR)
+        let ins = p9.FidInsert(&mut vfs.fids, att.val.fid, qid, 1u8, qid.path, b".cells")
+        if ins.err != 0 {
+            return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
+        }
+        vfs.fid_rw[ins.val] = false
+        vfs.fid_synth[ins.val] = SYNTH_DIR
+        return p9.EncodeRattach(resp, tag, qid)?
+    }
     var want_rw = false
     if aname.len == 0 || aname.as_str() == "/" || aname.as_str() == "base" || aname.as_str() == "ro" {
         want_rw = false
@@ -58,6 +71,7 @@ func handleAttach(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !us
         return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
     }
     vfs.fid_rw[ins.val] = want_rw
+    vfs.fid_synth[ins.val] = SYNTH_NONE
     return p9.EncodeRattach(resp, tag, qid)?
 }
 
@@ -71,6 +85,7 @@ func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
         return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
     }
     let rw = vfs.fid_rw[src_slot]
+    let src_synth = vfs.fid_synth[src_slot]
     let root_str = RootForSlot(vfs, src_slot)
 
     // Zero-length walk clones the fid to newfid.
@@ -85,6 +100,7 @@ func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
                 return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
             }
             vfs.fid_rw[ins.val] = rw
+            vfs.fid_synth[ins.val] = src_synth
         }
         var empty: [0]p9.P9Qid
         return p9.EncodeRwalk(resp, tag, empty[..])?
@@ -96,6 +112,7 @@ func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
     for i in 0..cur_len {
         cur_rel[i] = base[i]
     }
+    var cur_synth = src_synth
     var qids: [16]p9.P9Qid
     var nwqid: usize = 0
     var last_qid = vfs.fids.Slots[src_slot].Qid
@@ -110,6 +127,59 @@ func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
                 return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
             }
             break
+        }
+        if cur_synth != SYNTH_NONE {
+            if cur_synth != SYNTH_DIR {
+                if nwqid == 0 {
+                    return p9.EncodeRlerror(resp, tag, ERRNO_ENOTDIR)?
+                }
+                break
+            }
+            let cnode = synthChildNode(seg)
+            if cnode == SYNTH_NONE {
+                if nwqid == 0 {
+                    return p9.EncodeRlerror(resp, tag, ERRNO_ENOENT)?
+                }
+                break
+            }
+            let nr = JoinRel(cur_rel[0..cur_len], seg, next_rel)
+            if nr.err != 0 {
+                if nwqid == 0 {
+                    return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+                }
+                break
+            }
+            let qid = synthQidForNode(cnode)
+            qids[nwqid] = qid
+            nwqid += 1
+            last_qid = qid
+            last_dir = false
+            cur_synth = cnode
+            cur_len = nr.val
+            for j in 0..cur_len {
+                cur_rel[j] = next_rel[j]
+            }
+            continue
+        }
+        if vfs.synth_enabled && cur_len == 0 && synthEqBytes(seg, b".cells") {
+            let nr = JoinRel(cur_rel[0..cur_len], seg, next_rel)
+            if nr.err != 0 {
+                if nwqid == 0 {
+                    return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
+                }
+                break
+            }
+            let qid = synthQidForNode(SYNTH_DIR)
+            qids[nwqid] = qid
+            nwqid += 1
+            last_qid = qid
+            last_dir = true
+            cur_synth = SYNTH_DIR
+            cur_len = nr.val
+            for j in 0..cur_len {
+                cur_rel[j] = next_rel[j]
+            }
+            continue
         }
         let nr = JoinRel(cur_rel[0..cur_len], seg, next_rel)
         if nr.err != 0 {
@@ -157,12 +227,14 @@ func handleWalk(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
             for j in 0..cur_len {
                 vfs.fids.Slots[src_slot].Path[j] = cur_rel[j]
             }
+            vfs.fid_synth[src_slot] = cur_synth
         } else {
             let ins = p9.FidInsert(&mut vfs.fids, w.val.newfid, last_qid, walk_kind, last_qid.path, cur_rel[0..cur_len])
             if ins.err != 0 {
                 return p9.EncodeRlerror(resp, tag, mapErrno(ins.err))?
             }
             vfs.fid_rw[ins.val] = rw
+            vfs.fid_synth[ins.val] = cur_synth
         }
     }
     return p9.EncodeRwalk(resp, tag, qids[0..nwqid])?
@@ -176,6 +248,20 @@ func handleLopen(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usi
     let slot = p9.FidFind(&vfs.fids, lo.val.fid) ?? MAX_FIDS
     if slot >= MAX_FIDS {
         return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    let snode = vfs.fid_synth[slot]
+    if snode != SYNTH_NONE {
+        let eno = synthOpenCheck(snode, lo.val.flags)
+        if eno != 0u32 {
+            return p9.EncodeRlerror(resp, tag, eno)?
+        }
+        vfs.fids.Slots[slot].Open = true
+        vfs.fids.Slots[slot].Mode = lo.val.flags
+        var iounit: u32 = 4096u32
+        if vfs.msize > 24u32 {
+            iounit = vfs.msize - 24u32
+        }
+        return p9.EncodeRlopen(resp, tag, vfs.fids.Slots[slot].Qid, iounit)?
     }
     let writable = IsSlotWritable(vfs, slot)
     let want_write = isWriteOpenFlags(lo.val.flags)
@@ -227,6 +313,11 @@ func handleGetattr(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !u
     let slot = p9.FidFind(&vfs.fids, ga.val.fid) ?? MAX_FIDS
     if slot >= MAX_FIDS {
         return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
+    }
+    let snode = vfs.fid_synth[slot]
+    if snode != SYNTH_NONE {
+        let sattr = synthAttr(snode)
+        return p9.EncodeRgetattr(resp, tag, &sattr)?
     }
     var host_buf: [MAX_PATH]u8
     let hp = ResolveHostPath(RootForSlot(vfs, slot), p9.FidPath(&vfs.fids, slot), host_buf)
@@ -281,6 +372,10 @@ func handleRead(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
     if (vfs.fids.Slots[slot].Mode & 3u32) == p9.P9_DOTL_WRONLY {
         return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
     }
+    let snode = vfs.fid_synth[slot]
+    if snode != SYNTH_NONE {
+        return synthHandleRead(snode, rd.val.offset, rd.val.count, tag, resp)?
+    }
     if p9.P9IsDir(vfs.fids.Slots[slot].Qid) {
         return p9.EncodeRlerror(resp, tag, ERRNO_EISDIR)?
     }
@@ -318,7 +413,7 @@ func handleRead(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usiz
     return p9.EncodeRread(resp, tag, io_buf[0..n.val])?
 }
 
-func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw {
+func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw, /net:rw, /clock:ro {
     let wr = p9.DecodeTwrite(req)
     if wr.err != 0 {
         return p9.EncodeRlerror(resp, tag, ERRNO_EINVAL)?
@@ -327,7 +422,8 @@ func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usi
     if slot >= MAX_FIDS {
         return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
     }
-    if !IsSlotWritable(vfs, slot) {
+    let snode = vfs.fid_synth[slot]
+    if snode == SYNTH_NONE && !IsSlotWritable(vfs, slot) {
         return p9.EncodeRlerror(resp, tag, ERRNO_EROFS)?
     }
     if !vfs.fids.Slots[slot].Open {
@@ -336,6 +432,10 @@ func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usi
     let acc = vfs.fids.Slots[slot].Mode & 3u32
     if acc != p9.P9_DOTL_WRONLY && acc != p9.P9_DOTL_RDWR {
         return p9.EncodeRlerror(resp, tag, ERRNO_EACCES)?
+    }
+    if snode != SYNTH_NONE {
+        let data = p9.WriteData(req, &wr.val)
+        return synthHandleWrite(snode, data, tag, resp)?
     }
     if p9.P9IsDir(vfs.fids.Slots[slot].Qid) {
         return p9.EncodeRlerror(resp, tag, ERRNO_EISDIR)?
@@ -366,7 +466,7 @@ func handleWrite(vfs: &mut Vfs, tag: u16, req: []u8, mut resp: []mut u8) -> !usi
 // HandleFrame dispatches a single 9P2000.L request frame against vfs and writes
 // the response frame into resp. Enforces RO vs RW roots, canonical path checks,
 // and symlink-escape rejection.
-func HandleFrame(vfs: &mut Vfs, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw {
+func HandleFrame(vfs: &mut Vfs, req: []u8, mut resp: []mut u8) -> !usize uses /fs:rw, /net:rw, /clock:ro {
     let hdr = p9.ParseHeader(req)?
     let tag = hdr.tag
     if hdr.msg_type == p9.P9_TVERSION {
@@ -412,8 +512,12 @@ func HandleFrame(vfs: &mut Vfs, req: []u8, mut resp: []mut u8) -> !usize uses /f
         if slot >= MAX_FIDS {
             return p9.EncodeRlerror(resp, tag, ERRNO_EBADF)?
         }
+        if vfs.fid_synth[slot] == SYNTH_FACTOTUM {
+            synthClearFactResp()
+        }
         let _removed = p9.FidRemove(&mut vfs.fids, fid.val)
         vfs.fid_rw[slot] = false
+        vfs.fid_synth[slot] = SYNTH_NONE
         return p9.EncodeRclunk(resp, tag)?
     }
     return p9.EncodeRlerror(resp, tag, ERRNO_ENOSYS)?

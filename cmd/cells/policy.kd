@@ -1,0 +1,246 @@
+// cmd/cells/policy.kd — compiler-derived least-privilege sandbox policy CLI
+// (`cells policy derive` and `cells policy diff`).
+pkg main
+
+import cells.runtime
+
+var g_cli_pol: runtime.CapPolicy
+var g_cli_pol2: runtime.CapPolicy
+var g_cli_diff: runtime.CapDiff
+var g_pol_out_buf: [65536]u8
+
+func cmdPolicyUsage() uses /io/stdout:wo {
+    println("""
+        Usage: cells policy <derive|diff> [options]
+
+        Commands:
+          derive <pkg-or-caps-json> [-o FILE] [--json]
+          diff <before.json> <after.json> [--max-delta none|allow-ro|any] [--json]
+        """)
+}
+
+func resolveKudaExe(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let ev = os.env("KUDA_BIN") ?? ""
+    if ev.len > 0 && fs.exists(ev) {
+        let n = wsCopyStr(dst, ev)
+        return dst[0..n].as_str()
+    }
+    var kb_b: [512]u8
+    var km_b: [512]u8
+    let (bn, _) = detectHostKuda(kb_b[..], km_b[..])
+    if bn > 0 {
+        return wsJoin(kb_b[0..bn].as_str(), "kuda", dst)
+    }
+    return "kuda"
+}
+
+func writePolicyFileAtomic(path: str, data: []u8) -> !void uses /fs:rw {
+    var lb: [16]u8
+    if fs.readlink(path, lb[..]).err == 0 {
+        fail runtime.ERR_ACCES
+    }
+    var tmp_b: [640]u8
+    let pid = os.pid()
+    let tmp = format(tmp_b[..], "{path}.tmp.{pid}").unwrap_or("")
+    guard tmp.len > 0 else { fail runtime.ERR_INVAL }
+    fs.unlink(tmp)
+    let fd = fs.open_excl(tmp, 0o600)?
+    var off: u64 = 0u64
+    while (off as usize) < data.len {
+        let wr = fs.pwrite(fd, off, data[(off as usize)..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            fs.unlink(tmp)
+            fail runtime.ERR_IO
+        }
+        off += wr.val as u64
+    }
+    fs.close(fd)
+    let rr = fs.rename(tmp, path)
+    if rr.err != 0 {
+        fs.unlink(tmp)
+        fail rr.err
+    }
+}
+
+func cmdPolicyDerive(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    var target = ""
+    var out_file = ""
+    var as_json = false
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "-h" || arg == "--help" {
+            cmdPolicyUsage()
+            return 0
+        } else if arg == "--json" {
+            as_json = true
+        } else if arg == "-o" || arg == "--out" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells policy derive: -o requires a file path")
+                return 2
+            }
+            out_file = os.argv(i)
+        } else if str.starts_with(arg, "--out=") {
+            out_file = str.slice(arg, 6, arg.len)
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells policy derive: unknown flag {}", arg)
+            return 2
+        } else if target.len == 0 {
+            target = arg
+        } else {
+            eprintln("cells policy derive: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard target.len > 0 else {
+        eprintln("cells policy derive: usage: policy derive <pkg-or-caps-json> [-o FILE] [--json]")
+        return 2
+    }
+
+    var kexe_b: [512]u8
+    let kexe = resolveKudaExe(kexe_b[..])
+    let dr = runtime.DerivePolicyFromTarget(target, kexe, &mut g_cli_pol)
+    if dr.err != 0 {
+        eprintln("cells policy derive: failed for '{}' (errno {})", target, dr.err)
+        return 1
+    }
+    let en = runtime.EncodePolicyJSON(&g_cli_pol, g_pol_out_buf[..])
+    if en.err != 0 {
+        eprintln("cells policy derive: failed encoding policy JSON (errno {})", en.err)
+        return 1
+    }
+    let payload = g_pol_out_buf[0..en.val]
+    if out_file.len > 0 {
+        let wr = writePolicyFileAtomic(out_file, payload)
+        if wr.err != 0 {
+            eprintln("cells policy derive: failed writing '{}' (errno {})", out_file, wr.err)
+            return 1
+        }
+        if as_json {
+            print("{}", str.from_bytes(payload))
+        } else {
+            println(
+                "derived cells.policy/v1 -> {} (allow_net={} allow_write={} allow_exec={} allow_env={} uses={} sha256={})",
+                out_file,
+                g_cli_pol.allow_net,
+                g_cli_pol.allow_write,
+                g_cli_pol.allow_exec,
+                g_cli_pol.allow_env,
+                g_cli_pol.uses_count,
+                g_cli_pol.sha256[0..g_cli_pol.sha256_len].as_str(),
+            )
+        }
+        return 0
+    }
+    print("{}", str.from_bytes(payload))
+    return 0
+}
+
+func cmdPolicyDiff(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:ro {
+    var before_path = ""
+    var after_path = ""
+    var max_delta = "none"
+    var as_json = false
+    var i = start
+    while i < argc {
+        let arg = os.argv(i)
+        if arg == "-h" || arg == "--help" {
+            cmdPolicyUsage()
+            return 0
+        } else if arg == "--json" {
+            as_json = true
+        } else if str.starts_with(arg, "--max-delta=") {
+            max_delta = str.slice(arg, 12, arg.len)
+        } else if arg == "--max-delta" {
+            i += 1
+            guard i < argc else {
+                eprintln("cells policy diff: --max-delta requires none|allow-ro|any")
+                return 2
+            }
+            max_delta = os.argv(i)
+        } else if str.starts_with(arg, "-") {
+            eprintln("cells policy diff: unknown flag {}", arg)
+            return 2
+        } else if before_path.len == 0 {
+            before_path = arg
+        } else if after_path.len == 0 {
+            after_path = arg
+        } else {
+            eprintln("cells policy diff: unexpected argument {}", arg)
+            return 2
+        }
+        i += 1
+    }
+    guard before_path.len > 0 && after_path.len > 0 else {
+        eprintln("cells policy diff: usage: policy diff <before.json> <after.json> [--max-delta none|allow-ro|any] [--json]")
+        return 2
+    }
+    guard max_delta == "none" || max_delta == "allow-ro" || max_delta == "any" else {
+        eprintln("cells policy diff: invalid --max-delta '{}' (want none|allow-ro|any)", max_delta)
+        return 2
+    }
+
+    let r1 = runtime.LoadPolicyOrCapsFile(before_path, &mut g_cli_pol)
+    if r1.err != 0 {
+        eprintln("cells policy diff: failed loading '{}' (errno {})", before_path, r1.err)
+        return 2
+    }
+    let r2 = runtime.LoadPolicyOrCapsFile(after_path, &mut g_cli_pol2)
+    if r2.err != 0 {
+        eprintln("cells policy diff: failed loading '{}' (errno {})", after_path, r2.err)
+        return 2
+    }
+    let dr = runtime.DiffPolicies(&g_cli_pol, &g_cli_pol2, max_delta, &mut g_cli_diff)
+    if dr.err != 0 {
+        eprintln("cells policy diff: diff failed (errno {})", dr.err)
+        return 2
+    }
+
+    if as_json {
+        let en = runtime.EncodePolicyDiffJSON(&g_cli_diff, max_delta, g_pol_out_buf[..])
+        if en.err != 0 {
+            eprintln("cells policy diff: failed encoding JSON (errno {})", en.err)
+            return 2
+        }
+        print("{}", str.from_bytes(g_pol_out_buf[0..en.val]))
+    } else {
+        for k in 0..g_cli_diff.added_count {
+            println("+ {}", g_cli_diff.added[k].buf[0..g_cli_diff.added[k].len].as_str())
+        }
+        for k in 0..g_cli_diff.removed_count {
+            println("- {}", g_cli_diff.removed[k].buf[0..g_cli_diff.removed[k].len].as_str())
+        }
+        println(
+            "policy diff: allowed={} max_delta={} added={} removed={}",
+            g_cli_diff.allowed,
+            max_delta,
+            g_cli_diff.added_count,
+            g_cli_diff.removed_count,
+        )
+    }
+    return if g_cli_diff.allowed { 0 } else { 1 }
+}
+
+func cmdPolicy(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
+    if start >= argc {
+        cmdPolicyUsage()
+        return 2
+    }
+    let sub = os.argv(start)
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        cmdPolicyUsage()
+        return 0
+    }
+    if sub == "derive" {
+        return cmdPolicyDerive(argc, start + 1)
+    }
+    if sub == "diff" {
+        return cmdPolicyDiff(argc, start + 1)
+    }
+    eprintln("cells policy: unknown subcommand {}", sub)
+    cmdPolicyUsage()
+    return 2
+}
