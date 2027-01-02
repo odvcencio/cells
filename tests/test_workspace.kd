@@ -316,4 +316,18 @@ test "workspace_diff_and_apply_deleted_nested_directories_and_symlink_safety" {
     let r_del = workspace.ApplyPatch(target, upper, bad_del[..])
     assert(r_del.err != 0, "ApplyPatch must refuse CHANGE_DEL through symlink parent")
     assert(fs.exists(format(pbuf[..], "{outside}/victim").unwrap_or("")), "outside victim dir must remain untouched")
+
+    // DiffDirs must not descend through a symlink in upper that replaced a base directory.
+    var b_ub: [512]u8
+    var b_uu: [512]u8
+    let ub = format(b_ub[..], "{root}/sym_base").unwrap_or("")
+    let uu = format(b_uu[..], "{root}/sym_upper").unwrap_or("")
+    assert(fs.mkdir_all(format(pbuf[..], "{ub}/dir_to_link").unwrap_or("")).err == 0)
+    assert(fs.write_file(format(pbuf[..], "{ub}/dir_to_link/victim").unwrap_or(""), b"base-file").err == 0)
+    assert(fs.mkdir_all(uu).err == 0)
+    assert(fs.symlink(outside, format(pbuf[..], "{uu}/dir_to_link").unwrap_or("")).err == 0)
+    var s_changes: [16]workspace.Change
+    let sn = workspace.DiffDirs(ub, uu, s_changes[..])
+    assert(sn.err == 0 && sn.val == 1, "DiffDirs must emit only CHANGE_MOD symlink for dir replaced by symlink")
+    assert(s_changes[0].kind == workspace.CHANGE_MOD && s_changes[0].is_symlink, "change must be symlink CHANGE_MOD")
 }

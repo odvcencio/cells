@@ -566,7 +566,7 @@ func vmzSelectSlot(
             continue
         }
         if g_slots[i].net_mode == net_mode &&
-            g_slots[i].mem_mb >= mem_mb &&
+            g_slots[i].mem_mb == mem_mb &&
             vmzEq(g_slots[i].ws_dir[0..g_slots[i].ws_len], ws_dir.bytes()) &&
             vmzEq(g_slots[i].tc_dir[0..g_slots[i].tc_len], tc_dir.bytes()) &&
             vmzEq(g_slots[i].mod_dir[0..g_slots[i].mod_len], mod_dir.bytes()) {
@@ -730,25 +730,30 @@ func vmzEncodeGuestExecReq(req: &wire.CrpcPoolExecReq, mut out: []mut u8) -> usi
     return VMZ_REQ_HDR_LEN + slen
 }
 
-func vmzBridgeGuestToHost(qfd: i32, hfd: &mut i32, host_uaddr: str) uses /net:rw, /clock:ro {
+func vmzBridgeGuestToHost(qfd: i32, hfd: &mut i32, host_uaddr: str, dialed: &mut bool) -> bool uses /net:rw, /clock:ro {
     let rr = net.try_read(qfd, g_bridge_buf[..])
+    if rr.err == ERR_AGAIN {
+        return true
+    }
     if rr.err != 0 || rr.val == 0 {
-        return
+        return false
     }
     if host_uaddr.len == 0 {
         // Capability not granted for this exec: discard bytes and never dial host.
-        return
+        return true
     }
     if *hfd < 0 {
         let dr = net.dial_timeout(host_uaddr, 2000u32)
-        if dr.err != 0 || dr.val < 0 { return }
+        if dr.err != 0 || dr.val < 0 { return true }
         *hfd = dr.val
+        *dialed = true
     }
     let wr = vmzWriteExact(*hfd, g_bridge_buf[0..rr.val])
     if wr.err != 0 {
         net.close(*hfd)
         *hfd = -1i32
     }
+    return true
 }
 
 func vmzBridgeHostToGuest(qfd: i32, hfd: &mut i32) -> bool uses /net:rw, /clock:ro {
@@ -844,6 +849,7 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
     var gflags: u16 = wire.CRPC_FLAG_RESET_STATE
     if fact_sock.len > 0 { gflags = gflags | wire.CRPC_FLAG_CAP_FACTOTUM }
     if egr_sock.len > 0 { gflags = gflags | wire.CRPC_FLAG_CAP_EGRESS }
+    if g_pool_req.net_mode != VMZ_NET_NONE { gflags = gflags | wire.CRPC_FLAG_NET_HOST }
     let gseq = g_slots[idx].seq
     g_slots[idx].seq += 1u32
 
@@ -865,6 +871,8 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
 
     var cap_hfd: i32 = -1i32
     var egr_hfd: i32 = -1i32
+    var cap_dialed = false
+    var egr_dialed = false
     var cap_reopen_ns: u64 = 0u64
     var egr_reopen_ns: u64 = 0u64
     defer {
@@ -1017,11 +1025,54 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
                                 if dirty {
                                     vmzDestroySlot(idx)
                                 } else {
-                                    g_slots[idx].last_used_ns = clock.mono_ns()
-                                    vmzEnsurePortConnected(idx, true)
-                                    vmzEnsurePortConnected(idx, false)
-                                    vmzDrainFd(g_slots[idx].cap_fd)
-                                    vmzDrainFd(g_slots[idx].egr_fd)
+                                    // Zero-race post-close capability port drain barrier:
+                                    // close QEMU chardev socket(s) for any dialed capability port so QEMU
+                                    // delivers VIRTIO_CONSOLE_PORT_OPEN=0 (EOF) after flushing all queued bytes,
+                                    // then instruct guest PID-1 to drain /dev/vport0p2|p3 to EOF before reuse.
+                                    var drain_flags: u16 = 0u16
+                                    if cap_dialed {
+                                        if g_slots[idx].cap_fd >= 0 {
+                                            net.close(g_slots[idx].cap_fd)
+                                            g_slots[idx].cap_fd = -1i32
+                                        }
+                                        drain_flags = drain_flags | wire.CRPC_FLAG_CAP_FACTOTUM
+                                    }
+                                    if egr_dialed {
+                                        if g_slots[idx].egr_fd >= 0 {
+                                            net.close(g_slots[idx].egr_fd)
+                                            g_slots[idx].egr_fd = -1i32
+                                        }
+                                        drain_flags = drain_flags | wire.CRPC_FLAG_CAP_EGRESS
+                                    }
+                                    var drain_ok = true
+                                    if drain_flags != 0u16 {
+                                        var empty_p: [0]u8
+                                        let dseq = g_slots[idx].seq
+                                        g_slots[idx].seq += 1u32
+                                        let ds = vmzSendFrame(g_slots[idx].rpc_fd, wire.CRPC_DRAIN_CAPS, drain_flags, dseq, empty_p[..])
+                                        if ds.err != 0 {
+                                            drain_ok = false
+                                        } else {
+                                            let dr2 = vmzReadExact(g_slots[idx].rpc_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE], 2000u32)
+                                            if dr2.err != 0 {
+                                                drain_ok = false
+                                            } else {
+                                                let dh2 = wire.DecodeCrpcHdr(g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])
+                                                if dh2.err != 0 || dh2.val.frame_type != wire.CRPC_DRAIN_CAPS || (dh2.val.flags & wire.CRPC_EXIT_FLAG_DIRTY) != 0u16 {
+                                                    drain_ok = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !drain_ok {
+                                        vmzDestroySlot(idx)
+                                    } else {
+                                        g_slots[idx].last_used_ns = clock.mono_ns()
+                                        vmzEnsurePortConnected(idx, true)
+                                        vmzEnsurePortConnected(idx, false)
+                                        vmzDrainFd(g_slots[idx].cap_fd)
+                                        vmzDrainFd(g_slots[idx].egr_fd)
+                                    }
                                 }
                                 let _ = vmzSendFrame(cfd, wire.CRPC_EXEC_EXIT, cur_flags, req_seq, g_exit_buf[0..wire.CRPC_EXIT_SIZE])
                                 return
@@ -1030,8 +1081,13 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
                     }
                 }
             } else if tag == 1u8 {
-                if (rev & (VMZ_POLLIN | VMZ_POLLHUP)) != 0u16 {
-                    vmzBridgeGuestToHost(g_slots[idx].cap_fd, &mut cap_hfd, fact_uaddr)
+                if (rev & (VMZ_POLLERR | VMZ_POLLNVAL)) != 0u16 {
+                    if g_slots[idx].cap_fd >= 0 { net.close(g_slots[idx].cap_fd); g_slots[idx].cap_fd = -1i32 }
+                } else if (rev & (VMZ_POLLIN | VMZ_POLLHUP)) != 0u16 {
+                    if !vmzBridgeGuestToHost(g_slots[idx].cap_fd, &mut cap_hfd, fact_uaddr, &mut cap_dialed) && g_slots[idx].cap_fd >= 0 {
+                        net.close(g_slots[idx].cap_fd)
+                        g_slots[idx].cap_fd = -1i32
+                    }
                 }
             } else if tag == 2u8 {
                 if (rev & (VMZ_POLLIN | VMZ_POLLHUP | VMZ_POLLERR)) != 0u16 {
@@ -1042,8 +1098,13 @@ func vmzHandlePoolExec(cfd: i32, req_seq: u32, payload_len: usize) uses /fs:rw, 
                     }
                 }
             } else if tag == 3u8 {
-                if (rev & (VMZ_POLLIN | VMZ_POLLHUP)) != 0u16 {
-                    vmzBridgeGuestToHost(g_slots[idx].egr_fd, &mut egr_hfd, egr_uaddr)
+                if (rev & (VMZ_POLLERR | VMZ_POLLNVAL)) != 0u16 {
+                    if g_slots[idx].egr_fd >= 0 { net.close(g_slots[idx].egr_fd); g_slots[idx].egr_fd = -1i32 }
+                } else if (rev & (VMZ_POLLIN | VMZ_POLLHUP)) != 0u16 {
+                    if !vmzBridgeGuestToHost(g_slots[idx].egr_fd, &mut egr_hfd, egr_uaddr, &mut egr_dialed) && g_slots[idx].egr_fd >= 0 {
+                        net.close(g_slots[idx].egr_fd)
+                        g_slots[idx].egr_fd = -1i32
+                    }
                 }
             } else if tag == 4u8 {
                 if (rev & (VMZ_POLLIN | VMZ_POLLHUP | VMZ_POLLERR)) != 0u16 {
@@ -1213,8 +1274,11 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
     var sdir_b: [512]u8
     let sdir_n = vmzDirname(sock_path, sdir_b[..])
     if sdir_n > 1 {
-        let _ = fs.mkdir_all(str.from_bytes(sdir_b[0..sdir_n]))
-        let _ = fs.chmod(str.from_bytes(sdir_b[0..sdir_n]), 0o700)
+        let sdir_str = str.from_bytes(sdir_b[0..sdir_n])
+        if !fs.exists(sdir_str) {
+            let _ = fs.mkdir_all(sdir_str)
+            let _ = fs.chmod(sdir_str, 0o700)
+        }
     }
 
     // Create private 0700 runtime dir for per-slot QEMU sockets & logs.

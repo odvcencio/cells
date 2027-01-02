@@ -1018,11 +1018,12 @@ func ExecKVMCell(
         fail ERR_IO
     }
 
-    // 2. Send CRPC_EXEC_REQ with exact capability flags.
+    // 2. Send CRPC_EXEC_REQ with exact capability & network flags.
     let req_len = vmEncodeExecReq(spec, g_vm_req_buf[..])
     var req_flags: u16 = 0u16
     if abs_fact.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_FACTOTUM }
     if abs_egr.len > 0 { req_flags = req_flags | wire.CRPC_FLAG_CAP_EGRESS }
+    if spec.net_mode != NET_NONE { req_flags = req_flags | wire.CRPC_FLAG_NET_HOST }
     let rhdr = wire.CrpcFrameHdr.{
         magic: wire.CRPC_MAGIC,
         version: wire.CRPC_VERSION,
@@ -1170,8 +1171,13 @@ func ExecKVMCell(
                     }
                 }
             } else if tag == 1u8 {
-                if (rev & (VM_POLLIN | VM_POLLHUP)) != 0u16 {
-                    let _ = vmBridgePumpGuestToHost(cap_qfd, &mut cap_hfd, fact_uaddr)
+                if (rev & (VM_POLLERR | VM_POLLNVAL)) != 0u16 {
+                    if cap_qfd >= 0 { net.close(cap_qfd); cap_qfd = -1i32 }
+                } else if (rev & (VM_POLLIN | VM_POLLHUP)) != 0u16 {
+                    if !vmBridgePumpGuestToHost(cap_qfd, &mut cap_hfd, fact_uaddr) && cap_qfd >= 0 {
+                        net.close(cap_qfd)
+                        cap_qfd = -1i32
+                    }
                 }
             } else if tag == 2u8 {
                 if (rev & (VM_POLLIN | VM_POLLHUP | VM_POLLERR)) != 0u16 {
@@ -1182,8 +1188,13 @@ func ExecKVMCell(
                     }
                 }
             } else if tag == 3u8 {
-                if (rev & (VM_POLLIN | VM_POLLHUP)) != 0u16 {
-                    let _ = vmBridgePumpGuestToHost(egr_qfd, &mut egr_hfd, ehost_uaddr)
+                if (rev & (VM_POLLERR | VM_POLLNVAL)) != 0u16 {
+                    if egr_qfd >= 0 { net.close(egr_qfd); egr_qfd = -1i32 }
+                } else if (rev & (VM_POLLIN | VM_POLLHUP)) != 0u16 {
+                    if !vmBridgePumpGuestToHost(egr_qfd, &mut egr_hfd, ehost_uaddr) && egr_qfd >= 0 {
+                        net.close(egr_qfd)
+                        egr_qfd = -1i32
+                    }
                 }
             } else if tag == 4u8 {
                 if (rev & (VM_POLLIN | VM_POLLHUP | VM_POLLERR)) != 0u16 {
@@ -1294,7 +1305,7 @@ func VmPoolEnsureStarted(
 
     var sdir_b: [512]u8
     let sdir = vmDirname(sock_path, sdir_b[..])
-    if sdir.len > 0 && sdir != "/" {
+    if sdir.len > 0 && sdir != "/" && !fs.exists(sdir) {
         fs.mkdir_all(sdir)?
         let _ = fs.chmod(sdir, 0o700)
     }

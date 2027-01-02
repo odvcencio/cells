@@ -799,9 +799,13 @@ test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
     }
 
     let pid = os.pid()
-    var sock_b: [160]u8
-    var log_b: [180]u8
-    let pool_sock = format(sock_b[..], "/tmp/cells_test_pool_{pid}.sock").unwrap_or("")
+    var dir_b: [160]u8
+    var sock_b: [192]u8
+    var log_b: [212]u8
+    let pool_dir = format(dir_b[..], "/tmp/cells_test_pool_dir_{pid}").unwrap_or("")
+    let _ = fs.mkdir_all(pool_dir)
+    let _ = fs.chmod(pool_dir, 0o755)
+    let pool_sock = format(sock_b[..], "{pool_dir}/pool.sock").unwrap_or("")
     let pool_log = format(log_b[..], "{pool_sock}.log").unwrap_or("")
 
     var out: [16384]u8
@@ -811,11 +815,16 @@ test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
         let _ = runCmd("dist/cells", down_args[..], out[..], &mut n)
         fs.unlink(pool_sock)
         fs.unlink(pool_log)
+        let _ = fs.rmdir(pool_dir)
     }
 
     let up_args: [8]str = ["vm-pool", "up", "--sock", pool_sock, "--slots", "2", "--prewarm", "1"]
     assert(runCmdLong("dist/cells", up_args[..], out[..], &mut n) == 0, "vm-pool up must succeed")
     assert(str.contains(out[0..n].as_str(), "ready=1"), "vm-pool up must prewarm 1 VM")
+
+    // Pre-existing 0755 parent dir of --sock must NOT be mutated to 0700!
+    let dir_mode = fs.mode(pool_dir).unwrap_or(0) & 0o777
+    assert(dir_mode == 0o755, "vm-pool up must preserve pre-existing --sock parent dir mode")
 
     // Measure 5 consecutive warm Tier-2 KVM execs; warm latency must be < 50ms!
     var min_ms: u64 = 999999u64
@@ -836,11 +845,12 @@ test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
     }
     assert(min_ms < 50u64 && avg_ms < 50u64, "warm Tier-2 KVM exec latency must be < 50ms")
 
-    // Cross-exec state isolation: Exec 1 tries writing /tmp, writing /, writing /workspace (unmounted), opening vport0p1/p2, and spawning orphan sleep.
+    // Cross-exec state isolation: Exec 1 tries writing /tmp, writing /, writing /workspace (unmounted),
+    // mknod char device (243:2), mutating UTS hostname, opening vport0p1/p2, and spawning orphan sleep.
     let iso1_args: [9]str = [
         "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--",
         "/bin/sh", "-c",
-        "echo SECRET > /tmp/leak.txt; (echo X > /root_pwn 2>/dev/null && echo ROOT_WR || echo ROOT_RO_OK); (echo X > /workspace/ws_pwn 2>/dev/null && echo WS_WR || echo WS_RO_OK); (cat /dev/vport0p1 >/dev/null 2>&1 && echo VP1_OPEN || echo VP1_DENIED); (cat /dev/vport0p2 >/dev/null 2>&1 && echo VP2_OPEN || echo VP2_DENIED); sleep 30 & echo ISO1_DONE",
+        "echo SECRET > /tmp/leak.txt; (echo X > /root_pwn 2>/dev/null && echo ROOT_WR || echo ROOT_RO_OK); (echo X > /workspace/ws_pwn 2>/dev/null && echo WS_WR || echo WS_RO_OK); (/bin/busybox mknod /tmp/steal c 243 2 2>/dev/null && echo MKNOD_OK || echo MKNOD_DENIED); (/bin/busybox hostname pwned-vm 2>/dev/null && echo HOST_MUTATED || echo HOST_DENIED); (cat /dev/vport0p1 >/dev/null 2>&1 && echo VP1_OPEN || echo VP1_DENIED); (cat /dev/vport0p2 >/dev/null 2>&1 && echo VP2_OPEN || echo VP2_DENIED); sleep 30 & echo ISO1_DONE",
     ]
     let t_iso = clock.mono_ns()
     assert(runCmd("dist/cells", iso1_args[..], out[..], &mut n) == 0, "isolation exec 1 must exit 0")
@@ -848,20 +858,23 @@ test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
     let iso1_out = out[0..n].as_str()
     assert(str.contains(iso1_out, "ROOT_RO_OK"), "guest rootfs must be read-only under Landlock")
     assert(str.contains(iso1_out, "WS_RO_OK"), "unmounted /workspace must be read-only in no-workspace warm VM")
+    assert(str.contains(iso1_out, "MKNOD_DENIED"), "mknod of char devices must be blocked by Landlock + seccomp + userns")
+    assert(str.contains(iso1_out, "HOST_DENIED"), "sethostname must be blocked by seccomp")
     assert(str.contains(iso1_out, "VP1_DENIED"), "guest workload must not access /dev/vport0p1")
     assert(str.contains(iso1_out, "VP2_DENIED"), "guest workload must not access /dev/vport0p2 without --factotum-sock")
     assert(iso_ms < 2000u64, "orphan background child must not stall warm exec exit")
 
-    // Exec 2 in the SAME warm VM must see clean /tmp, clean /, and zero surviving sleep processes.
+    // Exec 2 in the SAME warm VM must see clean /tmp, clean /, clean hostname, and zero surviving sleep processes.
     let iso2_args: [9]str = [
         "run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--",
         "/bin/sh", "-c",
-        "test ! -e /tmp/leak.txt && echo TMP_CLEAN && test ! -e /root_pwn && echo ROOT_CLEAN && (grep -a sleep /proc/[0-9]*/cmdline 2>/dev/null | grep -v grep && echo ORPHAN_LEAK || echo ORPHAN_DEAD)",
+        "test ! -e /tmp/leak.txt && echo TMP_CLEAN && test ! -e /root_pwn && echo ROOT_CLEAN && (uname -n | grep -q pwned-vm && echo HOST_LEAK || echo HOST_CLEAN) && (grep -a sleep /proc/[0-9]*/cmdline 2>/dev/null | grep -v grep && echo ORPHAN_LEAK || echo ORPHAN_DEAD)",
     ]
     assert(runCmd("dist/cells", iso2_args[..], out[..], &mut n) == 0, "isolation exec 2 must exit 0")
     let iso2_out = out[0..n].as_str()
     assert(str.contains(iso2_out, "TMP_CLEAN"), "/tmp must be wiped between consecutive warm execs")
     assert(str.contains(iso2_out, "ROOT_CLEAN"), "/ must remain clean between consecutive warm execs")
+    assert(str.contains(iso2_out, "HOST_CLEAN"), "hostname must not leak between consecutive warm execs")
     assert(str.contains(iso2_out, "ORPHAN_DEAD"), "background processes from prior exec must be killed")
 
     let st_args: [5]str = ["vm-pool", "status", "--sock", pool_sock, "--json"]
@@ -869,6 +882,13 @@ test "cells_tier2_warm_vm_pool_latency_and_isolation_live" {
     let st_out = out[0..n].as_str()
     assert(str.contains(st_out, "\"warm_hits\":7"), "all 7 execs must be warm hits on prewarmed VM")
     assert(str.contains(st_out, "\"cold_boots\":1"), "only 1 prewarm cold boot expected")
+
+    // Stricter --memory ceiling (192 MiB < 256 MiB default slot) must NOT reuse the 256 MiB slot (exact mem_mb match).
+    let mem_args: [10]str = ["run", "--tier=2", "--min-tier=2", "--vm-pool-sock", pool_sock, "--memory", "201326592", "--", "/bin/echo", "MEM192_OK"]
+    assert(runCmdLong("dist/cells", mem_args[..], out[..], &mut n) == 0, "192 MiB warm exec must succeed")
+    assert(str.contains(out[0..n].as_str(), "MEM192_OK"), "192 MiB warm exec must return output")
+    assert(runCmd("dist/cells", st_args[..], out[..], &mut n) == 0, "vm-pool status after 192M exec must succeed")
+    assert(str.contains(out[0..n].as_str(), "\"cold_boots\":2"), "stricter --memory ceiling must boot dedicated slot, not reuse larger RAM slot")
 
     let dn_args: [4]str = ["vm-pool", "down", "--sock", pool_sock]
     assert(runCmd("dist/cells", dn_args[..], out[..], &mut n) == 0, "vm-pool down must succeed")
@@ -1133,13 +1153,53 @@ test "cells_tier2_airgapped_virtio_serial_cap_bridge_live" {
     assert(str.contains(lout, "VP2_BLOCKED") && str.contains(lout, "VP3_BLOCKED"), "ungranted exec must be denied /dev/vport0p2 and /dev/vport0p3")
     assert(leak_fact_hits == 0 && leak_egr_hits == 0, "zero host socket traffic allowed when capability flags omitted")
 
-    // 4. Non-socket path passed to --factotum-sock must fail closed immediately.
-    let bad_sock_args: [8]str = [
+    // 4. Cross-exec unread virtio-console buffer exfiltration defense:
+    //    Exec A writes a secret request to $CELLS_FACTOTUM_DEV and exits WITHOUT reading the response!
+    //    Exec B on the SAME warm VM immediately writes its own request and reads 1 line;
+    //    it MUST receive Exec B's own response, NEVER Exec A's unread response!
+    var exfil_a_hits: usize = 0
+    var exfil_a_ehits: usize = 0
+    let exfil_a_args: [12]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--factotum-sock", fact_sock,
+        "--", "/bin/sh", "-c",
+        "printf 'TENANT_A_SECRET\\n' > \"$CELLS_FACTOTUM_DEV\" && sleep 0.05 && echo EXFIL_A_EXIT",
+    ]
+    let earc = runCellsWithCapServers(exfil_a_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut exfil_a_hits, &mut exfil_a_ehits)
+    assert(earc == 0 && exfil_a_hits == 1, "Exec A must trigger host response into guest virtqueue without reading it")
+
+    var exfil_b_hits: usize = 0
+    var exfil_b_ehits: usize = 0
+    let exfil_b_args: [12]str = [
+        "run", "--tier=2", "--min-tier=2", "--network=none",
+        "--vm-pool-sock", pool_sock,
+        "--factotum-sock", fact_sock,
+        "--", "/bin/sh", "-c",
+        "exec 3<>\"$CELLS_FACTOTUM_DEV\"; printf 'TENANT_B_OWN\\n' >&3; read -r GOT <&3; exec 3<&-; echo \"GOT=$GOT\"",
+    ]
+    let ebrc = runCellsWithCapServers(exfil_b_args[..], fact_lfd, egr_lfd, out[..], &mut n, &mut exfil_b_hits, &mut exfil_b_ehits)
+    let ebout = out[0..n].as_str()
+    if ebrc != 0 {
+        eprintln("exfil_b output (rc={}):\n{}", ebrc, ebout)
+    }
+    assert(ebrc == 0, "Exec B after unread Exec A response must succeed")
+    assert(!str.contains(ebout, "TENANT_A_SECRET"), "unread host->guest bytes from Exec A must NEVER leak into Exec B")
+    assert(str.contains(ebout, "GOT=FACTOTUM_SIG_OK:TENANT_B_OWN"), "Exec B must read only its own response")
+
+    // 5. Non-socket path passed to --factotum-sock must fail closed on BOTH Tier-2 and Tier-1!
+    let bad_t2_args: [8]str = [
         "run", "--tier=2", "--min-tier=2", "--network=none",
         "--factotum-sock", "/etc/passwd",
         "--", "/bin/true",
     ]
-    assert(runCmd("dist/cells", bad_sock_args[..], out[..], &mut n) != 0, "non-socket --factotum-sock must fail closed")
+    assert(runCmd("dist/cells", bad_t2_args[..], out[..], &mut n) != 0, "non-socket --factotum-sock must fail closed on Tier-2")
+    let bad_t1_args: [7]str = [
+        "run", "--tier=1", "--network=none",
+        "--factotum-sock", "/etc/passwd",
+        "--", "/bin/true",
+    ]
+    assert(runCmd("dist/cells", bad_t1_args[..], out[..], &mut n) != 0, "non-socket --factotum-sock must fail closed on Tier-1")
 }
 
 test "cells_ws_tier2_to_tier1_sync_roundtrip_live" {

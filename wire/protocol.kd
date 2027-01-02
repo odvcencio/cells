@@ -72,11 +72,13 @@ const (
     CRPC_POOL_STATUS: u8 = 7
     CRPC_POOL_EVICT: u8 = 8
     CRPC_POOL_SHUTDOWN: u8 = 9
+    CRPC_DRAIN_CAPS: u8 = 10
 
     // CELLRPC1 per-exec header flags (CrpcFrameHdr.flags).
     CRPC_FLAG_CAP_FACTOTUM: u16 = 1u16
     CRPC_FLAG_CAP_EGRESS: u16 = 2u16
     CRPC_FLAG_RESET_STATE: u16 = 4u16
+    CRPC_FLAG_NET_HOST: u16 = 8u16
 
     // CRPC_EXEC_EXIT header flags (CrpcFrameHdr.flags).
     CRPC_EXIT_FLAG_DIRTY: u16 = 1u16
@@ -576,7 +578,7 @@ func DecodeCrpcHdr(data: []u8) -> !CrpcFrameHdr {
         fail ERR_INVAL
     }
     let frame_type = data[5]
-    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_POOL_SHUTDOWN else {
+    guard frame_type >= CRPC_HELLO_READY && frame_type <= CRPC_DRAIN_CAPS else {
         fail ERR_INVAL
     }
     return CrpcFrameHdr.{

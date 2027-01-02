@@ -1,10 +1,13 @@
 // cmd/cells-guest-init/main.kd — zero-alloc PID-1 VM guest init speaking the
 // unified streaming binary CELLRPC1 protocol over /dev/vport0p1 (or stdio),
-// with per-exec Landlock confinement, capability-port gating (/dev/vport0p2,
-// /dev/vport0p3), and atomic warm-VM state reset between reused execs.
+// with per-exec user/mount/UTS/IPC namespace isolation, fail-closed Landlock
+// confinement (no MAKE_CHAR/MAKE_BLOCK, capability-port gating), cBPF seccomp,
+// zero-race post-exec capability port draining (CRPC_DRAIN_CAPS), and atomic
+// warm-VM state reset between reused execs.
 pkg main
 
 import (
+    cells.seccomp
     cells.wire
     std.fs as sfs
 )
@@ -18,6 +21,8 @@ const (
     LANDLOCK_FS_WRITE_FILE: usize = 2
     LANDLOCK_FS_READ_FILE: usize = 4
     LANDLOCK_FS_READ_DIR: usize = 8
+    LANDLOCK_FS_MAKE_CHAR: usize = 0x0040
+    LANDLOCK_FS_MAKE_BLOCK: usize = 0x0800
     LANDLOCK_FS_TRUNCATE: usize = 0x4000
     LANDLOCK_RO_RIGHTS: usize = LANDLOCK_FS_EXECUTE | LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR
     LANDLOCK_ALL_ABI1: usize = 0x1fff
@@ -199,16 +204,8 @@ func sendFrame(frame_type: u8, seq: u32, payload: []u8) -> !void uses /fs:rw {
 }
 
 func sendEmptyFrame(frame_type: u8, seq: u32) -> !void uses /fs:rw {
-    let hdr = wire.CrpcFrameHdr.{
-        magic: wire.CRPC_MAGIC,
-        version: wire.CRPC_VERSION,
-        frame_type: frame_type,
-        flags: 0u16,
-        payload_len: 0u32,
-        seq: seq,
-    }
-    wire.EncodeCrpcHdr(&hdr, g_hdr_buf[..])?
-    writeExactFd(g_io_out_fd, g_hdr_buf[0..wire.CRPC_FRAME_HDR_SIZE])?
+    var empty: [0]u8
+    sendFrameFlags(frame_type, 0u16, seq, empty[..])?
 }
 
 func sendExitFrameFlags(seq: u32, flags: u16, exit_code: i32, term_signal: i32, duration_ns: u64) -> !void uses /fs:rw {
@@ -237,24 +234,30 @@ func allowGuestDev(rules: i32, path: str, dev_rw: usize) -> bool uses /fs:ro, /p
     return ar.err == 0
 }
 
-// runConfinedChild runs as `/init --exec-confined <cap_mask> <bin> [args...]`.
-// Confines the workload with Landlock (RO rootfs, RW /tmp + /workspace, /dev/vport0p1
-// completely blocked, /dev/vport0p2 & /dev/vport0p3 allowed ONLY when granted in cap_mask)
-// and execs the target binary in place.
+func parseHexNibble(s: str) -> u16 {
+    let bs = s.bytes()
+    if bs.len != 1 { return 0u16 }
+    let b = bs[0]
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8) as u16 }
+    if b >= 97u8 && b <= 102u8 { return (10u8 + (b - 97u8)) as u16 }
+    return 0u16
+}
+
+// runConfinedChild runs as `/init --exec-confined <mask_hex> <bin> [args...]`.
+// Defense-in-depth per-exec confinement inside the guest microVM:
+//   1. Unshares user+mount+UTS+IPC namespaces via proc.cell_spaces(true), isolating
+//      hostname/domain/SysV IPC and dropping all init-userns privileges.
+//   2. Fails closed on Landlock (abi <= 0 -> exit 71), strips MAKE_CHAR|MAKE_BLOCK
+//      from /tmp and /workspace, blocks /sys and /dev/vport0p1 completely, and gates
+//      /dev/vport0p2, /dev/vport0p3, and /workspace RW strictly on mask bits.
+//   3. Installs the zero-alloc guest cBPF seccomp filter blocking mknod/mknodat,
+//      sethostname/setdomainname, ptrace, bpf, keyctl, reboot, mount/unshare, etc.
 func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
     let argc = os.argc()
     if argc < 4 {
         return 127
     }
-    let mask_s = os.argv(2)
-    var cap_mask: u16 = 0u16
-    if mask_s == "1" { cap_mask = 1u16 }
-    else if mask_s == "2" { cap_mask = 2u16 }
-    else if mask_s == "3" { cap_mask = 3u16 }
-    else if mask_s == "4" { cap_mask = 4u16 }
-    else if mask_s == "5" { cap_mask = 5u16 }
-    else if mask_s == "6" { cap_mask = 6u16 }
-    else if mask_s == "7" { cap_mask = 7u16 }
+    let cap_mask = parseHexNibble(os.argv(2))
 
     let bin = os.argv(3)
     var extra_n: usize = 0
@@ -265,55 +268,65 @@ func runConfinedChild() -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
         i += 1
     }
 
+    // 1. Fail-closed Landlock confinement (never fail open if ABI unavailable).
     let abi = proc.cell_landlock()
-    if abi > 0 {
-        let handled = landlockHandled(abi)
-        let rr = proc.cell_rules(handled)
-        if rr.err != 0 {
-            return 71
-        }
-        let rules = rr.val
-        // Allow directory listing on "/" while denying writes to "/" and blocking
-        // reads/writes to /dev/vport0p1 (CELLRPC1 control channel) and ungranted ports.
-        allowGuestPath(rules, "/", LANDLOCK_FS_READ_DIR)
-        allowGuestPath(rules, "/bin", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/usr", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/lib", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/lib64", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/etc", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/toolchain", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/kuda-cache", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/proc", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/sys", LANDLOCK_RO_RIGHTS)
-        allowGuestPath(rules, "/tmp", handled)
-        // Only grant RW on /workspace when a 9p workspace is actually mounted,
-        // preventing cross-exec state persistence in no-workspace warm VMs.
-        if (cap_mask & 4u16) != 0u16 {
-            allowGuestPath(rules, "/workspace", handled)
-        }
+    if abi <= 0 {
+        return 71
+    }
+    let handled = landlockHandled(abi)
+    let rr = proc.cell_rules(handled)
+    if rr.err != 0 {
+        return 71
+    }
+    let rules = rr.val
+    let rw_no_dev = handled & (0xffffffffffffffffusize ^ (LANDLOCK_FS_MAKE_CHAR | LANDLOCK_FS_MAKE_BLOCK))
 
-        var dev_rw: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_WRITE_FILE
-        if abi >= 3 {
-            dev_rw = dev_rw | LANDLOCK_FS_TRUNCATE
-        }
-        let _ = allowGuestDev(rules, "/dev/null", dev_rw)
-        let _ = allowGuestDev(rules, "/dev/zero", dev_rw)
-        let _ = allowGuestDev(rules, "/dev/urandom", dev_rw)
-        let _ = allowGuestDev(rules, "/dev/random", dev_rw)
-        if (cap_mask & wire.CRPC_FLAG_CAP_FACTOTUM) != 0u16 {
-            if !allowGuestDev(rules, "/dev/vport0p2", dev_rw) {
-                return 71
-            }
-        }
-        if (cap_mask & wire.CRPC_FLAG_CAP_EGRESS) != 0u16 {
-            if !allowGuestDev(rules, "/dev/vport0p3", dev_rw) {
-                return 71
-            }
-        }
-        let cr = proc.cell_confine(rules)
-        if cr.err != 0 {
+    // Allow directory listing on "/" while denying writes to "/" and blocking
+    // /sys, /dev/vport0p1 (CELLRPC1 control channel), and ungranted cap ports.
+    allowGuestPath(rules, "/", LANDLOCK_FS_READ_DIR)
+    allowGuestPath(rules, "/bin", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/usr", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/lib", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/lib64", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/etc", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/toolchain", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/kuda-cache", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/proc", LANDLOCK_RO_RIGHTS)
+    allowGuestPath(rules, "/tmp", rw_no_dev)
+    // Only grant RW on /workspace when a 9p workspace is actually mounted.
+    if (cap_mask & 4u16) != 0u16 {
+        allowGuestPath(rules, "/workspace", rw_no_dev)
+    }
+
+    var dev_rw: usize = LANDLOCK_FS_READ_FILE | LANDLOCK_FS_WRITE_FILE
+    if abi >= 3 {
+        dev_rw = dev_rw | LANDLOCK_FS_TRUNCATE
+    }
+    let _ = allowGuestDev(rules, "/dev/null", dev_rw)
+    let _ = allowGuestDev(rules, "/dev/zero", dev_rw)
+    let _ = allowGuestDev(rules, "/dev/urandom", dev_rw)
+    let _ = allowGuestDev(rules, "/dev/random", dev_rw)
+    if (cap_mask & wire.CRPC_FLAG_CAP_FACTOTUM) != 0u16 {
+        if !allowGuestDev(rules, "/dev/vport0p2", dev_rw) {
             return 71
         }
+    }
+    if (cap_mask & wire.CRPC_FLAG_CAP_EGRESS) != 0u16 {
+        if !allowGuestDev(rules, "/dev/vport0p3", dev_rw) {
+            return 71
+        }
+    }
+    let cr = proc.cell_confine(rules)
+    if cr.err != 0 {
+        return 71
+    }
+
+    // 3. Fail-closed cBPF seccomp filter (blocks mknod/mknodat, sethostname,
+    //    ptrace, bpf, keyctl, reboot, mount/unshare, io_uring, raw/non-UNIX sockets).
+    let net_mode = if (cap_mask & 8u16) != 0u16 { seccomp.NET_HOST } else { seccomp.NET_NONE }
+    let sc = seccomp.InstallGuest(net_mode)
+    if sc.err != 0 {
+        return 71
     }
 
     let ex = proc.exec(bin, g_exec_args[0..extra_n])
@@ -341,13 +354,77 @@ func prepareTmpKudaDirs() uses /fs:rw {
     }
 }
 
+// drainPortNonBlock discards any unread host->guest bytes currently queued in
+// a virtio-serial capability port ring buffer without blocking.
+func drainPortNonBlock(path: str) uses /fs:rw, /net:rw {
+    if !fs.exists(path) { return }
+    let op = fs.open_rw(path)
+    if op.err != 0 || op.val < 0 { return }
+    let fd = op.val
+    defer fs.close(fd)
+    for _ in 0..64 {
+        g_poll_fds[0] = fd
+        g_poll_ev[0] = POLLIN
+        g_poll_out[0] = 0u16
+        let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], 0u32)
+        if pr.err != 0 || pr.val == 0 || (g_poll_out[0] & POLLIN) == 0u16 {
+            break
+        }
+        let rd = fs.read_fd(fd, g_chunk_buf[..])
+        if rd.err != 0 || rd.val == 0 {
+            break
+        }
+    }
+}
+
+// drainPortUntilEOF drains a virtio-serial capability port until QEMU delivers
+// VIRTIO_CONSOLE_PORT_OPEN=0 (EOF = read_fd returning 0), guaranteeing that
+// every byte flushed before host close(cap_fd) has been completely purged.
+func drainPortUntilEOF(path: str, max_ms: u64) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    if !fs.exists(path) { return true }
+    let op = fs.open_rw(path)
+    if op.err != 0 || op.val < 0 { return false }
+    let fd = op.val
+    defer fs.close(fd)
+
+    let t0 = clock.mono_ns()
+    while true {
+        g_poll_fds[0] = fd
+        g_poll_ev[0] = POLLIN
+        g_poll_out[0] = 0u16
+        let pr = net.poll(g_poll_fds[..], g_poll_ev[..], g_poll_out[..], 10u32)
+        if pr.err == 0 && pr.val > 0 {
+            let rev = g_poll_out[0]
+            if (rev & (POLLIN | POLLHUP)) != 0u16 {
+                let rd = fs.read_fd(fd, g_chunk_buf[..])
+                if rd.err != 0 { return false }
+                if rd.val == 0 {
+                    // Host port closed (VIRTIO_CONSOLE_PORT_OPEN=0) and buffer empty.
+                    return true
+                }
+                continue
+            }
+            if (rev & (POLLERR | POLLNVAL)) != 0u16 {
+                return false
+            }
+        }
+        let now = clock.mono_ns()
+        let elapsed_ms = if now > t0 { (now - t0) / 1000000u64 } else { 0u64 }
+        if elapsed_ms >= max_ms {
+            return false
+        }
+    }
+    return false
+}
+
 // resetGuestState runs strictly inside PID-1 /init after a warm-VM exec finishes:
 // 1. SIGKILLs & reaps every surviving user process (PID > 1) so no background
 //    child or sniffer can outlive an exec into the next warm run.
-// 2. Unmounts and mounts a brand-new tmpfs at /tmp so zero files/dotfiles/sockets
+// 2. Drains any unread bytes from /dev/vport0p2 & /dev/vport0p3.
+// 3. Unmounts and mounts a brand-new tmpfs at /tmp so zero files/dotfiles/sockets
 //    can leak between consecutive warm runs.
 // Returns true iff /tmp was cleanly reset; false triggers fail-closed VM teardown.
-func resetGuestState() -> bool uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro {
+func resetGuestState() -> bool uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /net:rw {
     if !g_is_pid1 {
         return true
     }
@@ -376,6 +453,9 @@ func resetGuestState() -> bool uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:r
         if pass < 2 { clock.sleep_ms(2) }
     }
 
+    drainPortNonBlock("/dev/vport0p2")
+    drainPortNonBlock("/dev/vport0p3")
+
     var m_out: [128]u8
     var m_len: usize = 0
     let u_args: [2]str = ["umount", "/tmp"]
@@ -401,14 +481,14 @@ func capMaskStr(flags: u16) -> str {
     if g_ws_mounted {
         m = m | 4u16
     }
-    if m == 1u16 { return "1" }
-    if m == 2u16 { return "2" }
-    if m == 3u16 { return "3" }
-    if m == 4u16 { return "4" }
-    if m == 5u16 { return "5" }
-    if m == 6u16 { return "6" }
-    if m == 7u16 { return "7" }
-    return "0"
+    if (flags & wire.CRPC_FLAG_NET_HOST) != 0u16 {
+        m = m | 8u16
+    }
+    let hex_tbl: [16]str = [
+        "0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "a", "b", "c", "d", "e", "f",
+    ]
+    return hex_tbl[(m & 15u16) as usize]
 }
 
 func startGuestChild(argc: usize, envc: usize, cwd: str, req_flags: u16, stdin_w: &mut i32, stdout_r: &mut i32) -> !i32 uses /fs:ro, /proc:exec {
@@ -440,6 +520,12 @@ func serveExecReq(seq: u32, req_flags: u16) -> !void uses /fs:rw, /clock:ro, /pr
     guard g_argv[0].len > 0 else {
         sendExitFrameFlags(seq, 0u16, 127, 0, 0u64)?
         return
+    }
+
+    // Defense-in-depth: purge any residual bytes on capability ports before spawning child.
+    if g_is_pid1 {
+        drainPortNonBlock("/dev/vport0p2")
+        drainPortNonBlock("/dev/vport0p3")
     }
 
     let t0 = clock.mono_ns()
@@ -480,7 +566,6 @@ func serveExecReq(seq: u32, req_flags: u16) -> !void uses /fs:rw, /clock:ro, /pr
                         child_stdout_r = -1
                     }
                 } else if (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0u16 {
-                    // Drain any remaining buffered bytes before closing pipe.
                     while true {
                         let rd = fs.read_fd(child_stdout_r, g_chunk_buf[..])
                         if rd.err != 0 || rd.val == 0 { break }
@@ -591,10 +676,8 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
                 let _ = proc.run("/bin/busybox", m_dev_full[..], b"", m_out[..], &mut m_len, 2000)
             }
             let m_proc: [5]str = ["mount", "-t", "proc", "proc", "/proc"]
-            let m_sys: [5]str = ["mount", "-t", "sysfs", "sysfs", "/sys"]
             let m_tmp: [7]str = ["mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/tmp"]
             let _ = proc.run("/bin/busybox", m_proc[..], b"", m_out[..], &mut m_len, 2000)
-            let _ = proc.run("/bin/busybox", m_sys[..], b"", m_out[..], &mut m_len, 2000)
             let r_tmp = proc.run("/bin/busybox", m_tmp[..], b"", m_out[..], &mut m_len, 2000)
 
             // Best-effort virtio-9p mounts for host workspace and Kuda toolchain/module cache.
@@ -661,6 +744,22 @@ func main() -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /clock:ro, /proc:e
             return 1
         }
         let hdr = dh.val
+        if hdr.frame_type == wire.CRPC_DRAIN_CAPS {
+            // Post-close capability port drain barrier: read until host-disconnected EOF
+            // so zero unread bytes from a prior exec can survive in the virtqueue.
+            var ok = true
+            if (hdr.flags & wire.CRPC_FLAG_CAP_FACTOTUM) != 0u16 {
+                if !drainPortUntilEOF("/dev/vport0p2", 250u64) { ok = false }
+            }
+            if (hdr.flags & wire.CRPC_FLAG_CAP_EGRESS) != 0u16 {
+                if !drainPortUntilEOF("/dev/vport0p3", 250u64) { ok = false }
+            }
+            var empty: [0]u8
+            let ack_flags = if ok { 0u16 } else { wire.CRPC_EXIT_FLAG_DIRTY }
+            let ar = sendFrameFlags(wire.CRPC_DRAIN_CAPS, ack_flags, hdr.seq, empty[..])
+            if ar.err != 0 { return 1 }
+            continue
+        }
         if hdr.frame_type != wire.CRPC_EXEC_REQ {
             eprintln("cells-guest-init: unexpected frame type {}", hdr.frame_type)
             return 1

@@ -388,8 +388,8 @@ func ExecViaShim(spec: &RunSpec, mut stdout_buf: []mut u8, stdout_len: &mut usiz
     }
     var fact_b: [512]u8
     var egr_b: [512]u8
-    let abs_fact = if spec.factotum_sock.len > 0 { shimAbsPath(spec.factotum_sock, fact_b[..]) } else { "" }
-    let abs_egr = if spec.egress_sock.len > 0 { shimAbsPath(spec.egress_sock, egr_b[..]) } else { "" }
+    let abs_fact = vmValidateHostCapSock(spec.factotum_sock, fact_b[..])?
+    let abs_egr = vmValidateHostCapSock(spec.egress_sock, egr_b[..])?
     var need_rw: usize = spec.extra_rw.len
     if abs_fact.len > 0 { need_rw += 1 }
     if abs_egr.len > 0 { need_rw += 1 }

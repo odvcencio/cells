@@ -120,7 +120,7 @@ func cmdDoctor(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:
     return 0
 }
 
-func cmdBackends(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+func cmdBackends(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stderr:wo, /fs:rw, /proc:exec, /env:ro {
     var as_json = false
     for i in start..argc {
         let arg = os.argv(i)
@@ -131,22 +131,22 @@ func cmdBackends(argc: usize, start: usize) -> i32 uses /io/stdout:wo, /io/stder
             return 2
         }
     }
+    let caps = runtime.DetectCapabilities()
+    let kvm_status = if caps.dedicated_guest && caps.backend == "linux-kvm" { "ready" } else { "experimental-unavailable" }
     if as_json {
-        println("""
-            [
-              {"backend":"linux-ns","platform":"linux","max_tier":1,"trust_boundary":"shared-kernel","multi_tenant_safe":false},
-              {"backend":"linux-kvm","platform":"linux","max_tier":2,"trust_boundary":"hardware-vm","multi_tenant_safe":true,"status":"experimental-unavailable"},
-              {"backend":"darwin-sandbox","platform":"darwin","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false},
-              {"backend":"darwin-vz","platform":"darwin","max_tier":2,"trust_boundary":"hardware-vm","multi_tenant_safe":true,"status":"experimental-unavailable"},
-              {"backend":"windows-job","platform":"windows","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false},
-              {"backend":"host-cow","platform":"any","max_tier":0,"trust_boundary":"workspace","multi_tenant_safe":false}
-            ]
-            """)
+        println("[")
+        println("  {\"backend\":\"linux-ns\",\"platform\":\"linux\",\"max_tier\":1,\"trust_boundary\":\"shared-kernel\",\"multi_tenant_safe\":false},")
+        println("  {\"backend\":\"linux-kvm\",\"platform\":\"linux\",\"max_tier\":2,\"trust_boundary\":\"hardware-vm\",\"multi_tenant_safe\":true,\"status\":\"{}\"},", kvm_status)
+        println("  {\"backend\":\"darwin-sandbox\",\"platform\":\"darwin\",\"max_tier\":0,\"trust_boundary\":\"workspace\",\"multi_tenant_safe\":false},")
+        println("  {\"backend\":\"darwin-vz\",\"platform\":\"darwin\",\"max_tier\":2,\"trust_boundary\":\"hardware-vm\",\"multi_tenant_safe\":true,\"status\":\"experimental-unavailable\"},")
+        println("  {\"backend\":\"windows-job\",\"platform\":\"windows\",\"max_tier\":0,\"trust_boundary\":\"workspace\",\"multi_tenant_safe\":false},")
+        println("  {\"backend\":\"host-cow\",\"platform\":\"any\",\"max_tier\":0,\"trust_boundary\":\"workspace\",\"multi_tenant_safe\":false}")
+        println("]")
         return 0
     }
     println("BACKEND          PLATFORM  MAX_TIER  TRUST_BOUNDARY  MULTI_TENANT_SAFE  STATUS")
     println("linux-ns         linux     1         shared-kernel   false              ready-if-ns-ok")
-    println("linux-kvm        linux     2         hardware-vm     true               experimental-unavailable")
+    println("linux-kvm        linux     2         hardware-vm     true               {}", kvm_status)
     println("darwin-sandbox   darwin    0         workspace       false              seatbelt-tier0")
     println("darwin-vz        darwin    2         hardware-vm     true               experimental-unavailable")
     println("windows-job      windows   0         workspace       false              job-object-tier0")

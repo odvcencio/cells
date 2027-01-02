@@ -318,8 +318,15 @@ func scanBaseDeletes(baseRoot: []u8, upperRoot: []u8, mut out: []mut Change, cou
                 let bmr = lstatMode(childPath)?
                 if (bmr & MODE_TYPE_MASK) == MODE_DIR {
                     let ulr = fs.readlink(upStr, linkBuf)
+                    // Never descend into base/<dir> when upper/<dir> is a symlink,
+                    // preventing lstatMode from probing through the symlink target.
+                    // scanUpper already emits CHANGE_MOD (symlink) for this path.
+                    if ulr.err == 0 {
+                        idx += 1
+                        continue
+                    }
                     let umr = lstatMode(upStr)
-                    if ulr.err != 0 && (umr.err == ERR_NOENT || umr.err == ERR_NOTDIR) {
+                    if umr.err == ERR_NOENT || umr.err == ERR_NOTDIR {
                         var ch = Change.{  }
                         clearChange(&mut ch)
                         ch.kind = CHANGE_DEL
